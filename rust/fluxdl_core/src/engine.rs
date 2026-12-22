@@ -4,7 +4,7 @@
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE,
-    LAST_MODIFIED, LOCATION, RANGE,
+    LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,89 @@ const VERSION_CHANGED: &str = "VERSION_CHANGED";
 /// retomada), nunca corrompe.
 const PROGRESS_SYNC_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Política de retry (B4). Falhas consecutivas sem progresso real têm
+/// teto curto; progresso real (retido no arquivo) zera o contador
+/// consecutivo, mas NÃO o orçamento total da execução — servidor que
+/// entrega migalhas e cai para sempre, ou responde faixas de 1 byte,
+/// não mantém o download (nem o slot) vivo indefinidamente. Os
+/// orçamentos são por execução (claim): pausar/retomar manualmente
+/// concede orçamento novo, reinício por VERSION_CHANGED não.
+const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+const MAX_TOTAL_FAILURES: u32 = 100;
+const MAX_UNPRODUCTIVE_REQUESTS: u32 = 120;
+/// Avanço retido a partir daqui é progresso real: zera as falhas
+/// consecutivas. Abaixo disso é migalha — não reseta nada.
+const MEANINGFUL_PROGRESS_BYTES: i64 = 64 * 1024;
+/// Abaixo disso uma resposta bem-sucedida mas incompleta conta como
+/// requisição improdutiva no orçamento anti-migalha.
+const UNPRODUCTIVE_PROGRESS_BYTES: i64 = 16 * 1024;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+/// Teto do Retry-After honrado: servidor pedindo horas não prende o
+/// slot; esperamos no máximo isto e tentamos de novo (com jitter).
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
+/// Prefixo da mensagem de espera no snapshot (campo `message` já
+/// existente — nenhuma mudança de FFI). Quem limpa confere o prefixo
+/// para não apagar mensagem de outro evento.
+const RETRY_WAIT_MESSAGE_PREFIX: &str = "aguardando para tentar de novo";
+
+/// Erro de uma tentativa de download/probe, já classificado para a
+/// política de retry: permanente falha na hora, transitório espera
+/// (Retry-After quando o servidor mandou), sentinela é fluxo de
+/// controle dos ciclos anteriores (VERSION_CHANGED/RANGE_IGNORED).
+enum AttemptError {
+    Fatal(String),
+    Retryable {
+        message: String,
+        retry_after: Option<Duration>,
+        /// 429/503: o servidor está limitando/sobrecarregado — a
+        /// espera calculada vira cooldown compartilhado do download
+        /// inteiro, mesmo sem Retry-After. Flag estrutural, nunca
+        /// inferida da mensagem.
+        shared_cooldown: bool,
+    },
+    Sentinel(String),
+}
+
+impl AttemptError {
+    fn retryable(message: String) -> Self {
+        AttemptError::Retryable {
+            message,
+            retry_after: None,
+            shared_cooldown: false,
+        }
+    }
+
+    fn http(status: reqwest::StatusCode, headers: &HeaderMap) -> Self {
+        let code = status.as_u16();
+        if is_fatal_http_code(code) {
+            AttemptError::Fatal(format!("HTTP {code}"))
+        } else {
+            AttemptError::Retryable {
+                message: format!("HTTP {code}"),
+                retry_after: retry_after_from_headers(headers),
+                shared_cooldown: matches!(code, 429 | 503),
+            }
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            AttemptError::Fatal(m)
+            | AttemptError::Retryable { message: m, .. }
+            | AttemptError::Sentinel(m) => m,
+        }
+    }
+}
+
+/// Contador de falhas consecutivas de um laço de retry (um por
+/// segmento, um no single, um no probe). O orçamento total e o
+/// anti-migalha vivem no TaskCtl, compartilhados pela execução.
+#[derive(Default)]
+struct RetryState {
+    consecutive: u32,
+}
+
 struct ChunkState {
     idx: i32,
     start: i64,
@@ -104,6 +187,26 @@ struct TaskCtl {
     /// tamanho dele — pode ser lixo de outro arquivo). O próximo
     /// run_inner consome a marca e recomeça do zero.
     target_replaced: AtomicBool,
+    /// Orçamento total de falhas transitórias da execução (B4):
+    /// progresso real zera o contador consecutivo do laço, nunca este.
+    retry_total_failures: AtomicU64,
+    /// Requisições bem-sucedidas mas improdutivas (faixa de migalha)
+    /// da execução: teto anti-loop de progresso mínimo.
+    retry_unproductive: AtomicU64,
+    /// Quantos laços estão esperando retry agora (mensagem do
+    /// snapshot é posta pelo primeiro e limpa pelo último).
+    retry_waiters: AtomicU64,
+    /// A mensagem de espera já está no snapshot (posse entre
+    /// workers: quem põe é o primeiro a esperar >= 1 s).
+    retry_message_shown: AtomicBool,
+    /// Cooldown compartilhado de 429/503: nenhum worker deste
+    /// download pede de novo antes deste instante, mesmo os que não
+    /// receberam o 429 — não martelar servidor limitando.
+    retry_not_before: Mutex<Option<Instant>>,
+    /// Erro fatal em um worker para os outros sem cancelar o
+    /// download inteiro (cancel impediria a transição FAILED).
+    fatal_stop: AtomicBool,
+    fatal_notify: Notify,
 }
 
 impl TaskCtl {
@@ -122,6 +225,13 @@ impl TaskCtl {
             target: Mutex::new(None),
             suppress_if_range: AtomicBool::new(false),
             target_replaced: AtomicBool::new(false),
+            retry_total_failures: AtomicU64::new(0),
+            retry_unproductive: AtomicU64::new(0),
+            retry_waiters: AtomicU64::new(0),
+            retry_message_shown: AtomicBool::new(false),
+            retry_not_before: Mutex::new(None),
+            fatal_stop: AtomicBool::new(false),
+            fatal_notify: Notify::new(),
         }
     }
 
@@ -134,6 +244,69 @@ impl TaskCtl {
     fn clear_cancel(&self) {
         self.cancel.store(false, Ordering::Relaxed);
         self.suppress_if_range.store(false, Ordering::Relaxed);
+        // Execução nova (claim): orçamento de retry novo. Reinício
+        // por VERSION_CHANGED não passa por aqui — o orçamento dele
+        // continua o da execução que já estava rodando.
+        self.retry_total_failures.store(0, Ordering::Relaxed);
+        self.retry_unproductive.store(0, Ordering::Relaxed);
+        self.retry_waiters.store(0, Ordering::Relaxed);
+        self.retry_message_shown.store(false, Ordering::Relaxed);
+        *self.retry_not_before.lock().unwrap() = None;
+        self.fatal_stop.store(false, Ordering::Relaxed);
+    }
+
+    /// Registra uma falha transitória no orçamento total da
+    /// execução. False quando o teto estourou: quem chama falha de
+    /// vez com a mensagem honesta, sem nova espera.
+    fn note_total_failure(&self) -> bool {
+        self.retry_total_failures.fetch_add(1, Ordering::Relaxed) < MAX_TOTAL_FAILURES as u64
+    }
+
+    /// Registra uma requisição improdutiva (sucesso de migalha).
+    /// False quando o teto anti-migalha estourou.
+    fn note_unproductive(&self) -> bool {
+        self.retry_unproductive.fetch_add(1, Ordering::Relaxed)
+            < MAX_UNPRODUCTIVE_REQUESTS as u64
+    }
+
+    /// Empurra o cooldown compartilhado (429/503) para pelo menos
+    /// `delay` a partir de agora; nunca encurta um já maior.
+    fn push_retry_cooldown(&self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut slot = self.retry_not_before.lock().unwrap();
+        if slot.is_none_or(|current| until > current) {
+            *slot = Some(until);
+        }
+    }
+
+    fn retry_cooldown_remaining(&self) -> Option<Duration> {
+        let slot = self.retry_not_before.lock().unwrap();
+        slot.and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero())
+    }
+
+    fn request_fatal_stop(&self) {
+        self.fatal_stop.store(true, Ordering::Relaxed);
+        self.fatal_notify.notify_waiters();
+    }
+
+    async fn wait_fatal_stop(&self) {
+        // Mesmo padrão do wait_cancelled: confere a flag antes e
+        // depois de registrar o interesse, sem perder o notify.
+        loop {
+            if self.fatal_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let notified = self.fatal_notify.notified();
+            tokio::pin!(notified);
+            if notified.as_mut().enable() {
+                continue;
+            }
+            if self.fatal_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -400,6 +573,190 @@ impl CoreEngine {
             *last = Instant::now();
         }
         self.emit_force(id);
+    }
+
+    /// Espera de retry cancelável com mensagem honesta no snapshot
+    /// (campo `message`, sem mudança de FFI): a UI mostra que está
+    /// aguardando e por quanto tempo, em vez de parecer travada.
+    /// Vários workers esperando: o primeiro põe a mensagem, o
+    /// último limpa — e só limpa se ela ainda for a de espera.
+    /// Retorna false se cancelado ou se um erro fatal parou a
+    /// execução enquanto esperava (quem chama sai sem pedir de novo).
+    async fn wait_retry(
+        &self,
+        id: &str,
+        ctl: &TaskCtl,
+        delay: Duration,
+        reason: &str,
+    ) -> bool {
+        if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        if delay.is_zero() {
+            return true;
+        }
+        ctl.retry_waiters.fetch_add(1, Ordering::Relaxed);
+        // Espera sub-segundo (freio anti-flood) não vira mensagem nem
+        // log: seria escrita no DB a cada faixa curta.
+        if delay >= Duration::from_secs(1)
+            && !ctl.retry_message_shown.swap(true, Ordering::Relaxed)
+        {
+            let secs = delay.as_secs_f64().ceil() as u64;
+            let msg = format!(
+                "{RETRY_WAIT_MESSAGE_PREFIX} em {secs}s ({reason})"
+            );
+            let _ = self.db.set_fields(
+                id, None, None, None, None, None, None, None,
+                Some(Some(msg)), None, None, None,
+            );
+            self.db.log(
+                id,
+                &format!("{reason}; aguardando {secs}s para tentar de novo"),
+            );
+            self.emit_force(id);
+        }
+        tokio::select! {
+            _ = ctl.wait_cancelled() => {}
+            _ = ctl.wait_fatal_stop() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+        let last = ctl.retry_waiters.fetch_sub(1, Ordering::Relaxed) == 1;
+        if last && ctl.retry_message_shown.swap(false, Ordering::Relaxed) {
+            if let Ok(Some(row)) = self.db.get(id) {
+                if row
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with(RETRY_WAIT_MESSAGE_PREFIX))
+                {
+                    let _ = self.db.set_fields(
+                        id, None, None, None, None, None, None, None,
+                        Some(None), None, None, None,
+                    );
+                    self.emit_force(id);
+                }
+            }
+        }
+        !ctl.cancelled() && !ctl.fatal_stop.load(Ordering::Relaxed)
+    }
+
+    /// Decide e executa a espera após uma falha transitória (B4).
+    /// `gained` é o avanço RETIDO nesta tentativa: progresso real
+    /// zera as consecutivas e espera só o freio curto; migalha ou
+    /// zero conta como falha consecutiva com backoff exponencial +
+    /// jitter, honrando Retry-After. Retry-After e 429/503 (mesmo
+    /// sem Retry-After) viram cooldown compartilhado do download
+    /// inteiro, de pelo menos a espera calculada aqui — os outros
+    /// workers não martelam o servidor que acabou de limitar.
+    /// Err = orçamento estourado (consecutivo ou total): mensagem
+    /// final honesta, sem espera.
+    /// Ok(false) = cancelado/fatal durante a espera.
+    async fn retry_after_failure(
+        &self,
+        id: &str,
+        ctl: &TaskCtl,
+        state: &mut RetryState,
+        message: &str,
+        retry_after: Option<Duration>,
+        shared_cooldown: bool,
+        gained: i64,
+    ) -> Result<bool, String> {
+        if !ctl.note_total_failure() {
+            return Err(format!(
+                "{message} (limite de {MAX_TOTAL_FAILURES} falhas nesta execução atingido; retome manualmente para tentar de novo)"
+            ));
+        }
+        if gained >= MEANINGFUL_PROGRESS_BYTES {
+            state.consecutive = 0;
+            // Caiu depois de progredir de verdade: retoma logo, mas
+            // sem martelar — e Retry-After continua valendo inteiro.
+            let delay = retry_after
+                .unwrap_or_default()
+                .max(Duration::from_millis(250));
+            if shared_cooldown || retry_after.is_some() {
+                ctl.push_retry_cooldown(delay);
+            }
+            return Ok(self.wait_retry(id, ctl, delay, message).await);
+        }
+        state.consecutive += 1;
+        let delay = retry_delay(state.consecutive, retry_after, jitter_unit());
+        // Cooldown antes de qualquer retorno: mesmo se este laço
+        // estourou o teto de consecutivas, os outros workers
+        // respeitam a espera que o servidor impôs.
+        if shared_cooldown || retry_after.is_some() {
+            ctl.push_retry_cooldown(delay);
+        }
+        if state.consecutive >= MAX_CONSECUTIVE_FAILURES {
+            return Err(format!(
+                "{message} (falhou {MAX_CONSECUTIVE_FAILURES} vezes seguidas sem progresso)"
+            ));
+        }
+        Ok(self.wait_retry(id, ctl, delay, message).await)
+    }
+
+    /// Resposta bem-sucedida mas incompleta (faixa curta respeitada,
+    /// stream que fechou antes do fim): progresso real zera as
+    /// consecutivas; migalha conta no orçamento anti-migalha e
+    /// espera o freio anti-flood. Err = teto de migalhas estourado.
+    async fn retry_after_short_response(
+        &self,
+        id: &str,
+        ctl: &TaskCtl,
+        state: &mut RetryState,
+        gained: i64,
+    ) -> Result<bool, String> {
+        if gained >= MEANINGFUL_PROGRESS_BYTES {
+            state.consecutive = 0;
+            return Ok(self
+                .wait_retry(
+                    id,
+                    ctl,
+                    Duration::from_millis(tiny_progress_delay_ms(gained)),
+                    "continuando download",
+                )
+                .await);
+        }
+        if gained < UNPRODUCTIVE_PROGRESS_BYTES && !ctl.note_unproductive() {
+            return Err(format!(
+                "servidor entrega progresso mínimo repetido ({MAX_UNPRODUCTIVE_REQUESTS} respostas de menos de {} KiB nesta execução); download interrompido para não ficar em loop",
+                UNPRODUCTIVE_PROGRESS_BYTES / 1024
+            ));
+        }
+        // Migalha não zera consecutivas nem conta como falha: só o
+        // freio anti-flood e o orçamento acima limitam o loop.
+        Ok(self
+            .wait_retry(
+                id,
+                ctl,
+                Duration::from_millis(tiny_progress_delay_ms(gained)),
+                "continuando download",
+            )
+            .await)
+    }
+
+    /// Antes de pedir de novo, respeita o cooldown compartilhado de
+    /// 429/503 deste download. Em laço: dorme o restante, relê e
+    /// repete até zerar — outro worker pode ESTENDER o cooldown
+    /// enquanto este dorme (novo 429/503), e a extensão vale para
+    /// quem já estava esperando, não só para quem chegar depois.
+    /// Cancel/fatal acordam a espera na hora (wait_retry) e saem
+    /// com false, sem pedir de novo.
+    async fn wait_retry_cooldown(&self, id: &str, ctl: &TaskCtl) -> bool {
+        loop {
+            if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            match ctl.retry_cooldown_remaining() {
+                Some(delay) => {
+                    if !self
+                        .wait_retry(id, ctl, delay, "servidor pediu para aguardar")
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                None => return true,
+            }
+        }
     }
 
     /// Persiste o done de um segmento SOMENTE depois de sincronizar o
@@ -1018,7 +1375,9 @@ impl CoreEngine {
         let handle = self.runtime_handle().ok_or("motor encerrado")?;
         handle.block_on(async move {
             let mut jar: CookieJar = CookieJar::new();
-            probe_remote_with_jar(&client, &url, &headers, &mut jar).await
+            probe_remote_with_jar(&client, &url, &headers, &mut jar)
+                .await
+                .map_err(|e| e.message().to_string())
         })
     }
 
@@ -1065,7 +1424,7 @@ impl CoreEngine {
                 },
                 Err(err) => ProbeOutcome {
                     probe: None,
-                    error: Some(err),
+                    error: Some(err.message().to_string()),
                     final_url,
                     cookies_json: serialize_jar(&jar),
                 },
@@ -1174,9 +1533,32 @@ impl CoreEngine {
                     .transition_status(&id, &[st::DOWNLOADING, st::VERIFYING], st::FAILED)
                     .unwrap_or(false);
                 if moved {
+                    // Mensagem de espera de retry não sobrevive ao
+                    // FAILED: ela descrevia uma espera que acabou.
+                    let stale_retry_message = self
+                        .db
+                        .get(&id)
+                        .ok()
+                        .flatten()
+                        .and_then(|row| row.message)
+                        .is_some_and(|m| m.starts_with(RETRY_WAIT_MESSAGE_PREFIX));
                     let _ = self.db.set_fields(
-                        &id, None, None, None, None, None, None, Some(Some(msg.clone())), None,
-                        None, None, None,
+                        &id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Some(msg.clone())),
+                        if stale_retry_message {
+                            Some(None)
+                        } else {
+                            None
+                        },
+                        None,
+                        None,
+                        None,
                     );
                     self.db.log(&id, &format!("erro: {msg}"));
                     self.emit_force(&id);
@@ -1198,6 +1580,10 @@ impl CoreEngine {
         if ctl.cancelled() || row.status != st::DOWNLOADING {
             return Ok(());
         }
+        // Fase nova da execução (primeira, reinício por
+        // VERSION_CHANGED ou fallback): o fatal_stop que parou os
+        // workers segmentados não pode condenar esta fase.
+        ctl.fatal_stop.store(false, Ordering::Relaxed);
         // Destino resolvido de novo a cada execução (não só no claim):
         // arquivo apagado/substituído entre execuções — ou entre o claim
         // e o nascimento do worker — invalida o cache por caminho, que é
@@ -1227,20 +1613,75 @@ impl CoreEngine {
 
         // DOWNLOADING já foi gravado pelo claim atômico do tick; aqui só
         // limpa o erro anterior sem tocar no status (pause/cancel que
-        // entrar agora grava o dele e não é sobrescrito).
+        // entrar agora grava o dele e não é sobrescrito). Mensagem de
+        // espera de retry de uma execução anterior também sai: ela
+        // descrevia uma espera que não existe mais.
+        let stale_retry_message = row
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with(RETRY_WAIT_MESSAGE_PREFIX));
         self.db.set_fields(
-            id, None, None, None, None, None, None, Some(None), None, None, None, None,
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            if stale_retry_message {
+                Some(None)
+            } else {
+                None
+            },
+            None,
+            None,
+            None,
         )?;
         self.emit_force(id);
 
         // Jar persistido (retomada) + sondagem com coleta de Set-Cookie.
         let mut jar = load_jar(&row.jar_json);
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
-        // Probe cancelável: pause/cancel/delete não esperam o timeout do
-        // probe (até 30 s) para o worker parar e liberar o slot/ack.
-        let probe = tokio::select! {
-            _ = ctl.wait_cancelled() => return Ok(()),
-            probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe?,
+        // Probe cancelável e com retry (B4): 429/503/rede espera com
+        // backoff + Retry-After em vez de falhar o download na hora;
+        // permanente (404/403) falha sem repetir. Pause/cancel/delete
+        // não esperam o timeout do probe (até 30 s) nem a espera de
+        // retry para o worker parar e liberar o slot/ack.
+        let mut probe_retry = RetryState::default();
+        let probe = loop {
+            if !self.wait_retry_cooldown(id, ctl).await {
+                return Ok(());
+            }
+            let result = tokio::select! {
+                _ = ctl.wait_cancelled() => return Ok(()),
+                probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe,
+            };
+            match result {
+                Ok(probe) => break probe,
+                Err(AttemptError::Fatal(message)) => return Err(message),
+                Err(AttemptError::Sentinel(message)) => return Err(message),
+                Err(AttemptError::Retryable {
+                    message,
+                    retry_after,
+                    shared_cooldown,
+                }) => {
+                    if !self
+                        .retry_after_failure(
+                            id,
+                            ctl,
+                            &mut probe_retry,
+                            &message,
+                            retry_after,
+                            shared_cooldown,
+                            0,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
         };
         if ctl.cancelled() {
             return Ok(());
@@ -1566,6 +2007,9 @@ impl CoreEngine {
                     self.db.log(id, msg);
                     row.supports_ranges = false;
                     row.downloaded_bytes = 0;
+                    // O fatal_stop parou os workers segmentados; o
+                    // fallback single é fase nova, não herda a parada.
+                    ctl.fatal_stop.store(false, Ordering::Relaxed);
                     self.download_single(
                         id, ctl, &client, &header_map, &target, &per_item, &row, &final_url,
                         &validator,
@@ -1632,7 +2076,24 @@ impl CoreEngine {
                     return Ok(());
                 }
                 self.emit_force(id);
-                let actual = sha256_of_target(&target, probe.total_bytes, &ctl.cancel)?;
+                // SHA fora do worker async (spawn_blocking, A7): ler e
+                // hashear gigabytes não segura thread do runtime nem
+                // atrasa os outros downloads. Cancelável por bloco:
+                // pause/cancel/delete em VERIFYING param a conferência
+                // no próximo bloco e o ack do delete não espera o
+                // arquivo inteiro. Cancelado não é erro nem COMPLETED:
+                // o estado definitivo já foi gravado por quem pausou.
+                let sha_target = target.clone();
+                let sha_ctl = ctl.clone();
+                let sha_total = probe.total_bytes;
+                let actual = tokio::task::spawn_blocking(move || {
+                    sha256_of_target(&sha_target, sha_total, &sha_ctl.cancel)
+                })
+                .await
+                .map_err(|e| format!("verificação SHA-256 interrompida: {e}"))??;
+                let Some(actual) = actual else {
+                    return Ok(());
+                };
                 let _ = self.db.set_fields(
                     id, None, None, None, None, None, None, None, None, Some(Some(actual.clone())),
                     None, None,
@@ -1832,6 +2293,11 @@ impl CoreEngine {
                 if slot.is_none() {
                     *slot = Some(e);
                 }
+                drop(slot);
+                // Para os outros workers já: sem isto eles seguiriam
+                // pedindo (e esperando retry) num download já condenado
+                // pelo primeiro erro — martelando o servidor à toa.
+                ctl.request_fatal_stop();
                 return;
             }
         }
@@ -1852,13 +2318,16 @@ impl CoreEngine {
         final_url: &str,
         validator: &RangeValidator,
     ) -> Result<(), String> {
-        let mut attempt: u32 = 0;
+        let mut retry = RetryState::default();
         loop {
-            if ctl.cancel.load(Ordering::Relaxed) {
+            if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
             let done = chunk.done.load(Ordering::Relaxed);
             if done >= chunk.len() {
+                return Ok(());
+            }
+            if !self.wait_retry_cooldown(id, ctl).await {
                 return Ok(());
             }
             let result = self
@@ -1867,52 +2336,66 @@ impl CoreEngine {
                     validator,
                 )
                 .await;
-            // Progresso na tentativa não gasta attempt: CDN que capa a faixa
-            // (206 curto respeitado) entrega o segmento em várias respostas e
-            // não pode derrubar o download após 5 faixas curtas. O teto de 5
-            // continua valendo para tentativas SEM progresso.
+            // Avanço retido no segmento nesta tentativa: é ele que
+            // decide reset de consecutivas (progresso real) × migalha.
             let gained = chunk.done.load(Ordering::Relaxed) - done;
-            match result
-            {
+            match result {
                 Ok(()) => {
-                    if chunk.is_done() || ctl.cancel.load(Ordering::Relaxed) {
+                    if chunk.is_done() || ctl.cancelled() {
                         return Ok(());
                     }
                     if gained > 0 {
-                        attempt = 0;
-                        // Freio anti-flood para faixa curtíssima repetida.
-                        sleep_ms_cancellable(ctl, tiny_progress_delay_ms(gained)).await;
+                        // Faixa curta respeitada (CDN que capa): continua
+                        // pedindo o restante. Progresso real zera as
+                        // consecutivas; migalha conta no teto
+                        // anti-migalha em vez de loop infinito.
+                        if !self
+                            .retry_after_short_response(id, ctl, &mut retry, gained)
+                            .await?
+                        {
+                            return Ok(());
+                        }
                         continue;
                     }
-                    // O stream terminou antes do fim e sem progresso (queda).
-                    attempt += 1;
-                }
-                Err(e) => {
-                    if e.starts_with("RANGE_IGNORED") || e.starts_with(VERSION_CHANGED) {
-                        return Err(e);
-                    }
-                    if is_fatal_http(&e) {
-                        return Err(e);
-                    }
-                    if gained > 0 {
-                        attempt = 0;
-                        sleep_ms_cancellable(ctl, 250).await;
-                        continue;
-                    }
-                    attempt += 1;
-                    if attempt >= 5 {
-                        return Err(e);
+                    // Stream terminou antes do fim e sem progresso
+                    // (queda limpa): falha transitória comum.
+                    if !self
+                        .retry_after_failure(
+                            id,
+                            ctl,
+                            &mut retry,
+                            "segmento interrompido sem progresso",
+                            None,
+                            false,
+                            0,
+                        )
+                        .await?
+                    {
+                        return Ok(());
                     }
                 }
-            }
-            if attempt >= 5 {
-                return Err("segmento falhou após 5 tentativas".to_string());
-            }
-            // Espera exponencial cancelável: 1s, 2s, 4s, 8s, 16s (tetos 30s).
-            let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
-            tokio::select! {
-                _ = ctl.wait_cancelled() => return Ok(()),
-                _ = tokio::time::sleep(delay) => {}
+                Err(AttemptError::Sentinel(message)) => return Err(message),
+                Err(AttemptError::Fatal(message)) => return Err(message),
+                Err(AttemptError::Retryable {
+                    message,
+                    retry_after,
+                    shared_cooldown,
+                }) => {
+                    if !self
+                        .retry_after_failure(
+                            id,
+                            ctl,
+                            &mut retry,
+                            &message,
+                            retry_after,
+                            shared_cooldown,
+                            gained,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -1931,7 +2414,7 @@ impl CoreEngine {
         total: i64,
         final_url: &str,
         validator: &RangeValidator,
-    ) -> Result<(), String> {
+    ) -> Result<(), AttemptError> {
         let from = chunk.start + done_at_start;
         let range_value = format!("bytes={from}-{}", chunk.end);
         // Envio cancelável: pause/cancel/delete não esperam connect/read
@@ -1941,6 +2424,7 @@ impl CoreEngine {
         // antes de escrever qualquer byte.
         let resp = tokio::select! {
             _ = ctl.wait_cancelled() => return Ok(()),
+            _ = ctl.wait_fatal_stop() => return Ok(()),
             resp = send_following(
                 client,
                 Method::GET,
@@ -1948,7 +2432,7 @@ impl CoreEngine {
                 headers,
                 Some(&range_value),
                 validator.if_range.as_deref(),
-            ) => resp?,
+            ) => resp.map_err(classify_send_error)?,
         };
         let resp_etag = header_str(resp.headers(), ETAG.as_str());
         if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
@@ -1956,10 +2440,10 @@ impl CoreEngine {
         {
             // Servidor ignorou o If-Range e serviu faixa de outra versão:
             // escrever misturaria as duas no mesmo arquivo.
-            return Err(format!(
+            return Err(AttemptError::Sentinel(format!(
                 "{VERSION_CHANGED}: ETag divergente em 206 (esperado {:?}, veio {:?})",
                 validator.etag, resp_etag
-            ));
+            )));
         }
         if resp.status() == reqwest::StatusCode::OK {
             if validator.if_range.is_some()
@@ -1969,23 +2453,23 @@ impl CoreEngine {
                 // ser a mesma versão = a versão mudou (RFC 9110 §13.1.5).
                 // Reinício limpo no run_download, nunca mistura. ETag igual
                 // prova mesma versão: aí é só Range ignorado (lógica abaixo).
-                return Err(format!(
+                return Err(AttemptError::Sentinel(format!(
                     "{VERSION_CHANGED}: 200 em resposta a If-Range (ETag da resposta: {:?})",
                     resp_etag
-                ));
+                )));
             }
             // Servidor respondeu 200 ao Range: o corpo é o arquivo desde o
             // byte 0. Só serve como segmento se este for o primeiro segmento
             // e nada dele tiver sido baixado; em qualquer outro caso é Range
             // ignorado e o run_inner refaz em modo single.
             if from > chunk.start || chunk.start != 0 {
-                return Err("RANGE_IGNORED".to_string());
+                return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
             }
             if
             let Some( len) = resp.content_length() {
             if len == 0 || len >
  chunk.len() as u64 {
-                    return Err("RANGE_IGNORED".to_string());
+                    return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
                 }
             }
             // Stream com teto = tamanho do segmento (nunca o corpo inteiro
@@ -2000,10 +2484,11 @@ impl CoreEngine {
                 // (nem o slot, nem o ack do delete) até o read timeout.
                 let item = tokio::select! {
                     _ = ctl.wait_cancelled() => break,
+                    _ = ctl.wait_fatal_stop() => break,
                     item = stream.next() => item,
                 };
                 let Some(item) = item else { break };
-                let bytes = item.map_err(|e| format!("rede: {e}"))?;
+                let bytes = item.map_err(|e| AttemptError::retryable(format!("rede: {e}")))?;
                 if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                     break;
                 }
@@ -2011,7 +2496,9 @@ impl CoreEngine {
                 let remaining = (chunk.end - offset + 1).max(0) as usize;
                 let writable = remaining.min(bytes.len());
                 if writable > 0 {
-                target.write_at(&bytes[..writable], offset as u64)?;
+                target
+                    .write_at(&bytes[..writable], offset as u64)
+                    .map_err(AttemptError::Fatal)?;
                     let n = writable as i64;
                 chunk.done.fetch_add(n, Ordering::Relaxed);
                 ctl.downloaded.fetch_add(n, Ordering::Relaxed);
@@ -2025,23 +2512,27 @@ impl CoreEngine {
                 if bytes.len() > writable {
                     // Fallback single zera grade e destino: persistir o done
                     // parcial aqui não teria uso (e sem sync, seria mentira).
-                    return Err("RANGE_IGNORED".to_string());
+                    return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
                 }
             }
             self.persist_chunk_progress(id, ctl, target, chunk, chunk.is_done());
             return Ok(());
         }
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
+            // 429/503 aqui carregam Retry-After; 404/403 são
+            // permanentes e falham sem repetir (B4).
+            return Err(AttemptError::http(resp.status(), resp.headers()));
         }
         // 206 só é aceito se a faixa declarada for exatamente a pedida:
         // faixa errada é erro recuperável, nenhum byte é escrito.
-        let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))?;
+        let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))
+            .map_err(AttemptError::retryable)?;
         if range_end > chunk.end {
-            return Err(format!(
+            return Err(AttemptError::retryable(format!(
                 "Content-Range além do segmento: faixa {from}-{range_end}, \
                  segmento termina em {}",
-                chunk.end));
+                chunk.end
+            )));
         }
         let mut stream = resp.bytes_stream();
         let mut since_flush: i64 = 0;
@@ -2050,10 +2541,11 @@ impl CoreEngine {
             // (nem o slot, nem o ack do delete) até o read timeout.
             let item = tokio::select! {
                 _ = ctl.wait_cancelled() => break,
+                _ = ctl.wait_fatal_stop() => break,
                 item = stream.next() => item,
             };
             let Some(item) = item else { break };
-            let bytes = item.map_err(|e| format!("rede: {e}"))?;
+            let bytes = item.map_err(|e| AttemptError::retryable(format!("rede: {e}")))?;
             if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                 break;
             }
@@ -2063,7 +2555,9 @@ impl CoreEngine {
             }
             // Nunca escreve além da faixa declarada no Content-Range.
             let slice = &bytes[..(((range_end - offset + 1) as usize).min(bytes.len()))];
-            target.write_at(slice, offset as u64)?;
+            target
+                .write_at(slice, offset as u64)
+                .map_err(AttemptError::Fatal)?;
             let n = slice.len() as i64;
             chunk.done.fetch_add(n, Ordering::Relaxed);
             ctl.downloaded.fetch_add(n, Ordering::Relaxed);
@@ -2105,7 +2599,7 @@ impl CoreEngine {
                     .store(target.len().max(0).min(total), Ordering::Relaxed);
             }
         }
-        let mut attempt: u32 = 0;
+        let mut retry = RetryState::default();
         // Suporte a Range pode ser aprendido no caminho: probe sem suporte,
         // mas download respondendo 206 curto, passa a continuar por Range.
         let mut range_supported = row.supports_ranges;
@@ -2125,7 +2619,10 @@ impl CoreEngine {
         // nunca confirma EOF — é erro recuperável.
         let mut proven_min_total: i64 = 0;
         loop {
-            if ctl.cancel.load(Ordering::Relaxed) {
+            if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if !self.wait_retry_cooldown(id, ctl).await {
                 return Ok(());
             }
             let start = if range_supported {
@@ -2154,14 +2651,31 @@ impl CoreEngine {
                 ) => resp,
             } {
                 Ok(r) => r,
-                Err(e) => {
-                    attempt += 1;
-                    if attempt >= 5 {
-                        return Err(e);
+                Err(e) => match classify_send_error(e) {
+                    AttemptError::Fatal(message) => return Err(message),
+                    AttemptError::Sentinel(message) => return Err(message),
+                    AttemptError::Retryable {
+                        message,
+                        retry_after,
+                        shared_cooldown,
+                    } => {
+                        if !self
+                            .retry_after_failure(
+                                id,
+                                ctl,
+                                &mut retry,
+                                &message,
+                                retry_after,
+                                shared_cooldown,
+                                0,
+                            )
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                        continue;
                     }
-                    sleep_cancellable(ctl, attempt).await;
-                    continue;
-                }
+                },
             };
             let status = resp.status();
             let resp_etag = header_str(resp.headers(), ETAG.as_str());
@@ -2220,11 +2734,12 @@ impl CoreEngine {
                          (total declarado: {declared_total:?}, mínimo já provado: \
                          {proven_min_total})"
                     );
-                    attempt += 1;
-                    if attempt >= 5 {
-                        return Err(e);
+                    if !self
+                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, 0)
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    sleep_cancellable(ctl, attempt).await;
                     continue;
                 }
             }
@@ -2261,11 +2776,12 @@ impl CoreEngine {
                             }
                         }
                         Err(e) => {
-                            attempt += 1;
-                            if attempt >= 5 {
-                                return Err(e);
+                            if !self
+                                .retry_after_failure(id, ctl, &mut retry, &e, None, false, 0)
+                                .await?
+                            {
+                                return Ok(());
                             }
-                            sleep_cancellable(ctl, attempt).await;
                             continue;
                         }
                     }
@@ -2367,18 +2883,23 @@ impl CoreEngine {
                     return Ok(());
                 }
                 if let Some(e) = stream_err {
-                    // Queda após progresso não gasta tentativa (retoma do
-                    // offset); sem progresso, teto de 5 como antes.
-                    if offset > start {
-                        attempt = 0;
-                        sleep_ms_cancellable(ctl, 250).await;
-                        continue;
+                    // Queda após progresso real zera as consecutivas e
+                    // retoma do offset; migalha conta como falha
+                    // consecutiva (não reseta nada) e o orçamento
+                    // total limita o servidor que cai para sempre.
+                    let gained = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                        offset - start
+                    } else {
+                        // 200 recomeçou do zero: o avanço retido é o
+                        // offset inteiro, não o delta do start velho.
+                        offset
+                    };
+                    if !self
+                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, gained)
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    attempt += 1;
-                    if attempt >= 5 {
-                        return Err(e);
-                    }
-                    sleep_cancellable(ctl, attempt).await;
                     continue;
                 }
                 // Faixa 206 respeitada mas curta: continua pedindo o
@@ -2394,11 +2915,20 @@ impl CoreEngine {
                     && offset > start
                     && known_total.map_or(true, |total| offset < total);
                 if short_range_respected {
-                    attempt = 0;
                     eof_confirmation_pending = known_total.is_none();
-                    // Freio anti-flood: faixa curtíssima repetida (ex. 1
-                    // byte/resposta) não vira loop apertado de requisições.
-                    sleep_ms_cancellable(ctl, tiny_progress_delay_ms(offset - start)).await;
+                    // Freio anti-flood + teto anti-migalha: faixa de 1
+                    // byte repetida não vira loop apertado nem infinito.
+                    if !self
+                        .retry_after_short_response(
+                            id,
+                            ctl,
+                            &mut retry,
+                            offset - start,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     continue;
                 }
                 // Tamanho final conferido quando o total é conhecido: stream
@@ -2436,18 +2966,24 @@ impl CoreEngine {
                     None
                 };
                 if let Some(e) = size_err {
-                    if excess || !range_supported {
-                        // Sem retomada confiável a partir daqui: zera para a
-                        // próxima tentativa não herdar cauda do corpo errado.
+                    // Avanço retido só conta se a retomada continua
+                    // daqui; zerando o destino, o progresso some e a
+                    // falha é consecutiva comum.
+                    let gained = if excess || !range_supported {
                         let _ = target.set_len(0);
                         ctl.downloaded.store(0, Ordering::Relaxed);
+                        0
+                    } else if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                        offset - start
+                    } else {
+                        offset
+                    };
+                    if !self
+                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, gained)
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    attempt += 1;
-                    if attempt >= 5 {
-                        return Err(e);
-                    }
-                    self.db.log(id, &format!("{e}; tentando de novo"));
-                    sleep_cancellable(ctl, attempt).await;
                     continue;
                 }
                 // Remove qualquer cauda antiga além do tamanho final: o
@@ -2463,45 +2999,127 @@ impl CoreEngine {
             // ela só vale para a requisição imediatamente seguinte à faixa
             // curta que a marcou.
             eof_confirmation_pending = false;
-            attempt += 1;
-            if attempt >= 5 {
-                return Err(format!("HTTP {}", status.as_u16()));
+            // Transitório (429/503/5xx/408): espera com Retry-After
+            // quando houver. Permanente já saiu no is_fatal acima.
+            match AttemptError::http(status, resp.headers()) {
+                AttemptError::Retryable {
+                    message,
+                    retry_after,
+                    shared_cooldown,
+                } => {
+                    if !self
+                        .retry_after_failure(
+                            id,
+                            ctl,
+                            &mut retry,
+                            &message,
+                            retry_after,
+                            shared_cooldown,
+                            0,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                other => return Err(other.message().to_string()),
             }
-            sleep_cancellable(ctl, attempt).await;
         }
     }
 }
 
-/// Delay curto cancelável (freio anti-flood / retry após progresso):
-/// acorda na hora no cancel, sem polling.
-async fn sleep_ms_cancellable(ctl: &TaskCtl, ms: u64) {
-    if ms == 0 {
-        return;
-    }
-    tokio::select! {
-        _ = ctl.wait_cancelled() => {}
-        _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
-    }
-}
-
-/// Piso de progresso por resposta: abaixo de 16 KiB de avanço, espera 50 ms
-/// antes da próxima requisição. Servidor legítimo que capa a faixa em
-/// dezenas/centenas de KiB não é atrasado; faixa de 1 byte repetida não vira
-/// flood de requisições em loop apertado.
+/// Freio proporcional ao progresso por resposta: abaixo de 16 KiB
+/// espera 50 ms, de 16 a 64 KiB espera 25 ms, progresso real não
+/// espera. Servidor legítimo que capa a faixa em dezenas de KiB
+/// continua concluindo (não conta no orçamento anti-migalha, que
+/// só pune abaixo de 16 KiB) — só não vira flood de requisições
+/// em loop apertado; faixa de 1 byte repetida idem, com o teto.
 fn tiny_progress_delay_ms(gained: i64) -> u64 {
-    if gained < 16 * 1024 {
+    if gained < UNPRODUCTIVE_PROGRESS_BYTES {
         50
+    } else if gained < MEANINGFUL_PROGRESS_BYTES {
+        25
     } else {
         0
     }
 }
 
-async fn sleep_cancellable(ctl: &TaskCtl, attempt: u32) {
-    let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
-    tokio::select! {
-        _ = ctl.wait_cancelled() => {}
-        _ = tokio::time::sleep(delay) => {}
+/// Espera antes da próxima tentativa (B4), função pura para teste:
+/// backoff exponencial 1s, 2s, 4s, 8s... com teto de 30 s e jitter
+/// igual (metade fixa + metade sorteada — nunca zero, nunca acima do
+/// teto da tentativa, e workers não acordam todos no mesmo instante).
+/// Retry-After do servidor manda mais: a espera é pelo menos ele
+/// (com teto próprio) mais um jitter curto de dessincronização.
+fn retry_delay(
+    consecutive: u32,
+    retry_after: Option<Duration>,
+    jitter_unit: f64,
+) -> Duration {
+    let unit = jitter_unit.clamp(0.0, 1.0);
+    if let Some(after) = retry_after {
+        let after = after.min(RETRY_AFTER_CAP);
+        let spread = after.min(Duration::from_secs(1)).as_secs_f64() * 0.25;
+        return (after + Duration::from_secs_f64(spread * unit)).min(RETRY_AFTER_CAP);
     }
+    let shift = consecutive.saturating_sub(1).min(5);
+    let ceiling = (RETRY_BASE_DELAY * (1u32 << shift)).min(RETRY_MAX_DELAY);
+    let half = ceiling.as_secs_f64() / 2.0;
+    Duration::from_secs_f64(half + half * unit)
+}
+
+/// Fração pseudo-aleatória em [0, 1) para o jitter, sem dependência
+/// nova: mistura relógio e um contador atômico (workers simultâneos
+/// sorteiam valores diferentes mesmo no mesmo nanossegundo).
+fn jitter_unit() -> f64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // xorshift64*: espalha os bits para a fração não nascer viciada.
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    (v >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Retry-After (RFC 9110 §10.2.3): delta-seconds ou HTTP-date,
+/// sempre com teto. Data no passado = pode tentar já; valor
+/// malformado = sem instrução (None), nunca espera inventada.
+fn parse_retry_after(value: &str, now_secs: i64) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(RETRY_AFTER_CAP));
+    }
+    let at = parse_http_date(value)?;
+    let diff = at.saturating_sub(now_secs);
+    if diff <= 0 {
+        Some(Duration::ZERO)
+    } else {
+        Some(Duration::from_secs(diff as u64).min(RETRY_AFTER_CAP))
+    }
+}
+
+/// Erro de envio (send_following): rede é transitória; URL/redirect
+/// inválido e loop de redirects são permanentes — repetir a mesma
+/// requisição rende o mesmo erro.
+fn classify_send_error(message: String) -> AttemptError {
+    if message.starts_with("URL inválida")
+        || message.starts_with("redirect inválido")
+        || message.starts_with("muitos redirecionamentos")
+    {
+        AttemptError::Fatal(message)
+    } else {
+        AttemptError::retryable(message)
+    }
+}
+
+fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    let raw = header_str(headers, RETRY_AFTER.as_str())?;
+    parse_retry_after(&raw, now_ms() / 1000)
 }
 
 /// Adquire cota global + por item de forma cancelável (B3). False se
@@ -2702,21 +3320,23 @@ fn is_http_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn is_fatal_code(code: u16) -> bool {
-    (400..500).contains(&code) && code != 408 && code != 429
+/// Permanente × transitório (B4): 4xx é permanente (404/403/410 não
+/// melhoram repetindo) exceto 408 (timeout) e 429 (limite, com
+/// Retry-After). 5xx é transitório exceto 501 (não implementado não
+/// passa a existir). 3xx sem Location utilizável e qualquer outro
+/// status inesperado aqui é permanente: repetir a mesma requisição
+/// rende a mesma resposta.
+fn is_fatal_http_code(code: u16) -> bool {
+    match code {
+        408 | 429 => false,
+        400..=499 => true,
+        500..=599 => code == 501,
+        _ => true,
+    }
 }
 
 fn is_fatal_status(status: reqwest::StatusCode) -> bool {
-    status.is_client_error() && is_fatal_code(status.as_u16())
-}
-
-fn is_fatal_http(err: &str) -> bool {
-    if let Some(rest) = err.strip_prefix("HTTP ") {
-        if let Ok(code) = rest.trim().parse::<u16>() {
-            return is_fatal_code(code);
-        }
-    }
-    false
+    is_fatal_http_code(status.as_u16())
 }
 
 /// Parseia `Content-Range: bytes <start>-<end>/<total|*>`.
@@ -3338,10 +3958,10 @@ async fn probe_remote_core(
     headers: &HashMap<String, String>,
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
-) -> (Result<ProbeResult, String>, String) {
+) -> (Result<ProbeResult, AttemptError>, String) {
     let header_map = match build_headers(headers) {
         Ok(h) => h,
-        Err(e) => return (Err(e), url.to_string()),
+        Err(e) => return (Err(AttemptError::Fatal(e)), url.to_string()),
     };
     let mut last_final = url.to_string();
     // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
@@ -3383,7 +4003,17 @@ async fn probe_remote_core(
                 return (Ok(probe), last_final);
             }
             // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
+        } else if matches!(resp.status().as_u16(), 408 | 429 | 502 | 503 | 504) {
+            // Servidor limitando/sobrecarregado já no HEAD: não cair
+            // para o GET martelando — devolve o erro classificado
+            // (com Retry-After) para o laço de retry esperar.
+            return (
+                Err(AttemptError::http(resp.status(), resp.headers())),
+                last_final,
+            );
         }
+        // Outro erro no HEAD (403/405 de CDN que rejeita HEAD):
+        // confirma com GET Range 0-0, como antes.
     }
     let resp = match send_following_with_jar(
         client,
@@ -3398,7 +4028,7 @@ async fn probe_remote_core(
     .await
     {
         Ok(r) => r,
-        Err(e) => return (Err(e), last_final),
+        Err(e) => return (Err(classify_send_error(e)), last_final),
     };
     let status = resp.status();
     let headers_resp = resp.headers().clone();
@@ -3449,7 +4079,7 @@ async fn probe_remote_core(
         };
         (Ok(probe), final_url)
     } else {
-        (Err(format!("HTTP {}", status.as_u16())), final_url)
+        (Err(AttemptError::http(status, &headers_resp)), final_url)
     }
 }
 
@@ -3458,7 +4088,7 @@ async fn probe_remote_with_jar(
     url: &str,
     headers: &HashMap<String, String>,
     jar: &mut CookieJar,
-) -> Result<ProbeResult, String> {
+) -> Result<ProbeResult, AttemptError> {
     probe_remote_core(client, url, headers, jar, None).await.0
 }
 
@@ -3468,36 +4098,49 @@ pub async fn probe_remote(
     headers: &HashMap<String, String>,
 ) -> Result<ProbeResult, String> {
     let mut jar: CookieJar = CookieJar::new();
-    probe_remote_with_jar(client, url, headers, &mut jar).await
+    probe_remote_with_jar(client, url, headers, &mut jar)
+        .await
+        .map_err(|e| e.message().to_string())
 }
 
 fn sha256_of_target(
     target: &Target,
     total: i64,
     cancel: &AtomicBool,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let len = if total > 0 { total } else { target.len() };
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
+    // Bloco menor que 1 MiB: em provider SAF lento, o cancelamento é
+    // percebido entre blocos — bloco grande atrasaria o ack do delete.
+    let mut buf = vec![0u8; 256 * 1024];
     let mut offset: u64 = 0;
     while (offset as i64) < len {
-        // Cancelável por bloco: pause/cancel/delete em VERIFYING param a
-        // conferência em vez de esperar o arquivo inteiro (ack do B2).
         if cancel.load(Ordering::Relaxed) {
-            return Err("cancelado durante a verificação".to_string());
+            return Ok(None);
         }
-        let n = target.read_at(&mut buf, offset)?;
+        // Nunca lê além do total conferido: cauda antiga além dele
+        // não entra no hash (A7).
+        let remaining = (len - offset as i64) as usize;
+        let want = remaining.min(buf.len());
+        let n = target.read_at(&mut buf[..want], offset)?;
         if n == 0 {
-            break;
+            return Err(format!(
+                "arquivo truncado durante a verificação SHA-256 em {offset} de {len} bytes"
+            ));
         }
         hasher.update(&buf[..n]);
         offset += n as u64;
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    ))
 }
 
 pub fn file_name_from_url(url: &str) -> String {
@@ -3625,7 +4268,11 @@ mod cookie_tests {
         assert_eq!(parse_unsatisfiable_total("bytes */*"), None);
         assert_eq!(tiny_progress_delay_ms(1), 50);
         assert_eq!(tiny_progress_delay_ms(16 * 1024 - 1), 50);
-        assert_eq!(tiny_progress_delay_ms(16 * 1024), 0);
+        // Migalha de 16-64 KiB: freio proporcional, sem falhar o
+        // cap legítimo (não conta no orçamento anti-migalha).
+        assert_eq!(tiny_progress_delay_ms(16 * 1024), 25);
+        assert_eq!(tiny_progress_delay_ms(64 * 1024 - 1), 25);
+        assert_eq!(tiny_progress_delay_ms(64 * 1024), 0);
         assert_eq!(tiny_progress_delay_ms(1_000_000), 0);
 
         let mut headers = HeaderMap::new();
@@ -3787,6 +4434,184 @@ mod cookie_tests {
         assert_eq!(if_range_value(Some("W/\"v1\""), None), None);
         assert_eq!(if_range_value(None, None), None);
         assert_eq!(if_range_value(Some(""), Some(lm)).as_deref(), Some(lm));
+    }
+
+    #[test]
+    fn retry_delay_backoff_jitter_bounds() {
+        // Jitter igual: metade fixa + metade sorteada.
+        assert_eq!(retry_delay(1, None, 0.0), Duration::from_millis(500));
+        assert_eq!(retry_delay(1, None, 1.0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, None, 0.0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, None, 1.0), Duration::from_secs(2));
+        assert_eq!(retry_delay(3, None, 1.0), Duration::from_secs(4));
+        assert_eq!(retry_delay(4, None, 1.0), Duration::from_secs(8));
+        // Teto de 30 s mesmo com muitas consecutivas.
+        assert_eq!(retry_delay(20, None, 1.0), Duration::from_secs(30));
+        assert_eq!(retry_delay(20, None, 0.0), Duration::from_secs(15));
+        // Qualquer jitter fica dentro de [metade, teto da tentativa].
+        for consecutive in 1..=8u32 {
+            for unit in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let d = retry_delay(consecutive, None, unit);
+                let ceiling = retry_delay(consecutive, None, 1.0);
+                assert!(d <= ceiling && d >= ceiling / 2, "{consecutive} {unit} {d:?}");
+            }
+        }
+        // Retry-After manda mais que o backoff e nunca é encurtado.
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(10)), 0.0),
+            Duration::from_secs(10)
+        );
+        let with_jitter = retry_delay(1, Some(Duration::from_secs(10)), 1.0);
+        assert!(with_jitter >= Duration::from_secs(10));
+        assert!(with_jitter <= Duration::from_millis(10_250));
+        // Retry-After gigante respeita o teto.
+        assert_eq!(
+            retry_delay(1, Some(Duration::from_secs(3600)), 1.0),
+            RETRY_AFTER_CAP
+        );
+        // Jitter sorteado fica em [0, 1).
+        for _ in 0..100 {
+            let u = jitter_unit();
+            assert!((0.0..1.0).contains(&u), "{u}");
+        }
+    }
+
+    #[test]
+    fn retry_after_parse_seconds_date_and_cap() {
+        let now = 1_735_689_600; // 2025-01-01T00:00:00Z
+        assert_eq!(parse_retry_after("5", now), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(" 0 ", now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after("99999", now),
+            Some(RETRY_AFTER_CAP),
+            "delta gigante tem teto"
+        );
+        // HTTP-date 90 s no futuro.
+        assert_eq!(
+            parse_retry_after("Wed, 01 Jan 2025 00:01:30 GMT", now),
+            Some(Duration::from_secs(90))
+        );
+        // Data no passado: pode tentar já.
+        assert_eq!(
+            parse_retry_after("Wed, 01 Jan 2025 00:00:00 GMT", now + 60),
+            Some(Duration::ZERO)
+        );
+        // Data muito futura: teto.
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 2026 00:00:00 GMT", now),
+            Some(RETRY_AFTER_CAP)
+        );
+        // Malformado: sem instrução, nunca espera inventada.
+        assert_eq!(parse_retry_after("-5", now), None);
+        assert_eq!(parse_retry_after("logo mais", now), None);
+        assert_eq!(parse_retry_after("", now), None);
+        // Header presente/ausente.
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after_from_headers(&headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn http_error_classification_permanent_vs_transient() {
+        // Permanentes: repetir não muda a resposta.
+        for code in [400, 401, 403, 404, 410, 416, 422, 501, 302] {
+            assert!(is_fatal_http_code(code), "{code} deveria ser permanente");
+        }
+        // Transitórios: limite, timeout e servidor sobrecarregado.
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(!is_fatal_http_code(code), "{code} deveria ser transitório");
+        }
+        // AttemptError::http carrega Retry-After só no transitório.
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        match AttemptError::http(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers) {
+            AttemptError::Retryable {
+                message,
+                retry_after,
+                shared_cooldown,
+            } => {
+                assert_eq!(message, "HTTP 429");
+                assert_eq!(retry_after, Some(Duration::from_secs(7)));
+                assert!(shared_cooldown, "429 impõe cooldown compartilhado");
+            }
+            _ => panic!("429 deveria ser transitório"),
+        }
+        // 503 sem Retry-After também impõe cooldown (a espera é o
+        // backoff calculado); 500 comum, não.
+        let bare = HeaderMap::new();
+        match AttemptError::http(reqwest::StatusCode::SERVICE_UNAVAILABLE, &bare) {
+            AttemptError::Retryable {
+                retry_after,
+                shared_cooldown,
+                ..
+            } => {
+                assert_eq!(retry_after, None);
+                assert!(shared_cooldown, "503 sem Retry-After idem");
+            }
+            _ => panic!("503 deveria ser transitório"),
+        }
+        match AttemptError::http(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &bare) {
+            AttemptError::Retryable {
+                shared_cooldown, ..
+            } => assert!(!shared_cooldown, "500 não limita os outros workers"),
+            _ => panic!("500 deveria ser transitório"),
+        }
+        match AttemptError::http(reqwest::StatusCode::NOT_FOUND, &headers) {
+            AttemptError::Fatal(message) => assert_eq!(message, "HTTP 404"),
+            _ => panic!("404 deveria ser permanente"),
+        }
+        // Envio: rede transitória, URL/redirect permanente.
+        assert!(matches!(
+            classify_send_error("rede: conexão recusada".to_string()),
+            AttemptError::Retryable { .. }
+        ));
+        assert!(matches!(
+            classify_send_error("muitos redirecionamentos".to_string()),
+            AttemptError::Fatal(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_cooldown_extension_during_wait_is_respected() {
+        // Worker dormindo no cooldown: outro estende enquanto ele
+        // dorme — ele relê o restante e só sai quando zera de
+        // verdade. Cancel/fatal acordam na hora, sem esperar o fim.
+        let engine = CoreEngine::new(":memory:", None).unwrap();
+        let ctl = Arc::new(TaskCtl::new(0));
+        ctl.push_retry_cooldown(Duration::from_millis(120));
+        let started = Instant::now();
+        let (e, c) = (engine.clone(), ctl.clone());
+        let waiter = tokio::spawn(async move {
+            e.wait_retry_cooldown("cooldown-test", &c).await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        ctl.push_retry_cooldown(Duration::from_millis(300));
+        assert!(waiter.await.unwrap(), "cooldown zerou: pode pedir");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "extensão durante a espera foi ignorada: {:?}",
+            started.elapsed()
+        );
+
+        // Cancel durante a espera: acorda já e sai com false.
+        ctl.push_retry_cooldown(Duration::from_millis(900));
+        let (e, c) = (engine.clone(), ctl.clone());
+        let waiter = tokio::spawn(async move {
+            e.wait_retry_cooldown("cooldown-test", &c).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cancelled_at = Instant::now();
+        ctl.request_cancel();
+        assert!(!waiter.await.unwrap(), "cancelado não pede de novo");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(400),
+            "cancel demorou a acordar o cooldown: {:?}",
+            cancelled_at.elapsed()
+        );
     }
 
     #[test]

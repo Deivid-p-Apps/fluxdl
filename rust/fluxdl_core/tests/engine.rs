@@ -2800,3 +2800,536 @@ async fn single_unknown_total_clears_grid_no_version_mix() {
     assert_eq!(done.downloaded_bytes, v2.len() as i64);
     assert_file_eq(&out, &v2);
 }
+
+// ---------- ciclo 4: retry com backoff/Retry-After e SHA cancelável ----------
+
+struct RetryServerState {
+    data: Vec<u8>,
+    declared_total: Option<usize>,
+    /// Falhas injetadas no HEAD (probe), em ordem: (status,
+    /// Retry-After opcional — None = sem header).
+    head_failures: Vec<(u16, Option<String>)>,
+    /// Falhas injetadas no GET de download (não no probe 0-0).
+    get_failures: Vec<(u16, Option<String>)>,
+    tiny_range: bool,
+    /// Teto de bytes por resposta de faixa (CDN que capa o Range);
+    /// o probe 0-0 não é capado nem consome o atraso abaixo.
+    capped_range_bytes: Option<usize>,
+    /// Atrasa uma única resposta capada: garante que o outro
+    /// worker já registrou o cooldown antes de este precisar
+    /// pedir de novo (ordem determinística no teste multiworker).
+    capped_delay_once: Option<Duration>,
+    permanent: Option<u16>,
+    requests: Vec<(std::time::Instant, String)>,
+}
+
+fn retry_state(data: Vec<u8>) -> Arc<Mutex<RetryServerState>> {
+    Arc::new(Mutex::new(RetryServerState {
+        data,
+        declared_total: None,
+        head_failures: Vec::new(),
+        get_failures: Vec::new(),
+        tiny_range: false,
+        capped_range_bytes: None,
+        capped_delay_once: None,
+        permanent: None,
+        requests: Vec::new(),
+    }))
+}
+
+async fn start_retry_server(state: Arc<Mutex<RetryServerState>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = request.starts_with("head ");
+                let range = parse_range(&request);
+                let (status, extra, body, declared, delay) = {
+                    let mut st = state.lock().unwrap();
+                    st.requests.push((
+                        std::time::Instant::now(),
+                        if is_head {
+                            "HEAD".to_string()
+                        } else {
+                            format!("GET {range:?}")
+                        },
+                    ));
+                    let total = st.declared_total.unwrap_or(st.data.len());
+                    if let Some(code) = st.permanent {
+                        (code, String::new(), Vec::new(), 0usize, Duration::ZERO)
+                    } else if is_head && !st.head_failures.is_empty() {
+                        let (code, after) = st.head_failures.remove(0);
+                        (
+                            code,
+                            after
+                                .map(|a| format!("Retry-After: {a}\r\n"))
+                                .unwrap_or_default(),
+                            Vec::new(),
+                            0usize,
+                            Duration::ZERO,
+                        )
+                    } else if !is_head
+                        && range != Some((0, 0))
+                        && !st.get_failures.is_empty()
+                    {
+                        let (code, after) = st.get_failures.remove(0);
+                        (
+                            code,
+                            after
+                                .map(|a| format!("Retry-After: {a}\r\n"))
+                                .unwrap_or_default(),
+                            Vec::new(),
+                            0usize,
+                            Duration::ZERO,
+                        )
+                    } else if is_head {
+                        (
+                            200,
+                            "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n".to_string(),
+                            Vec::new(),
+                            total,
+                            Duration::ZERO,
+                        )
+                    } else if let Some((start, end)) = range {
+                        if start >= total {
+                            (
+                                416,
+                                format!("Content-Range: bytes */{total}\r\n"),
+                                Vec::new(),
+                                0usize,
+                                Duration::ZERO,
+                            )
+                        } else {
+                            let mut end = if st.tiny_range {
+                                start
+                            } else {
+                                end.min(total.saturating_sub(1))
+                            };
+                            let mut delay = Duration::ZERO;
+                            if range != Some((0, 0)) {
+                                if let Some(cap) = st.capped_range_bytes {
+                                    end = end.min(start + cap.saturating_sub(1));
+                                    if let Some(d) = st.capped_delay_once.take() {
+                                        delay = d;
+                                    }
+                                }
+                            }
+                            let body = if st.data.is_empty() {
+                                Vec::new()
+                            } else {
+                                st.data[start..=end].to_vec()
+                            };
+                            let declared = body.len();
+                            (
+                                206,
+                                format!(
+                                    "Content-Range: bytes {start}-{end}/{total}\r\nETag: \"v1\"\r\n"
+                                ),
+                                body,
+                                declared,
+                                delay,
+                            )
+                        }
+                    } else {
+                        let body = st.data.clone();
+                        let declared = body.len();
+                        (
+                            200,
+                            "ETag: \"v1\"\r\n".to_string(),
+                            body,
+                            declared,
+                            Duration::ZERO,
+                        )
+                    }
+                };
+                let reason = match status {
+                    200 => "OK",
+                    206 => "Partial Content",
+                    404 => "Not Found",
+                    416 => "Range Not Satisfiable",
+                    429 => "Too Many Requests",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {declared}\r\n{extra}Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                if !body.is_empty() {
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_after_429_on_probe_waits_and_completes() {
+    // Probe recebe 429 com Retry-After: 1 duas vezes: o motor espera
+    // o tempo pedido (sem martelar), mostra a espera no snapshot e
+    // conclui — em vez de falhar o download no primeiro 429.
+    let data = pattern(300_000, 0);
+    let state = retry_state(data.clone());
+    state.lock().unwrap().head_failures =
+        vec![(429, Some("1".to_string())), (429, Some("1".to_string()))];
+    let url = start_retry_server(state.clone()).await;
+    let dir = test_dir("retry-429-probe");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let started = std::time::Instant::now();
+    let id = engine
+        .add_download(spec(url, &out, 2, None), None)
+        .unwrap();
+    let mut saw_wait_message = false;
+    let done = loop {
+        let snap = engine.get_download(&id).unwrap();
+        if snap
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("aguardando para tentar de novo"))
+        {
+            saw_wait_message = true;
+        }
+        if is_terminal(&snap) {
+            break snap;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "timeout no retry 429: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    assert!(
+        saw_wait_message,
+        "snapshot deveria mostrar a espera do retry"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1900),
+        "dois Retry-After de 1s têm que ser honrados: {:?}",
+        started.elapsed()
+    );
+    let heads: Vec<std::time::Instant> = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, m)| m == "HEAD")
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(heads.len(), 3, "2 falhas de probe + 1 sucesso");
+    for pair in heads.windows(2) {
+        assert!(
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(900),
+            "probe repetido antes do Retry-After"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_after_503_on_download_waits_and_completes() {
+    // 503 com Retry-After no GET do segmento: espera e retoma o
+    // mesmo segmento, sem falhar nem pedir de novo na hora.
+    let data = pattern(600_000, 0);
+    let state = retry_state(data.clone());
+    state.lock().unwrap().get_failures = vec![(503, Some("1".to_string()))];
+    let url = start_retry_server(state.clone()).await;
+    let dir = test_dir("retry-503-download");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let started = std::time::Instant::now();
+    let id = engine
+        .add_download(spec(url, &out, 1, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "Retry-After do 503 tem que ser honrado: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_cooldown_429_without_retry_after_holds_other_workers() {
+    // Multiworker: um worker recebe 429 SEM Retry-After; o backoff
+    // calculado vira cooldown compartilhado e o OUTRO worker —
+    // que recebeu uma faixa curta capada e precisaria pedir de
+    // novo em ~150 ms — fica segurado até o cooldown zerar, em
+    // vez de martelar o servidor que acabou de limitar.
+    let data = pattern(600_000, 0);
+    let state = retry_state(data.clone());
+    {
+        let mut st = state.lock().unwrap();
+        st.get_failures = vec![(429, None)];
+        st.capped_range_bytes = Some(100_000);
+        st.capped_delay_once = Some(Duration::from_millis(150));
+    }
+    let url = start_retry_server(state.clone()).await;
+    let dir = test_dir("retry-shared-cooldown");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(url, &out, 2, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    // GETs de download (sem o probe 0-0): os dois primeiros são o
+    // par inicial (429 + faixa capada atrasada); o terceiro só
+    // pode vir depois do backoff do 429 (500-1000 ms). Sem
+    // cooldown compartilhado, ele viria em ~150 ms.
+    let gets: Vec<std::time::Instant> = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, m)| m.starts_with("GET") && !m.contains("Some((0, 0))"))
+        .map(|(t, _)| *t)
+        .collect();
+    assert!(
+        gets.len() >= 3,
+        "esperava o par inicial + retomadas, veio {} GETs",
+        gets.len()
+    );
+    assert!(
+        gets[2].duration_since(gets[0]) >= Duration::from_millis(400),
+        "terceiro GET furou o cooldown compartilhado do 429: {:?} após o primeiro",
+        gets[2].duration_since(gets[0])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permanent_404_fails_fast_without_retry() {
+    // 404 é permanente: falha na hora, sem loop de retry martelando.
+    let state = retry_state(pattern(100_000, 0));
+    state.lock().unwrap().permanent = Some(404);
+    let url = start_retry_server(state.clone()).await;
+    let dir = test_dir("retry-404-permanent");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let started = std::time::Instant::now();
+    let id = engine
+        .add_download(spec(url, &out, 1, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 20).await;
+    assert_eq!(done.status, "FAILED");
+    assert!(
+        done.error.as_deref().unwrap_or("").contains("HTTP 404"),
+        "erro: {:?}",
+        done.error
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "404 não pode entrar em backoff: {:?}",
+        started.elapsed()
+    );
+    let requests = state.lock().unwrap().requests.len();
+    assert!(
+        requests <= 2,
+        "404 gerou {requests} requisições (esperado HEAD+GET do probe)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_resets_consecutive_failures() {
+    // 8 quedas seguidas, cada uma depois de 100 KiB retidos: o
+    // progresso real zera as falhas consecutivas e o download
+    // conclui — o teto de 5 só vale sem progresso.
+    let data = pattern(2_000_000, 0);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data.clone(),
+        etag: "\"v1\"".to_string(),
+        no_range: false,
+        remaining_drops: 8,
+        drop_after: 100_000,
+    }));
+    let url = start_server(state).await;
+    let dir = test_dir("retry-progress-reset");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(url, &out, 1, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_progress_hits_unproductive_cap() {
+    // Servidor adversarial: cada Range responde 1 byte respeitado.
+    // Sem teto anti-migalha isto seria loop (quase) infinito; com o
+    // teto, falha honesto depois de ~120 respostas improdutivas.
+    let data = pattern(50_000, 0);
+    let state = retry_state(data);
+    state.lock().unwrap().tiny_range = true;
+    let url = start_retry_server(state.clone()).await;
+    let dir = test_dir("retry-tiny-progress");
+    let out = dir.join("file.bin");
+    let engine =
+        CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(url, &out, 1, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "FAILED", "migalha infinita não pode concluir nem travar");
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("progresso mínimo"),
+        "erro: {:?}",
+        done.error
+    );
+    let gets = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, m)| m == "GET")
+        .count();
+    assert!(gets <= 130, "teto anti-migalha estourou tarde: {gets} GETs");
+}
+
+/// Monta um download já completo em disco (grade done, arquivo
+/// esparso de zeros) cuja retomada vai direto para o SHA-256 de
+/// 1 GiB — janela larga o bastante para pausar/excluir no meio da
+/// verificação de forma determinística.
+async fn setup_verifying_download(
+    name: &str,
+) -> (Arc<CoreEngine>, String, PathBuf) {
+    const TOTAL: i64 = 1024 * 1024 * 1024;
+    let state = retry_state(Vec::new());
+    state.lock().unwrap().declared_total = Some(TOTAL as usize);
+    let url = start_retry_server(state).await;
+    let dir = test_dir(name);
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut hasher = Sha256::new();
+    let zeros = vec![0u8; 1024 * 1024];
+    for _ in 0..1024 {
+        hasher.update(&zeros);
+    }
+    let expected: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut download_spec = spec(url, &out, 2, Some(expected));
+    // Agendado para daqui a 1 h: nasce parado para montarmos o
+    // estado completo sem o worker correr na frente.
+    download_spec.scheduled_at_ms = fluxdl_core::model::now_ms() + 3_600_000;
+    let id = engine.add_download(download_spec, None).unwrap();
+    {
+        let file = std::fs::File::create(&out).unwrap();
+        file.set_len(TOTAL as u64).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE downloads SET status='PAUSED', total_bytes=?1, \
+             downloaded_bytes=?1, supports_ranges=1, segments_total=4, \
+             scheduled_at_ms=0, etag='\"v1\"' WHERE id=?2",
+            rusqlite::params![TOTAL, id],
+        )
+        .unwrap();
+        let chunk = TOTAL / 4;
+        for idx in 0..4i64 {
+            let start = idx * chunk;
+            let end = if idx == 3 { TOTAL - 1 } else { start + chunk - 1 };
+            conn.execute(
+                "INSERT INTO chunks(download_id,idx,start_bytes,end_bytes,done_bytes) \
+                 VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![id, idx, start, end, end - start + 1],
+            )
+            .unwrap();
+        }
+    }
+    engine.resume_download(&id, None).unwrap();
+    (engine, id, out)
+}
+
+async fn wait_verifying(engine: &Arc<CoreEngine>, id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let snap = engine.get_download(id).unwrap();
+        if snap.status == "VERIFYING" {
+            return;
+        }
+        assert!(
+            snap.status != "COMPLETED" && snap.status != "FAILED",
+            "SHA terminou antes de ser observado: {} erro={:?}",
+            snap.status,
+            snap.error
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nunca entrou em VERIFYING: {}",
+            snap.status
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_during_sha_stops_and_resume_completes() {
+    // Pausar em VERIFYING para a conferência (não vira COMPLETED
+    // tardio nem FAILED) e retomar conclui com o SHA conferido.
+    let (engine, id, _out) = setup_verifying_download("sha-pause").await;
+    wait_verifying(&engine, &id).await;
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 10).await;
+    assert_eq!(paused.status, "PAUSED");
+    // Dá tempo de um COMPLETED tardio aparecer, se existisse.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        engine.get_download(&id).unwrap().status,
+        "PAUSED",
+        "SHA cancelado não pode concluir por cima da pausa"
+    );
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert!(done.actual_sha256.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_during_sha_returns_promptly() {
+    // Excluir em VERIFYING: o ack do worker não espera hashear
+    // 1 GiB inteiro — o cancelamento para a conferência no próximo
+    // bloco e o delete retorna rápido, sem registro sobrando.
+    let (engine, id, out) = setup_verifying_download("sha-delete").await;
+    wait_verifying(&engine, &id).await;
+    let started = std::time::Instant::now();
+    engine.delete_download(&id, true).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "delete em VERIFYING demorou {:?}",
+        started.elapsed()
+    );
+    assert!(engine.get_download(&id).is_none());
+    assert!(!out.exists(), "arquivo deveria ter sido removido");
+}
