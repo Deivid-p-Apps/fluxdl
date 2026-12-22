@@ -963,9 +963,9 @@ class BrowserUtilsTest {
         assertFalse(resolution.headersText.contains("Authorization"))
         assertFalse(resolution.headersText.contains("site=1"))
         val cookieLine = resolution.headersText.lines().first { it.startsWith("Cookie:") }
-        assertTrue(cookieLine.contains("challenge=1"), "Cookie final: $cookieLine")
-        assertTrue(cookieLine.contains("hop=h"), "Cookie final: $cookieLine")
-        assertTrue(cookieLine.contains("mgr=1"), "Cookie final: $cookieLine")
+        assertTrue("Cookie final: $cookieLine", cookieLine.contains("challenge=1"))
+        assertTrue("Cookie final: $cookieLine", cookieLine.contains("hop=h"))
+        assertTrue("Cookie final: $cookieLine", cookieLine.contains("mgr=1"))
         assertEquals(1, resolution.headersText.lines().count { it.startsWith("Cookie:") })
 
         // Headers editados pelo usuário: preserva X-Custom e Authorization em
