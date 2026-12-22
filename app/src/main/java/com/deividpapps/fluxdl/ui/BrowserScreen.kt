@@ -122,6 +122,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.AppSettings
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.BrowserNavigationDecision
@@ -142,6 +143,7 @@ import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.isAdOrTrackerHost
 import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.isKnownPopunderUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
@@ -426,7 +428,8 @@ fun BrowserScreen(
                 isForMainFrame = isForMainFrame,
                 hasGesture = hasGesture,
                 isRedirect = isRedirect,
-                userInitiatedChain = inUserChain
+                userInitiatedChain = inUserChain,
+                snapshot = AdBlockFilterStore.snapshot()
             )
         ) {
             BrowserNavigationDecision.ALLOW -> {
@@ -470,7 +473,8 @@ fun BrowserScreen(
                 isForMainFrame = true,
                 hasGesture = hasGesture,
                 isRedirect = false,
-                isPopup = true
+                isPopup = true,
+                snapshot = AdBlockFilterStore.snapshot()
             )
         ) {
             BrowserNavigationDecision.ALLOW -> navigateTo(url)
@@ -2047,8 +2051,11 @@ private fun createBrowserWebView(
         override fun onLoadResource(view: WebView?, url: String?) {
             super.onLoadResource(view, url)
             val resUrl = url?.trim().orEmpty()
+            // Popunder conhecido fica fora do sniff mesmo com o
+            // bloqueador desligado (proteção de navegação).
             if (resUrl.isNotEmpty() && isDownloadableUrl(resUrl) &&
-                !isAdOrTrackerHost(resUrl)
+                !isKnownPopunderUrl(resUrl) &&
+                !isAdOrTrackerHost(resUrl, AdBlockFilterStore.snapshot())
             ) {
                 callbacks.onSniffCandidate(resUrl, callbacks.pageUrlProvider())
             }
@@ -2064,7 +2071,11 @@ private fun createBrowserWebView(
             val reqUrl = request?.url?.toString().orEmpty()
             if (reqUrl.isBlank() || request?.isForMainFrame == true) return null
             val pageUrl = callbacks.pageUrlProvider()
-            if (shouldBlockBrowserSubRequest(reqUrl, callbacks.pageHostProvider())) {
+            if (shouldBlockBrowserSubRequest(
+                    reqUrl, callbacks.pageHostProvider(),
+                    AdBlockFilterStore.snapshot()
+                )
+            ) {
                 callbacks.onBlockedRequest()
                 return WebResourceResponse(
                     "text/plain",

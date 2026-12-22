@@ -130,8 +130,11 @@ fun extensionFromUrl(url: String): String? {
 }
 
 fun isHttpUrl(url: String): Boolean {
-    val lower = url.trim().lowercase(Locale.ROOT)
-    return lower.startsWith("http://") || lower.startsWith("https://")
+    // Sem lowercase da URL inteira: roda por sub-requisição.
+    var start = 0
+    while (start < url.length && url[start].isWhitespace()) start++
+    return url.regionMatches(start, "http://", 0, 7, ignoreCase = true) ||
+        url.regionMatches(start, "https://", 0, 8, ignoreCase = true)
 }
 
 fun isDownloadableUrl(url: String): Boolean {
@@ -299,16 +302,13 @@ fun invalidHeaderLine(text: String): String? {
     return null
 }
 
-/** Host em minúsculas de uma URL (sem porta). Parser tolerante a espaços/não-ASCII. */
+/**
+ * Host em minúsculas de uma URL (sem porta). Parser manual tolerante a
+ * espaços/não-ASCII no caminho: scheme://[user@]host[:porta]/... — sem
+ * URI.parse, que era custo por sub-requisição no caminho quente.
+ */
 fun hostFromUrl(url: String): String? {
     val trimmed = url.trim()
-    val uriHost = try {
-        java.net.URI(trimmed).host?.lowercase(Locale.ROOT)
-    } catch (_: Exception) {
-        null
-    }
-    if (!uriHost.isNullOrBlank()) return uriHost
-    // Fallback manual: scheme://[user@]host[:porta]/...
     val schemeEnd = trimmed.indexOf("://")
     val afterScheme = if (schemeEnd >= 0) trimmed.substring(schemeEnd + 3) else trimmed
     val authority = afterScheme
@@ -348,19 +348,24 @@ fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
     return !(fromScheme == "https" && toScheme == "http")
 }
 
-/** Path de URL puro (vazio vira "/"); tolerante a espaços/não-ASCII. */
+/**
+ * Path de URL puro (vazio vira "/"), percent-encoding preservado como
+ * veio. Parser manual: roda por sub-requisição e URI.parse alocava e
+ * validava a URL inteira só pra extrair o caminho.
+ */
 fun pathFromUrl(url: String): String {
     val trimmed = url.trim()
-    val uriPath = try {
-        java.net.URI(trimmed).rawPath
-    } catch (_: Exception) {
-        null
-    }
-    if (!uriPath.isNullOrEmpty()) {
-        return if (uriPath.startsWith("/")) uriPath else "/$uriPath"
+    if (trimmed.startsWith("/")) {
+        val path = trimmed.substringBefore('?').substringBefore('#')
+        return path.ifEmpty { "/" }
     }
     val schemeEnd = trimmed.indexOf("://")
-    val afterScheme = if (schemeEnd >= 0) trimmed.substring(schemeEnd + 3) else trimmed
+    if (schemeEnd < 0) {
+        // Relativo sem barra inicial: mesmo resultado do parser antigo.
+        val relative = trimmed.substringBefore('?').substringBefore('#')
+        return if (relative.isEmpty()) "/" else "/$relative"
+    }
+    val afterScheme = trimmed.substring(schemeEnd + 3)
     val slash = afterScheme.indexOf('/')
     if (slash < 0) return "/"
     val path = afterScheme.substring(slash).substringBefore('?').substringBefore('#')
@@ -997,6 +1002,10 @@ fun addSniffCandidate(
 ): List<SniffedLink> {
     val trimmed = url.trim()
     if (!isHttpUrl(trimmed)) return current
+    // Popunder conhecido nunca vira sugestão de download, qualquer que
+    // seja a porta do sniff (DOM, intercept, erro HTTP) e mesmo com o
+    // bloqueador desligado.
+    if (isKnownPopunderUrl(trimmed)) return current
     if (current.any { it.url == trimmed }) return current
     // Mantém os candidatos mais recentes quando atinge o teto.
     return (current + SniffedLink(trimmed, deriveDownloadFileName(trimmed, null), pageUrl.trim()))
@@ -1017,6 +1026,7 @@ fun addSniffCandidates(
     for (raw in urls) {
         val u = raw.trim()
         if (!isHttpUrl(u)) continue
+        if (isKnownPopunderUrl(u)) continue
         if (seen.add(u)) {
             out.add(SniffedLink(u, deriveDownloadFileName(u, null), cleanPage))
         }
@@ -1112,29 +1122,60 @@ fun isNeverBlockedHost(host: String?): Boolean {
     return hostInDomainSet(h, BROWSER_NEVER_BLOCK_DOMAINS)
 }
 
-/** Versão por nome de host (sem reparsear a URL) de [isAdOrTrackerHost]. */
-private fun isAdOrTrackerHostName(host: String): Boolean {
-    if (isNeverBlockedHost(host)) return false
-    return hostInDomainSet(host, BROWSER_AD_TRACKER_DOMAINS) ||
-        hostInDomainSet(host, BROWSER_POPUNDER_TRACKER_DOMAINS)
-}
+/**
+ * Versão por nome de host (sem reparsear a URL) de [isAdOrTrackerHost].
+ * Consulta o [snapshot] ativo (embutida + listas instaladas ativadas);
+ * o padrão é só a embutida, que é o comportamento histórico.
+ */
+private fun isAdOrTrackerHostName(
+    host: String,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly(),
+    path: String = "/",
+    pageHost: String? = null
+): Boolean = snapshot.shouldBlock(host, path, pageHost)
 
 /**
  * True se a URL é de rede de anúncio/tracker conhecida. Hosts legítimos de
  * download/CDN têm precedência e retornam false.
  */
-fun isAdOrTrackerHost(url: String): Boolean {
+fun isAdOrTrackerHost(
+    url: String,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly(),
+    pageHost: String? = null
+): Boolean {
     val host = hostFromUrl(url) ?: return false
-    return isAdOrTrackerHostName(host)
+    return isAdOrTrackerHostName(host, snapshot, pathFromUrl(url), pageHost)
 }
+
+/**
+ * Rede popunder/redirect conhecida. Proteção de NAVEGAÇÃO, não do
+ * bloqueador: vale mesmo com o bloqueador geral (ou a lista embutida)
+ * desligado, porque desligar anúncio não pode afrouxar o sequestro de
+ * página. O toggle governa sub-requisições, iframe e listas; popunder
+ * conhecido continua barrado no frame principal e fora do sniff de
+ * downloads. Host essencial nunca entra aqui.
+ */
+fun isKnownPopunderHost(host: String?): Boolean {
+    val h = normalizedHost(host) ?: return false
+    if (isNeverBlockedHost(h)) return false
+    return hostInDomainSet(h, BROWSER_POPUNDER_TRACKER_DOMAINS)
+}
+
+/** Versão por URL de [isKnownPopunderHost] (sniff de downloads). */
+fun isKnownPopunderUrl(url: String): Boolean =
+    isKnownPopunderHost(hostFromUrl(url))
 
 /**
  * Decide bloquear uma sub-requisição: nunca o host da página atual (o site
  * pode servir os próprios recursos), nunca host legítimo, só anúncio/tracker.
  * A requisição do frame principal nunca deve ser bloqueada por aqui.
  */
-fun shouldBlockBrowserRequest(requestUrl: String, pageUrl: String): Boolean =
-    shouldBlockBrowserSubRequest(requestUrl, hostFromUrl(pageUrl))
+fun shouldBlockBrowserRequest(
+    requestUrl: String,
+    pageUrl: String,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly()
+): Boolean =
+    shouldBlockBrowserSubRequest(requestUrl, hostFromUrl(pageUrl), snapshot)
 
 /** Classificação de esquema de navegação do navegador interno. */
 enum class BrowserSchemeKind {
@@ -1169,22 +1210,27 @@ fun classifyBrowserScheme(url: String): BrowserSchemeKind {
     }
 }
 
-/** Sufixos de segundo nível comuns (aproximação de PSL sem lista gigante). */
-private val SECOND_LEVEL_SUFFIXES: Set<String> = setOf(
-    "co.uk", "org.uk", "com.br", "net.br", "org.br", "com.au", "net.au",
-    "co.jp", "co.kr", "com.mx", "com.ar", "co.in", "com.tr", "com.cn"
-)
-
-/** Domínio registrável aproximado: últimos 2 rótulos (3 com sufixo composto). */
+/**
+ * Domínio registrável aproximado: últimos 2 rótulos (3 quando os 2
+ * últimos são sufixo público conhecido, ex.: example.co.uk,
+ * user.github.io). Manual, sem split/join: roda no caminho quente.
+ */
 private fun registrableDomain(host: String): String {
-    val labels = host.split('.')
-    if (labels.size <= 2) return host
-    val lastTwo = labels.takeLast(2).joinToString(".")
-    return if (lastTwo in SECOND_LEVEL_SUFFIXES) {
-        labels.takeLast(3).joinToString(".")
-    } else {
-        lastTwo
-    }
+    val lastDot = host.lastIndexOf('.')
+    if (lastDot < 0) return host
+    val prevDot = host.lastIndexOf('.', lastDot - 1)
+    if (prevDot < 0) return host
+    val lastTwo = host.substring(prevDot + 1)
+    if (lastTwo !in KNOWN_PUBLIC_SUFFIXES) return lastTwo
+    val thirdDot = host.lastIndexOf('.', prevDot - 1)
+    return if (thirdDot < 0) host else host.substring(thirdDot + 1)
+}
+
+/** Mesmo-site com hosts já normalizados (trim/minúsculas/sem ponto final). */
+internal fun isSameSiteNormalizedHost(a: String, b: String): Boolean {
+    if (a == b) return true
+    if (a.endsWith(".$b") || b.endsWith(".$a")) return true
+    return registrableDomain(a) == registrableDomain(b)
 }
 
 /**
@@ -1195,9 +1241,7 @@ private fun registrableDomain(host: String): String {
 fun isSameSiteHost(firstHost: String?, secondHost: String?): Boolean {
     val a = normalizedHost(firstHost) ?: return false
     val b = normalizedHost(secondHost) ?: return false
-    if (a == b) return true
-    if (a.endsWith(".$b") || b.endsWith(".$a")) return true
-    return registrableDomain(a) == registrableDomain(b)
+    return isSameSiteNormalizedHost(a, b)
 }
 
 /** O que fazer com uma navegação pedida pela página. */
@@ -1221,10 +1265,13 @@ enum class BrowserNavigationDecision {
 /**
  * Decisão pura de navegação do navegador interno.
  *
- * - Iframe: http(s) carrega (anúncio conhecido barra); esquema externo é
- *   ignorado em silêncio — iframe nunca dispara diálogo de confirmação.
- * - Frame principal: esquema bloqueado barra; app externo confirma; host de
- *   anúncio conhecido barra mesmo com gesto (popunder listado).
+ * - Iframe: http(s) carrega (anúncio conhecido barra, conforme o
+ *   bloqueador); esquema externo é ignorado em silêncio — iframe nunca
+ *   dispara diálogo de confirmação.
+ * - Frame principal: esquema bloqueado barra; app externo confirma;
+ *   popunder conhecido barra mesmo com gesto e mesmo com o bloqueador
+ *   desligado (proteção de navegação); demais hosts de anúncio/listas
+ *   seguem o snapshot do bloqueador.
  * - Mesmo site sempre carrega. Troca de site com gesto do usuário (clique em
  *   link/resultado de busca/login) carrega; redirect que faz parte da cadeia
  *   iniciada pelo usuário ([userInitiatedChain], ex.: file host -> CDN logo
@@ -1241,13 +1288,18 @@ fun decideBrowserNavigation(
     hasGesture: Boolean,
     isRedirect: Boolean,
     isPopup: Boolean = false,
-    userInitiatedChain: Boolean = false
+    userInitiatedChain: Boolean = false,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly()
 ): BrowserNavigationDecision {
     val kind = classifyBrowserScheme(targetUrl)
     if (!isForMainFrame) {
         return when (kind) {
             BrowserSchemeKind.INTERNAL ->
-                if (isHttpUrl(targetUrl) && isAdOrTrackerHost(targetUrl)) {
+                if (isHttpUrl(targetUrl) &&
+                    isAdOrTrackerHost(
+                        targetUrl, snapshot, hostFromUrl(currentPageUrl)
+                    )
+                ) {
                     BrowserNavigationDecision.BLOCK
                 } else {
                     BrowserNavigationDecision.ALLOW
@@ -1265,7 +1317,16 @@ fun decideBrowserNavigation(
             val targetHost = hostFromUrl(targetUrl)
                 ?: return BrowserNavigationDecision.BLOCK
             val currentHost = hostFromUrl(currentPageUrl)
-            if (isAdOrTrackerHostName(targetHost) &&
+            // Popunder conhecido: proteção de navegação, independente do
+            // toggle do bloqueador e da lista embutida.
+            if (isKnownPopunderHost(targetHost) &&
+                !isSameSiteHost(targetHost, currentHost)
+            ) {
+                return BrowserNavigationDecision.BLOCK
+            }
+            if (isAdOrTrackerHostName(
+                    targetHost, snapshot, pathFromUrl(targetUrl), currentHost
+                ) &&
                 !isSameSiteHost(targetHost, currentHost)
             ) {
                 return BrowserNavigationDecision.BLOCK
@@ -1421,9 +1482,15 @@ fun headersAfterUrlChange(
  * parseado/cacheado: shouldInterceptRequest roda por sub-requisição e não
  * pode reparsear a URL da página centenas de vezes.
  */
-fun shouldBlockBrowserSubRequest(requestUrl: String, pageHost: String?): Boolean {
+fun shouldBlockBrowserSubRequest(
+    requestUrl: String,
+    pageHost: String?,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly()
+): Boolean {
     if (!isHttpUrl(requestUrl)) return false
     val requestHost = hostFromUrl(requestUrl) ?: return false
     if (pageHost != null && requestHost == pageHost) return false
-    return isAdOrTrackerHostName(requestHost)
+    return isAdOrTrackerHostName(
+        requestHost, snapshot, pathFromUrl(requestUrl), pageHost
+    )
 }

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SettingsEthernet
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -73,7 +74,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.maskProxyForDisplay
@@ -86,6 +89,7 @@ enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
     APPEARANCE(R.string.appearance, Icons.Filled.Palette),
     DOWNLOADS(R.string.downloads_section, Icons.Filled.Download),
     BROWSER(R.string.settings_browser, Icons.Filled.Language),
+    AD_BLOCKER(R.string.settings_adblocker, Icons.Filled.Shield),
     CONNECTIONS(R.string.connections_section, Icons.Filled.SettingsEthernet),
     STORAGE(R.string.storage_section, Icons.Filled.Storage),
     NOTIFICATIONS(R.string.notifications_section, Icons.Filled.Notifications),
@@ -107,6 +111,7 @@ fun SettingsScreen(
             SettingsCategory.APPEARANCE -> AppearanceSettings(state, vm)
             SettingsCategory.DOWNLOADS -> DownloadsSettings(state, vm)
             SettingsCategory.BROWSER -> BrowserSettings(state, vm, onFeedback)
+            SettingsCategory.AD_BLOCKER -> AdBlockerSettings(onFeedback)
             SettingsCategory.CONNECTIONS -> ConnectionsSettings(state, vm, onFeedback)
             SettingsCategory.STORAGE -> StorageSettings(state, vm, onChooseFolder, onFeedback)
             SettingsCategory.NOTIFICATIONS -> NotificationsSettings(state, vm)
@@ -151,6 +156,8 @@ private fun SettingsCategoryList(
             else -> R.string.accent_green
         }
     )
+    val adBlockState by AdBlockFilterStore.state
+        .collectAsStateWithLifecycle()
     val summaries = mapOf(
         SettingsCategory.APPEARANCE to "$themeLabel • $accentLabel",
         SettingsCategory.DOWNLOADS to (
@@ -171,6 +178,15 @@ private fun SettingsCategoryList(
                 R.string.settings_desktop_off
             }
         ),
+        SettingsCategory.AD_BLOCKER to if (!adBlockState.enabled) {
+            stringResource(R.string.adblocker_summary_off)
+        } else {
+            stringResource(
+                R.string.adblocker_summary_on,
+                adBlockState.publishedListCount,
+                adBlockState.publishedRuleCount
+            )
+        },
         SettingsCategory.CONNECTIONS to maskProxyForDisplay(settings.proxy).ifBlank {
             stringResource(R.string.settings_proxy_direct)
         },
@@ -192,7 +208,8 @@ private fun SettingsCategoryList(
                 if (index > 0) RowDivider()
                 val scheme = MaterialTheme.colorScheme
                 val (iconContainer, iconContent) = when (category) {
-                    SettingsCategory.APPEARANCE, SettingsCategory.BROWSER ->
+                    SettingsCategory.APPEARANCE, SettingsCategory.BROWSER,
+                    SettingsCategory.AD_BLOCKER ->
                         scheme.tertiaryContainer to scheme.onTertiaryContainer
                     SettingsCategory.DOWNLOADS, SettingsCategory.NOTIFICATIONS ->
                         scheme.primaryContainer to scheme.onPrimaryContainer
