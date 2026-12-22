@@ -79,10 +79,12 @@ jobs:
             --library target/aarch64-linux-android/release/libfluxdl_core.so \
             --language kotlin \
             --out-dir "$GITHUB_WORKSPACE/app/src/main/java"
-          GEN=$(find "$GITHUB_WORKSPACE/app/src/main/java" -name "fluxdl_core.kt" | head -n 1)
+          echo "=== arquivos em src/main/java ==="
+          find "$GITHUB_WORKSPACE/app/src/main/java" -type f -name "*.kt" | sort
+          GEN=$(grep -rlE "(data class|class) DownloadSnapshot" "$GITHUB_WORKSPACE/app/src/main/java" --include="*.kt" | head -n 1)
           echo "bindings gerados em: $GEN"
-          ls -R "$GITHUB_WORKSPACE/app/src/main/java/com/deividpapps/fluxdl" | head -40
-          head -30 "$GEN"
+          test -n "$GEN"
+          head -40 "$GEN"
           # Garante o pacote esperado pelo app (o bindgen pode ignorar o
           # uniffi.toml no modo library e usar o pacote padrão).
           sed -i "s/^package .*/package com.deividpapps.fluxdl.core/" "$GEN"
