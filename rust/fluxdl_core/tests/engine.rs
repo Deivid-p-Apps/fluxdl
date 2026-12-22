@@ -1140,3 +1140,240 @@ fn probe_cookies_json_flows_to_add_download_final_url() {
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
     assert_file_eq(&out, &data);
 }
+
+#[test]
+fn cookie_path_and_expiry_rules() {
+    use fluxdl_core::engine::{cookie_applies, cookie_path_matches};
+    assert!(!cookie_path_matches("/administrator", "/admin"));
+    assert!(cookie_path_matches("/admin", "/admin"));
+    assert!(cookie_path_matches("/admin/x", "/admin"));
+    assert!(cookie_path_matches("/anything", "/"));
+    assert!(cookie_path_matches("/", ""));
+    assert!(cookie_path_matches("", "/"));
+    assert!(!cookie_path_matches("/x", "/admin"));
+    // expires_at 0 => sem expiração; expirado no passado é descartado.
+    assert!(cookie_applies("https", "/x", false, "/", Some(0), 100));
+    assert!(!cookie_applies("https", "/x", false, "/", Some(100), 100));
+    assert!(!cookie_applies("https", "/administrator", false, "/admin", None, 100));
+    assert!(cookie_applies("https", "/admin/x", false, "/admin", None, 100));
+}
+
+fn start_std_redirect_server(
+    redirect_to: Option<String>,
+    required_cookie: Option<String>,
+    data: Vec<u8>,
+    seen: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut buf = [0u8; 8192];
+            let n = match stream.read(&mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut lines = req.split("\r\n");
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let mut cookie: Option<String> = None;
+            let mut range: Option<String> = None;
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("cookie") {
+                        cookie = Some(v.trim().to_string());
+                    } else if k.trim().eq_ignore_ascii_case("range") {
+                        range = Some(v.trim().to_string());
+                    }
+                }
+            }
+            seen.lock().unwrap().push((method.clone(), path.clone(), cookie.clone()));
+            if let Some(target) = &redirect_to {
+                if path == "/start" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+            }
+            if let Some(required) = &required_cookie {
+                let ok = cookie
+                    .as_deref()
+                    .map(|c| c.split(';').any(|p| p.trim() == required.as_str()))
+                    .unwrap_or(false);
+                if !ok {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+            }
+            let total = data.len();
+            let (code, body, extra) = if let Some(rv) = range {
+                let spec = rv.strip_prefix("bytes=").unwrap_or("");
+                let mut sp = spec.split('-');
+                let start: usize = sp.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let end_s = sp.next().unwrap_or("").trim();
+                let end: usize = if end_s.is_empty() {
+                    total.saturating_sub(1)
+                } else {
+                    end_s.parse().unwrap_or(total.saturating_sub(1))
+                };
+                if start >= total {
+                    (
+                        "416 Range Not Satisfiable".to_string(),
+                        Vec::new(),
+                        format!("Content-Range: bytes */{total}\r\n"),
+                    )
+                } else {
+                    let end = end.min(total.saturating_sub(1));
+                    (
+                        "206 Partial Content".to_string(),
+                        data[start..=end].to_vec(),
+                        format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
+                    )
+                }
+            } else {
+                ("200 OK".to_string(), data.clone(), String::new())
+            };
+            let content_length = if method == "HEAD" { total } else { body.len() };
+            let head = format!(
+                "HTTP/1.1 {code}\r\nContent-Length: {content_length}\r\n{extra}Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+struct TestCookieProvider {
+    cookie: Option<String>,
+    url_marker: String,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl fluxdl_core::ffi::CookieProvider for TestCookieProvider {
+    fn cookie_for_url(&self, url: String) -> Option<String> {
+        self.calls.lock().unwrap().push(url.clone());
+        if url.contains(&self.url_marker) {
+            self.cookie.clone()
+        } else {
+            None
+        }
+    }
+}
+
+struct NoopDownloadListener;
+
+impl fluxdl_core::ffi::DownloadListener for NoopDownloadListener {
+    fn on_snapshot(&self, _snapshot: fluxdl_core::model::DownloadSnapshot) {}
+}
+
+#[test]
+fn probe_with_cookies_uses_provider_for_cdn_and_isolates_original_cookie() {
+    use fluxdl_core::ffi::Engine;
+    let data = pattern(120_000, 0);
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let base_b = start_std_redirect_server(
+        None,
+        Some("cdn=1".to_string()),
+        data.clone(),
+        seen_b.clone(),
+    );
+    // Host diferente (127.0.0.2) para o CDN.
+    let target = format!("{base_b}/file").replace("127.0.0.1", "127.0.0.2");
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let base_a = start_std_redirect_server(
+        Some(target.clone()),
+        None,
+        Vec::new(),
+        seen_a.clone(),
+    );
+    let dir = test_dir("probe-provider-ok");
+    let db = dir.join("fluxdl.db");
+    let engine = Engine::new(db.to_str().unwrap(), Box::new(NoopDownloadListener)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = TestCookieProvider {
+        cookie: Some("cdn=1".to_string()),
+        url_marker: "127.0.0.2".to_string(),
+        calls: calls.clone(),
+    };
+    let mut s = spec(format!("{base_a}/start"), &dir.join("out.bin"), 2, None);
+    s.headers.insert("Cookie".into(), "site=1".into());
+    let outcome = engine.probe_with_cookies(s, Box::new(provider));
+    let probe = outcome.probe.as_ref().expect("probe deveria suceder com provider");
+    assert_eq!(probe.final_url, target);
+    assert!(outcome.error.is_none());
+    assert!(calls.lock().unwrap().iter().any(|u| u.contains("127.0.0.2")));
+
+    let reqs_a = seen_a.lock().unwrap().clone();
+    assert!(!reqs_a.is_empty());
+    for (m, p, cookie) in &reqs_a {
+        let c = cookie.clone().unwrap_or_default();
+        assert!(c.contains("site=1"), "Cookie original de A ausente em {m} {p}: {c:?}");
+        assert!(!c.contains("cdn=1"), "Cookie do CDN vazou para A em {m} {p}: {c:?}");
+    }
+    let reqs_b = seen_b.lock().unwrap().clone();
+    assert!(!reqs_b.is_empty());
+    assert!(reqs_b.iter().any(|(m, _, _)| m == "HEAD"), "B deveria receber HEAD");
+    assert!(reqs_b.iter().any(|(m, _, _)| m == "GET"), "B deveria receber GET");
+    for (m, p, cookie) in &reqs_b {
+        let c = cookie.clone().unwrap_or_default();
+        assert!(c.contains("cdn=1"), "Cookie do provider ausente em B {m} {p}: {c:?}");
+        assert!(!c.contains("site=1"), "Cookie de A vazou para B {m} {p}: {c:?}");
+    }
+}
+
+#[test]
+fn probe_with_cookies_returns_final_url_on_cdn_403() {
+    use fluxdl_core::ffi::Engine;
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let base_b = start_std_redirect_server(
+        None,
+        Some("cdn=1".to_string()),
+        pattern(1000, 0),
+        seen_b.clone(),
+    );
+    let target = format!("{base_b}/file").replace("127.0.0.1", "127.0.0.2");
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let base_a = start_std_redirect_server(
+        Some(target.clone()),
+        None,
+        Vec::new(),
+        seen_a.clone(),
+    );
+    let dir = test_dir("probe-provider-403");
+    let db = dir.join("fluxdl.db");
+    let engine = Engine::new(db.to_str().unwrap(), Box::new(NoopDownloadListener)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = TestCookieProvider {
+        cookie: None,
+        url_marker: "127.0.0.2".to_string(),
+        calls: calls.clone(),
+    };
+    let mut s = spec(format!("{base_a}/start"), &dir.join("out.bin"), 2, None);
+    s.headers.insert("Cookie".into(), "site=1".into());
+    let outcome = engine.probe_with_cookies(s, Box::new(provider));
+    assert!(outcome.probe.is_none());
+    assert_eq!(outcome.error.as_deref(), Some("HTTP 403"));
+    assert_eq!(outcome.final_url, target);
+    let reqs_b = seen_b.lock().unwrap().clone();
+    assert!(!reqs_b.is_empty());
+    for (_, _, cookie) in &reqs_b {
+        assert!(cookie.is_none(), "Cookie não deveria ir para B sem provider: {cookie:?}");
+    }
+}

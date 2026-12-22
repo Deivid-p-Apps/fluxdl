@@ -338,7 +338,7 @@ fun schemeFromUrl(url: String): String? {
 /**
  * Credenciais originais (Cookie/Authorization/Proxy-Authorization) só podem
  * seguir para o MESMO host e sem downgrade https -> http (subdomínio conta
- * como host diferente; sem PSL).
+ * como host diferente; sem PSL). Porta é ignorada (credencial é por host).
  */
 fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
     val fromHost = hostFromUrl(fromUrl) ?: return false
@@ -347,6 +347,240 @@ fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
     val fromScheme = schemeFromUrl(fromUrl) ?: return false
     val toScheme = schemeFromUrl(toUrl) ?: return false
     return !(fromScheme == "https" && toScheme == "http")
+}
+
+/** Path de URL puro (vazio vira "/"); tolerante a espaços/não-ASCII. */
+fun pathFromUrl(url: String): String {
+    val trimmed = url.trim()
+    val uriPath = try {
+        java.net.URI(trimmed).rawPath
+    } catch (_: Exception) {
+        null
+    }
+    if (!uriPath.isNullOrEmpty()) {
+        return if (uriPath.startsWith("/")) uriPath else "/$uriPath"
+    }
+    val schemeEnd = trimmed.indexOf("://")
+    val afterScheme = if (schemeEnd >= 0) trimmed.substring(schemeEnd + 3) else trimmed
+    val slash = afterScheme.indexOf('/')
+    if (slash < 0) return "/"
+    val path = afterScheme.substring(slash).substringBefore('?').substringBefore('#')
+    return if (path.isEmpty()) "/" else path
+}
+
+/**
+ * Regra RFC 6265 de path de cookie: igual, ou prefixo seguido de '/', ou
+ * cookiePath terminando em '/'. Paths vazios normalizam para "/".
+ */
+fun cookiePathApplies(requestPath: String, cookiePath: String): Boolean {
+    val rp = if (requestPath.isEmpty()) "/" else requestPath
+    val cp = if (cookiePath.isEmpty()) "/" else cookiePath
+    if (rp == cp) return true
+    if (!rp.startsWith(cp)) return false
+    if (cp.endsWith("/")) return true
+    return rp.length > cp.length && rp[cp.length] == '/'
+}
+
+/** Parser JSON mínimo (objetos, arrays, strings, números, bool, null). */
+private class MiniJson(private val s: String) {
+    private var i = 0
+
+    fun parse(): Any? {
+        skipWs()
+        val value = parseValue()
+        skipWs()
+        if (i != s.length) throw IllegalArgumentException("trailing")
+        return value
+    }
+
+    private fun skipWs() {
+        while (i < s.length && s[i].isWhitespace()) i++
+    }
+
+    private fun parseValue(): Any? {
+        skipWs()
+        if (i >= s.length) throw IllegalArgumentException("eof")
+        return when (val c = s[i]) {
+            '{' -> parseObject()
+            '[' -> parseArray()
+            '"' -> parseString()
+            't' -> {
+                expect("true")
+                true
+            }
+            'f' -> {
+                expect("false")
+                false
+            }
+            'n' -> {
+                expect("null")
+                null
+            }
+            else -> {
+                if (c == '-' || c.isDigit()) parseNumber()
+                else throw IllegalArgumentException("unexpected")
+            }
+        }
+    }
+
+    private fun expect(word: String) {
+        if (!s.startsWith(word, i)) throw IllegalArgumentException("token")
+        i += word.length
+    }
+
+    private fun parseObject(): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        i++
+        skipWs()
+        if (i < s.length && s[i] == '}') {
+            i++
+            return out
+        }
+        while (true) {
+            skipWs()
+            if (i >= s.length || s[i] != '"') throw IllegalArgumentException("key")
+            val key = parseString()
+            skipWs()
+            if (i >= s.length || s[i] != ':') throw IllegalArgumentException("colon")
+            i++
+            val value = parseValue()
+            out[key] = value
+            skipWs()
+            if (i >= s.length) throw IllegalArgumentException("object end")
+            when (s[i]) {
+                ',' -> i++
+                '}' -> {
+                    i++
+                    return out
+                }
+                else -> throw IllegalArgumentException("object sep")
+            }
+        }
+    }
+
+    private fun parseArray(): List<Any?> {
+        val out = ArrayList<Any?>()
+        i++
+        skipWs()
+        if (i < s.length && s[i] == ']') {
+            i++
+            return out
+        }
+        while (true) {
+            out.add(parseValue())
+            skipWs()
+            if (i >= s.length) throw IllegalArgumentException("array end")
+            when (s[i]) {
+                ',' -> i++
+                ']' -> {
+                    i++
+                    return out
+                }
+                else -> throw IllegalArgumentException("array sep")
+            }
+        }
+    }
+
+    private fun parseString(): String {
+        if (i >= s.length || s[i] != '"') throw IllegalArgumentException("string")
+        i++
+        val sb = StringBuilder()
+        while (i < s.length) {
+            val c = s[i++]
+            if (c == '"') return sb.toString()
+            if (c == '\\') {
+                if (i >= s.length) throw IllegalArgumentException("escape")
+                val e = s[i++]
+                when (e) {
+                    '"', '\\', '/' -> sb.append(e)
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    'u' -> {
+                        if (i + 4 > s.length) throw IllegalArgumentException("unicode")
+                        val code = s.substring(i, i + 4).toIntOrNull(16)
+                            ?: throw IllegalArgumentException("unicode hex")
+                        sb.append(code.toChar())
+                        i += 4
+                    }
+                    else -> throw IllegalArgumentException("escape char")
+                }
+            } else {
+                sb.append(c)
+            }
+        }
+        throw IllegalArgumentException("unterminated string")
+    }
+
+    private fun parseNumber(): Any {
+        val start = i
+        if (i < s.length && s[i] == '-') i++
+        while (i < s.length && s[i].isDigit()) i++
+        var isFloat = false
+        if (i < s.length && s[i] == '.') {
+            isFloat = true
+            i++
+            while (i < s.length && s[i].isDigit()) i++
+        }
+        if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+            isFloat = true
+            i++
+            if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+            while (i < s.length && s[i].isDigit()) i++
+        }
+        val token = s.substring(start, i)
+        if (!isFloat) token.toLongOrNull()?.let { return it }
+        return token.toDoubleOrNull() ?: throw IllegalArgumentException("number")
+    }
+}
+
+/**
+ * Extrai do cookies_json (host -> nome -> {value, secure, path, expires_at})
+ * os cookies aplicáveis à URL alvo (host exato, Secure/Path RFC 6265/expiração).
+ * Formato legado (valor string) ou JSON inválido/vazio retorna mapa vazio.
+ * expires_at <= 0 ou null significa sem expiração.
+ */
+private fun jsonMapValue(map: Map<*, *>, key: String): Any? =
+    map.entries.firstOrNull { (it.key as? String) == key }?.value
+
+fun parseProbeCookiesForUrl(
+    cookiesJson: String,
+    targetUrl: String,
+    nowEpochSeconds: Long
+): Map<String, String> {
+    if (cookiesJson.isBlank()) return emptyMap()
+    val parsed = try {
+        MiniJson(cookiesJson).parse()
+    } catch (_: Exception) {
+        return emptyMap()
+    }
+    val root = parsed as? Map<*, *> ?: return emptyMap()
+    val host = hostFromUrl(targetUrl) ?: return emptyMap()
+    val scheme = schemeFromUrl(targetUrl) ?: return emptyMap()
+    val requestPath = pathFromUrl(targetUrl)
+    val hostEntry = root.entries
+        .firstOrNull { (it.key as? String)?.equals(host, ignoreCase = true) == true }
+        ?.value as? Map<*, *> ?: return emptyMap()
+    val out = LinkedHashMap<String, String>()
+    for ((key, value) in hostEntry) {
+        val name = key as? String ?: continue
+        if (name.isBlank()) continue
+        val obj = value as? Map<*, *> ?: continue
+        val cookieValue = jsonMapValue(obj, "value") as? String ?: ""
+        val secure = jsonMapValue(obj, "secure") as? Boolean ?: false
+        if (secure && scheme == "http") continue
+        val cookiePath = (jsonMapValue(obj, "path") as? String)?.ifBlank { "/" } ?: "/"
+        if (!cookiePathApplies(requestPath, cookiePath)) continue
+        val expiresAt = when (val raw = jsonMapValue(obj, "expires_at")) {
+            is Number -> raw.toLong()
+            else -> null
+        }
+        if (expiresAt != null && expiresAt > 0L && nowEpochSeconds >= expiresAt) continue
+        out[name] = cookieValue
+    }
+    return out
 }
 
 data class ProbeResolution(
@@ -421,6 +655,56 @@ fun replaceCookieHeader(headersText: String, cookie: String?): String {
  *   nome vindo de Content-Disposition do listener > fileNameFromUrl(finalUrl)
  *   quando o nome atual é genérico (vazio/"download"/igual ao da URL inicial).
  */
+private fun resolveProbeHeaders(
+    currentUrl: String,
+    currentHeadersText: String,
+    finalUrl: String,
+    cookieForFinalHost: String?,
+    probeCookies: Map<String, String>
+): String {
+    val start = currentUrl.trim()
+    val target = finalUrl.trim().ifBlank { start }
+    val sameHostSafe = isSameHostNoDowngrade(start, target)
+    val existingCookie = if (sameHostSafe) extractCookieHeaderValue(currentHeadersText) else null
+    val merged = LinkedHashMap<String, String>()
+    merged.putAll(parseCookieHeaderPairs(existingCookie))
+    merged.putAll(parseCookieHeaderPairs(cookieForFinalHost))
+    for ((k, v) in probeCookies) {
+        if (k.isNotBlank()) merged[k] = v
+    }
+    val headers = if (sameHostSafe) {
+        currentHeadersText
+    } else {
+        stripSensitiveHeadersForHostChange(currentHeadersText, null)
+    }
+    return replaceCookieHeader(headers, formatCookieHeaderValue(merged))
+}
+
+data class ProbeRetry(
+    val url: String,
+    val headers: Map<String, String>
+)
+
+/**
+ * Monta a segunda fase quando o probe falha após redirect (ex.: 403 no CDN):
+ * tenta diretamente a finalUrl com headers ajustados para o host final
+ * (credenciais originais removidas se cross-host/downgrade; Cookie do
+ * CookieManager + jar do probe mesclados).
+ */
+fun buildRetryAfterProbeRedirect(
+    currentUrl: String,
+    currentHeadersText: String,
+    finalUrl: String,
+    cookieForFinalHost: String?,
+    probeCookies: Map<String, String> = emptyMap()
+): ProbeRetry {
+    val target = finalUrl.trim().ifBlank { currentUrl.trim() }
+    val headerText = resolveProbeHeaders(
+        currentUrl, currentHeadersText, target, cookieForFinalHost, probeCookies
+    )
+    return ProbeRetry(target, parseHeadersText(headerText))
+}
+
 fun resolveProbeOutcome(
     initialUrl: String,
     currentFileName: String,
@@ -434,22 +718,9 @@ fun resolveProbeOutcome(
 ): ProbeResolution {
     val start = initialUrl.trim()
     val resolvedUrl = finalUrl.trim().ifBlank { start }
-    val sameHostSafe = isSameHostNoDowngrade(start, resolvedUrl)
-
-    val existingCookie = if (sameHostSafe) extractCookieHeaderValue(currentHeadersText) else null
-    val merged = LinkedHashMap<String, String>()
-    merged.putAll(parseCookieHeaderPairs(existingCookie))
-    merged.putAll(parseCookieHeaderPairs(cookieForFinalHost))
-    for ((k, v) in probeCookies) {
-        if (k.isNotBlank()) merged[k] = v
-    }
-
-    var headers = if (sameHostSafe) {
-        currentHeadersText
-    } else {
-        stripSensitiveHeadersForHostChange(currentHeadersText, null)
-    }
-    headers = replaceCookieHeader(headers, formatCookieHeaderValue(merged))
+    val headers = resolveProbeHeaders(
+        start, currentHeadersText, resolvedUrl, cookieForFinalHost, probeCookies
+    )
 
     val fileName = if (userEditedName) {
         currentFileName

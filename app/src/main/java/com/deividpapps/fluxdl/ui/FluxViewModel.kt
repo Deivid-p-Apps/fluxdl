@@ -3,6 +3,7 @@ package com.deividpapps.fluxdl.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.deividpapps.fluxdl.core.ChunkInfo
+import com.deividpapps.fluxdl.core.ProbeOutcome
 import com.deividpapps.fluxdl.core.ProbeResult
 import com.deividpapps.fluxdl.data.AppSettings
 import com.deividpapps.fluxdl.data.DownloadCategory
@@ -225,15 +226,23 @@ class FluxViewModel(
         }
     }
 
-    suspend fun probeResult(url: String, headers: Map<String, String>): Result<ProbeResult> {
+    suspend fun probeOutcome(url: String, headers: Map<String, String>): Result<ProbeOutcome> {
         return try {
             Result.success(
                 withContext(Dispatchers.IO) {
-                    repo.probe(url, headers, store.current.proxy.ifBlank { null })
+                    repo.probeOutcome(url, headers, store.current.proxy.ifBlank { null })
                 }
             )
         } catch (t: Throwable) {
-            Result.failure<ProbeResult>(t)
+            Result.failure<ProbeOutcome>(t)
+        }
+    }
+
+    suspend fun probeResult(url: String, headers: Map<String, String>): Result<ProbeResult> {
+        return probeOutcome(url, headers).mapCatching { outcome ->
+            outcome.probe ?: throw IllegalStateException(
+                outcome.error ?: "Falha ao sondar o servidor"
+            )
         }
     }
 

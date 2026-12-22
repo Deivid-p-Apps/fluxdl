@@ -5,6 +5,7 @@ import com.deividpapps.fluxdl.core.ChunkInfo
 import com.deividpapps.fluxdl.core.DownloadSnapshot
 import com.deividpapps.fluxdl.core.DownloadSpec
 import com.deividpapps.fluxdl.core.Engine
+import com.deividpapps.fluxdl.core.ProbeOutcome
 import com.deividpapps.fluxdl.core.ProbeResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +18,9 @@ interface DownloadRepository {
     val snapshots: StateFlow<List<DownloadSnapshot>>
 
     fun probe(url: String, headers: Map<String, String>, proxy: String?): ProbeResult
+
+    /** Probe com CookieProvider (CookieManager) por hop, tolerante a erro HTTP. */
+    fun probeOutcome(url: String, headers: Map<String, String>, proxy: String?): ProbeOutcome
 
     fun add(
         url: String,
@@ -56,6 +60,8 @@ class EngineRepository(
         }
     }
 
+    private val cookieProvider = AndroidCookieProvider()
+
     private fun spec(
         url: String,
         fileName: String,
@@ -88,6 +94,15 @@ class EngineRepository(
         proxy: String?
     ): ProbeResult = engine.probe(
         spec(url, fileNameFromUrl(url), 1, 0, 0, null, headers, 0, proxy, null, null)
+    )
+
+    override fun probeOutcome(
+        url: String,
+        headers: Map<String, String>,
+        proxy: String?
+    ): ProbeOutcome = engine.probeWithCookies(
+        spec(url, fileNameFromUrl(url), 1, 0, 0, null, headers, 0, proxy, null, null),
+        cookieProvider
     )
 
     override fun add(
@@ -185,6 +200,12 @@ class EmptyDownloadRepository : DownloadRepository {
 
     override fun probe(url: String, headers: Map<String, String>, proxy: String?): ProbeResult =
         unavailable()
+
+    override fun probeOutcome(
+        url: String,
+        headers: Map<String, String>,
+        proxy: String?
+    ): ProbeOutcome = unavailable()
 
     override fun add(
         url: String,

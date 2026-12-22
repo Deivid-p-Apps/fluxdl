@@ -13,6 +13,8 @@ import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.addSniffCandidate
 import com.deividpapps.fluxdl.data.addSniffCandidates
 import com.deividpapps.fluxdl.data.buildBrowserHeaders
+import com.deividpapps.fluxdl.data.buildRetryAfterProbeRedirect
+import com.deividpapps.fluxdl.data.cookiePathApplies
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.deriveDownloadFileName
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
@@ -35,6 +37,8 @@ import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
+import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
+import com.deividpapps.fluxdl.data.pathFromUrl
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
@@ -801,6 +805,101 @@ class BrowserUtilsTest {
         assertFalse(DOM_SNIFF_SCRIPT.contains("picture"))
         assertTrue(DOM_SNIFF_SCRIPT.contains("MAX=200"))
         assertTrue(DOM_SNIFF_SCRIPT.contains("a[href][download]"))
+    }
+
+    @Test
+    fun cookiePathAndPathFromUrlRules() {
+        assertFalse(cookiePathApplies("/administrator", "/admin"))
+        assertTrue(cookiePathApplies("/admin", "/admin"))
+        assertTrue(cookiePathApplies("/admin/x", "/admin"))
+        assertTrue(cookiePathApplies("/anything", "/"))
+        assertTrue(cookiePathApplies("/", ""))
+        assertTrue(cookiePathApplies("", "/"))
+        assertFalse(cookiePathApplies("/x", "/admin"))
+
+        assertEquals("/a/b", pathFromUrl("https://x.example/a/b?q=1"))
+        assertEquals("/", pathFromUrl("https://x.example"))
+        assertEquals("/", pathFromUrl("https://x.example?q=1"))
+        assertEquals("/admin", pathFromUrl("https://x.example/admin"))
+    }
+
+    @Test
+    fun parseProbeCookiesForUrl_filtersAndParses() {
+        val json = "{" +
+            "\"cdn.example\":{" +
+            "\"hop\":{\"value\":\"1\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}," +
+            "\"sec\":{\"value\":\"s\",\"secure\":true,\"path\":\"/\",\"expires_at\":0}," +
+            "\"adm\":{\"value\":\"a\",\"secure\":false,\"path\":\"/admin\",\"expires_at\":null}," +
+            "\"exp\":{\"value\":\"e\",\"secure\":false,\"path\":\"/\",\"expires_at\":1000}," +
+            "\"zero\":{\"value\":\"z\",\"secure\":false,\"path\":\"/\",\"expires_at\":0}" +
+            "}" +
+            "}"
+        val https = parseProbeCookiesForUrl(json, "https://cdn.example/file", 500)
+        assertEquals(
+            linkedMapOf("hop" to "1", "sec" to "s", "exp" to "e", "zero" to "z"),
+            https
+        )
+        val http = parseProbeCookiesForUrl(json, "http://cdn.example/file", 500)
+        assertEquals(linkedMapOf("hop" to "1", "exp" to "e", "zero" to "z"), http)
+        // Expirado (now >= expires_at).
+        assertFalse(parseProbeCookiesForUrl(json, "https://cdn.example/file", 1000).containsKey("exp"))
+        // Path /admin não casa /administrator, casa /admin e /admin/x.
+        assertFalse(
+            parseProbeCookiesForUrl(json, "https://cdn.example/administrator", 500).containsKey("adm")
+        )
+        val admin = parseProbeCookiesForUrl(json, "https://cdn.example/admin/x", 500)
+        assertEquals("a", admin["adm"])
+        // Host errado, JSON inválido/vazio e formato legado retornam vazio.
+        assertEquals(emptyMap<String, String>(), parseProbeCookiesForUrl(json, "https://other.example/file", 500))
+        assertEquals(emptyMap<String, String>(), parseProbeCookiesForUrl("", "https://cdn.example/file", 500))
+        assertEquals(emptyMap<String, String>(), parseProbeCookiesForUrl("{", "https://cdn.example/file", 500))
+        assertEquals(
+            emptyMap<String, String>(),
+            parseProbeCookiesForUrl("{\"cdn.example\":{\"hop\":\"1\"}}", "https://cdn.example/file", 500)
+        )
+        // URL sem path vira "/" e inclui cookies de path "/".
+        val noPath = parseProbeCookiesForUrl(json, "https://cdn.example", 500)
+        assertTrue(noPath.containsKey("hop"))
+        assertFalse(noPath.containsKey("adm"))
+
+        // Nome duplicado: último vence, ordem estável (posição do primeiro).
+        val dup = "{\"h.example\":{" +
+            "\"b\":{\"value\":\"1\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}," +
+            "\"a\":{\"value\":\"2\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}," +
+            "\"b\":{\"value\":\"3\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}" +
+            "}}"
+        val parsedDup = parseProbeCookiesForUrl(dup, "https://h.example/", 500)
+        assertEquals(listOf("b", "a"), parsedDup.keys.toList())
+        assertEquals("3", parsedDup["b"])
+    }
+
+    @Test
+    fun buildRetryAfterProbeRedirect_secondPhase() {
+        val headers = "User-Agent: UA\nCookie: site=1\nAuthorization: Bearer x\n" +
+            "Proxy-Authorization: Basic y\nReferer: https://a.example/page"
+        val cross = buildRetryAfterProbeRedirect(
+            currentUrl = "https://a.example/start",
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            cookieForFinalHost = "cdn=1",
+            probeCookies = mapOf("hop" to "1")
+        )
+        assertEquals("https://cdn.example/file", cross.url)
+        assertEquals("UA", cross.headers["User-Agent"])
+        assertFalse(cross.headers.containsKey("Authorization"))
+        assertFalse(cross.headers.containsKey("Proxy-Authorization"))
+        assertEquals("cdn=1; hop=1", cross.headers["Cookie"])
+        assertFalse(cross.headers["Cookie"].orEmpty().contains("site=1"))
+
+        val same = buildRetryAfterProbeRedirect(
+            currentUrl = "https://a.example/start",
+            currentHeadersText = headers,
+            finalUrl = "https://a.example/file",
+            cookieForFinalHost = "sid=new",
+            probeCookies = mapOf("hop" to "1")
+        )
+        assertTrue(same.headers.containsKey("Authorization"))
+        assertEquals("hop=1; sid=new; site=1", same.headers["Cookie"])
     }
 
 }

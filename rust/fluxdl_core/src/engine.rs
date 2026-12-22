@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::db::{row_to_snapshot, Db, DownloadRow};
+use crate::ffi::CookieProvider;
 use crate::model::{
-    now_ms, sanitize_file_name, status as st, ChunkInfo, DownloadSnapshot, DownloadSpec, ProbeResult,
+    now_ms, sanitize_file_name, status as st, ChunkInfo, DownloadSnapshot, DownloadSpec,
+    ProbeOutcome, ProbeResult,
 };
 use crate::ratelimit::RateLimiter;
 use crate::target::Target;
@@ -559,6 +561,57 @@ impl CoreEngine {
         handle.block_on(async move {
             let mut jar: CookieJar = CookieJar::new();
             probe_remote_with_jar(&client, &url, &headers, &mut jar).await
+        })
+    }
+
+    /// Probe tolerante a falha: devolve ProbeOutcome com final_url mesmo em
+    /// erro HTTP após redirect, e consulta `provider` (CookieManager) em cada hop.
+    pub fn probe_spec_outcome_with_provider(
+        &self,
+        spec: &DownloadSpec,
+        provider: Option<&dyn CookieProvider>,
+    ) -> ProbeOutcome {
+        let err_outcome = |msg: String| ProbeOutcome {
+            probe: None,
+            error: Some(msg),
+            final_url: String::new(),
+            cookies_json: "{}".to_string(),
+        };
+        if !is_http_url(&spec.url) {
+            return err_outcome("URL inválida: use http:// ou https://".to_string());
+        }
+        let proxy = spec
+            .proxy
+            .clone()
+            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+        let client = match build_probe_client(proxy.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return err_outcome(e),
+        };
+        let headers = spec.headers.clone();
+        let url = spec.url.clone();
+        let handle = match self.runtime_handle() {
+            Some(h) => h,
+            None => return err_outcome("motor encerrado".to_string()),
+        };
+        handle.block_on(async move {
+            let mut jar: CookieJar = CookieJar::new();
+            let (result, final_url) =
+                probe_remote_core(&client, &url, &headers, &mut jar, provider).await;
+            match result {
+                Ok(probe) => ProbeOutcome {
+                    final_url: probe.final_url.clone(),
+                    cookies_json: probe.cookies_json.clone(),
+                    probe: Some(probe),
+                    error: None,
+                },
+                Err(err) => ProbeOutcome {
+                    probe: None,
+                    error: Some(err),
+                    final_url,
+                    cookies_json: serialize_jar(&jar),
+                },
+            }
         })
     }
 
@@ -1585,8 +1638,25 @@ fn parse_set_cookie(
     ))
 }
 
-/// Regra de envio de um cookie do jar: Secure só em https, path por prefixo
-/// simples, expirados (now >= expires_at) descartados.
+/// Regra RFC 6265 de path de cookie: igual, ou prefixo seguido de '/' (ou
+/// cookie_path terminando em '/'). Paths vazios normalizam para "/".
+pub fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let rp = if request_path.is_empty() { "/" } else { request_path };
+    let cp = if cookie_path.is_empty() { "/" } else { cookie_path };
+    if rp == cp {
+        return true;
+    }
+    if !rp.starts_with(cp) {
+        return false;
+    }
+    if cp.ends_with('/') {
+        return true;
+    }
+    rp.as_bytes().get(cp.len()) == Some(&b'/')
+}
+
+/// Regra de envio de um cookie do jar: Secure só em https, path RFC 6265,
+/// expirados descartados (expires_at <= 0 significa sem expiração).
 pub fn cookie_applies(
     scheme: &str,
     request_path: &str,
@@ -1599,12 +1669,11 @@ pub fn cookie_applies(
         return false;
     }
     if let Some(exp) = expires_at {
-        if now_secs >= exp {
+        if exp > 0 && now_secs >= exp {
             return false;
         }
     }
-    let path = if cookie_path.is_empty() { "/" } else { cookie_path };
-    request_path.starts_with(path)
+    cookie_path_matches(request_path, cookie_path)
 }
 
 fn jar_cookie_pairs_for_request(
@@ -1628,10 +1697,13 @@ fn jar_cookie_pairs_for_request(
 }
 
 /// Seleciona cookies de um hop: em downgrade https->http não envia nada
-/// (nem original nem jar); jar tem precedência sobre o Cookie original.
+/// (nem original, provider ou jar). Precedência: jar > provider (CookieManager
+/// do hop) > Cookie original (só se creds_allowed).
+#[allow(clippy::too_many_arguments)]
 fn select_hop_cookies(
     jar: &CookieJar,
     original_cookies: &HashMap<String, String>,
+    provider_cookies: &HashMap<String, String>,
     creds_allowed: bool,
     downgrade: bool,
     host: &str,
@@ -1647,6 +1719,9 @@ fn select_hop_cookies(
         for (k, v) in original_cookies {
             cookies.insert(k.clone(), v.clone());
         }
+    }
+    for (k, v) in provider_cookies {
+        cookies.insert(k.clone(), v.clone());
     }
     let jar_cookies = jar_cookie_pairs_for_request(jar, host, scheme, path, now_secs);
     for (k, v) in jar_cookies {
@@ -1708,6 +1783,7 @@ async fn send_following_with_jar(
     headers: &HeaderMap,
     range: Option<&str>,
     jar: &mut CookieJar,
+    provider: Option<&dyn CookieProvider>,
 ) -> Result<reqwest::Response, String> {
     let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
     let original_scheme = current.scheme().to_ascii_lowercase();
@@ -1749,9 +1825,18 @@ async fn send_following_with_jar(
             let _ = hop_headers.remove("authorization");
             let _ = hop_headers.remove("proxy-authorization");
         }
+        let provider_cookies = if downgrade {
+            HashMap::new()
+        } else {
+            provider
+                .and_then(|p| p.cookie_for_url(current.as_str().to_string()))
+                .map(|c| parse_cookie_pairs(&c))
+                .unwrap_or_default()
+        };
         let cookies = select_hop_cookies(
             jar,
             &original_cookies,
+            &provider_cookies,
             creds_allowed,
             downgrade,
             &host,
@@ -1826,7 +1911,7 @@ async fn send_following(
     range: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut jar: CookieJar = CookieJar::new();
-    send_following_with_jar(client, method, url, headers, range, &mut jar).await
+    send_following_with_jar(client, method, url, headers, range, &mut jar, None).await
 }
 
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
@@ -1845,19 +1930,33 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string())
 }
 
-async fn probe_remote_with_jar(
+async fn probe_remote_core(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
     jar: &mut CookieJar,
-) -> Result<ProbeResult, String> {
-    let header_map = build_headers(headers)?;
+    provider: Option<&dyn CookieProvider>,
+) -> (Result<ProbeResult, String>, String) {
+    let header_map = match build_headers(headers) {
+        Ok(h) => h,
+        Err(e) => return (Err(e), url.to_string()),
+    };
+    let mut last_final = url.to_string();
     // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
     // para um GET com Range de 1 byte. Se o HEAD declarar tamanho mas não
     // declarar Accept-Ranges, confirmamos com GET Range (não confiamos só no HEAD).
-    if let Ok(resp) =
-        send_following_with_jar(client, Method::HEAD, url, &header_map, None, &mut *jar).await
+    if let Ok(resp) = send_following_with_jar(
+        client,
+        Method::HEAD,
+        url,
+        &header_map,
+        None,
+        &mut *jar,
+        provider,
+    )
+    .await
     {
+        last_final = resp.url().to_string();
         if resp.status().is_success() {
             // Em respostas HEAD o corpo é vazio por definição: o tamanho vem do
             // cabeçalho Content-Length, não do size-hint do corpo.
@@ -1868,29 +1967,35 @@ async fn probe_remote_with_jar(
                 .map(|v| v.to_lowercase().contains("bytes"))
                 .unwrap_or(false);
             if total > 0 && ranges {
-                return Ok(ProbeResult {
+                let probe = ProbeResult {
                     total_bytes: total,
                     supports_ranges: true,
                     etag: header_str(resp.headers(), ETAG.as_str()),
                     last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
-                    final_url: resp.url().to_string(),
+                    final_url: last_final.clone(),
                     content_type: header_str(resp.headers(), "content-type"),
                     content_disposition: header_str(resp.headers(), "content-disposition"),
                     cookies_json: serialize_jar(&*jar),
-                });
+                };
+                return (Ok(probe), last_final);
             }
             // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
         }
     }
-    let resp = send_following_with_jar(
+    let resp = match send_following_with_jar(
         client,
         Method::GET,
         url,
         &header_map,
         Some("bytes=0-0"),
         &mut *jar,
+        provider,
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return (Err(e), last_final),
+    };
     let status = resp.status();
     let headers_resp = resp.headers().clone();
     let final_url = resp.url().to_string();
@@ -1898,45 +2003,57 @@ async fn probe_remote_with_jar(
         let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
             .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
             .unwrap_or(-1);
-        Ok(ProbeResult {
+        let probe = ProbeResult {
             total_bytes: total,
             supports_ranges: true,
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url,
+            final_url: final_url.clone(),
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
             cookies_json: serialize_jar(&*jar),
-        })
+        };
+        (Ok(probe), final_url)
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Recurso vazio: Content-Range: bytes */0
         let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
             .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
             .unwrap_or(0);
-        Ok(ProbeResult {
+        let probe = ProbeResult {
             total_bytes: total,
             supports_ranges: true,
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url,
+            final_url: final_url.clone(),
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
             cookies_json: serialize_jar(&*jar),
-        })
+        };
+        (Ok(probe), final_url)
     } else if status.is_success() {
-        Ok(ProbeResult {
+        let probe = ProbeResult {
             total_bytes: resp.content_length().map(|v| v as i64).unwrap_or(-1),
             supports_ranges: false,
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url,
+            final_url: final_url.clone(),
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
             cookies_json: serialize_jar(&*jar),
-        })
+        };
+        (Ok(probe), final_url)
     } else {
-        Err(format!("HTTP {}", status.as_u16()))
+        (Err(format!("HTTP {}", status.as_u16())), final_url)
     }
+}
+
+async fn probe_remote_with_jar(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    jar: &mut CookieJar,
+) -> Result<ProbeResult, String> {
+    probe_remote_core(client, url, headers, jar, None).await.0
 }
 
 pub async fn probe_remote(
@@ -2071,9 +2188,11 @@ mod cookie_tests {
         );
         let mut original = HashMap::new();
         original.insert("sid".to_string(), "abc".to_string());
+        let no_provider: HashMap<String, String> = HashMap::new();
         let downgrade = select_hop_cookies(
             &jar,
             &original,
+            &no_provider,
             false,
             true,
             "a.example",
@@ -2086,6 +2205,7 @@ mod cookie_tests {
         let https = select_hop_cookies(
             &jar,
             &original,
+            &no_provider,
             true,
             false,
             "a.example",
@@ -2099,6 +2219,7 @@ mod cookie_tests {
         let cross = select_hop_cookies(
             &jar,
             &original,
+            &no_provider,
             false,
             false,
             "b.example",

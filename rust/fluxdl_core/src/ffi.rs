@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::engine::{free_space_for_path_str, CoreEngine, ProgressSink};
-use crate::model::{ChunkInfo, DownloadSnapshot, ProbeResult};
+use crate::model::{ChunkInfo, DownloadSnapshot, ProbeOutcome, DownloadSpec, ProbeResult};
 
 /// Erros exportados (mapeados como exceção selada no Kotlin).
 /// O campo chama-se `msg`: `message` colidiria com `Throwable.message`
@@ -48,6 +48,13 @@ pub trait DownloadListener: Send + Sync {
     fn on_snapshot(&self, snapshot: DownloadSnapshot);
 }
 
+/// Callback do Kotlin para fornecer o Cookie (CookieManager) de uma URL do hop
+/// durante o probe (inclui hosts finais de redirect, como um CDN).
+#[uniffi::export(callback_interface)]
+pub trait CookieProvider: Send + Sync {
+    fn cookie_for_url(&self, url: String) -> Option<String>;
+}
+
 struct ListenerAdapter(Arc<dyn DownloadListener>);
 
 impl ProgressSink for ListenerAdapter {
@@ -86,6 +93,15 @@ impl Engine {
 
     pub fn probe(&self, spec: crate::model::DownloadSpec) -> Result<ProbeResult, EngineError> {
         self.core.probe_spec(&spec).map_err(map_err)
+    }
+
+    pub fn probe_with_cookies(
+        &self,
+        spec: DownloadSpec,
+        provider: Box<dyn CookieProvider>,
+    ) -> ProbeOutcome {
+        self.core
+            .probe_spec_outcome_with_provider(&spec, Some(&*provider))
     }
 
     pub fn pause_download(&self, id: String) -> Result<(), EngineError> {

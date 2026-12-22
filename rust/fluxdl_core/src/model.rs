@@ -82,6 +82,16 @@ pub struct ProbeResult {
     pub cookies_json: String,
 }
 
+/// Resultado de probe tolerante a falha HTTP: carrega final_url mesmo quando
+/// o probe falha (ex.: 403 no CDN após redirect cross-host).
+#[derive(uniffi::Record, Clone, Debug, Default)]
+pub struct ProbeOutcome {
+    pub probe: Option<ProbeResult>,
+    pub error: Option<String>,
+    pub final_url: String,
+    pub cookies_json: String,
+}
+
 /// Um segmento (chunk) do mapa de conexões exibido nos Detalhes.
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct ChunkInfo {

@@ -3,7 +3,6 @@ package com.deividpapps.fluxdl.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -48,19 +47,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.core.ProbeResult
+import com.deividpapps.fluxdl.data.buildRetryAfterProbeRedirect
 import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
-import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.parseHeadersText
+import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
-import com.deividpapps.fluxdl.data.schemeFromUrl
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
     NOW(R.string.now, 0L),
@@ -137,6 +136,60 @@ fun NewDownloadSheet(
         scope.launch { scrollState.animateScrollTo(0) }
     }
 
+    fun safeCookieFor(targetUrl: String): String? {
+        return try {
+            cookieProvider(targetUrl)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun applyProbeSuccess(
+        info: ProbeResult,
+        cookiesJson: String,
+        probedUrl: String,
+        headersStart: String
+    ) {
+        if (!shouldApplyProbeResult(url, probedUrl)) return
+        val finalUrl = info.finalUrl.trim().takeIf { it.isNotEmpty() } ?: probedUrl
+        val nowSecs = System.currentTimeMillis() / 1000
+        val resolution = resolveProbeOutcome(
+            initialUrl = probedUrl,
+            currentFileName = fileName,
+            userEditedName = userEditedName,
+            currentHeadersText = headersStart,
+            finalUrl = finalUrl,
+            contentDisposition = info.contentDisposition,
+            cookieForFinalHost = safeCookieFor(finalUrl),
+            probeCookies = parseProbeCookiesForUrl(
+                cookiesJson.ifBlank { info.cookiesJson },
+                finalUrl,
+                nowSecs
+            ),
+            nameFromDisposition = initialNameFromDisposition
+        )
+        url = resolution.url
+        if (headersText == headersStart) {
+            headersText = resolution.headersText
+        }
+        if (!userEditedName) {
+            fileName = resolution.fileName
+            // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
+            nameEdited = true
+        }
+        val size = formatBytes(info.totalBytes)
+        val ranges = if (info.supportsRanges) rangesYes else rangesNo
+        val mime = info.contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+        probeInfo = if (mime != null) {
+            probeDetailsFmt.format(size, ranges, mime)
+        } else {
+            sizeDetectedFmt.format(size, ranges)
+        }
+    }
+
     fun runProbe() {
         if (probing) return
         val trimmed = url.trim()
@@ -155,55 +208,79 @@ fun NewDownloadSheet(
         probeInfo = null
         probing = true
         val headersAtStart = headersText
+        // Captura o mapa antes da coroutine (evita corrida com edição).
+        val headersMap = parseHeadersText(headersAtStart)
         scope.launch {
-            val result = vm.probeResult(trimmed, parseHeadersText(headersText))
-            probing = false
-            probeResolved = true
-            result.onSuccess { info ->
-                // Descarta resultado obsoleto se o usuário mudou a URL no meio.
-                if (shouldApplyProbeResult(url, trimmed)) {
-                    val finalUrl = info.finalUrl.trim()
-                        .takeIf { it.isNotEmpty() } ?: trimmed
-                    val managerCookie = try {
-                        cookieProvider(finalUrl)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    val jarCookies = probeCookiesForUrl(info.cookiesJson, finalUrl)
-                    val resolution = resolveProbeOutcome(
-                        initialUrl = trimmed,
-                        currentFileName = fileName,
-                        userEditedName = userEditedName,
-                        currentHeadersText = headersAtStart,
-                        finalUrl = finalUrl,
-                        contentDisposition = info.contentDisposition,
-                        cookieForFinalHost = managerCookie,
-                        probeCookies = jarCookies,
-                        nameFromDisposition = initialNameFromDisposition
+            try {
+                val first = vm.probeOutcome(trimmed, headersMap)
+                val firstOutcome = first.getOrNull()
+                if (firstOutcome == null) {
+                    reportError(
+                        probeFailedFmt.format(
+                            first.exceptionOrNull()?.message ?: "Falha ao sondar o servidor"
+                        )
                     )
-                    url = resolution.url
-                    if (headersText == headersAtStart) {
-                        headersText = resolution.headersText
-                    }
-                    if (!userEditedName) {
-                        fileName = resolution.fileName
-                        // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
-                        nameEdited = true
-                    }
-                    val size = formatBytes(info.totalBytes)
-                    val ranges = if (info.supportsRanges) rangesYes else rangesNo
-                    val mime = info.contentType
-                        ?.substringBefore(';')
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                    probeInfo = if (mime != null) {
-                        probeDetailsFmt.format(size, ranges, mime)
+                } else {
+                    val firstProbe = firstOutcome.probe
+                    if (firstProbe != null) {
+                        applyProbeSuccess(
+                            firstProbe,
+                            firstOutcome.cookiesJson,
+                            trimmed,
+                            headersAtStart
+                        )
                     } else {
-                        sizeDetectedFmt.format(size, ranges)
+                        val failureFinalUrl = firstOutcome.finalUrl.trim()
+                        val firstError = firstOutcome.error ?: "Falha ao sondar o servidor"
+                        if (failureFinalUrl.isNotEmpty() &&
+                            failureFinalUrl != trimmed &&
+                            shouldApplyProbeResult(url, trimmed)
+                        ) {
+                            // Segunda fase: refaz o probe direto no host final
+                            // com CookieManager + jar do redirect.
+                            val nowSecs = System.currentTimeMillis() / 1000
+                            val retry = buildRetryAfterProbeRedirect(
+                                currentUrl = trimmed,
+                                currentHeadersText = headersAtStart,
+                                finalUrl = failureFinalUrl,
+                                cookieForFinalHost = safeCookieFor(failureFinalUrl),
+                                probeCookies = parseProbeCookiesForUrl(
+                                    firstOutcome.cookiesJson,
+                                    failureFinalUrl,
+                                    nowSecs
+                                )
+                            )
+                            val second = vm.probeOutcome(retry.url, retry.headers)
+                            val secondOutcome = second.getOrNull()
+                            if (secondOutcome == null) {
+                                reportError(
+                                    probeFailedFmt.format(
+                                        second.exceptionOrNull()?.message ?: firstError
+                                    )
+                                )
+                            } else {
+                                val secondProbe = secondOutcome.probe
+                                if (secondProbe != null) {
+                                    applyProbeSuccess(
+                                        secondProbe,
+                                        secondOutcome.cookiesJson,
+                                        trimmed,
+                                        headersAtStart
+                                    )
+                                } else {
+                                    reportError(
+                                        probeFailedFmt.format(secondOutcome.error ?: firstError)
+                                    )
+                                }
+                            }
+                        } else {
+                            reportError(probeFailedFmt.format(firstError))
+                        }
                     }
                 }
-            }.onFailure { t ->
-                reportError(probeFailedFmt.format(t.message ?: t.javaClass.simpleName))
+            } finally {
+                probing = false
+                probeResolved = true
             }
         }
     }
@@ -446,46 +523,5 @@ fun NewDownloadSheet(
             }
             Spacer(Modifier.height(24.dp))
         }
-    }
-}
-
-/**
- * Extrai do cookies_json (host -> nome -> {value, secure, path, expires_at})
- * os cookies aplicáveis à URL final (host exato, Secure/Path/expiração).
- */
-private fun probeCookiesForUrl(
-    cookiesJson: String,
-    url: String,
-    nowSecs: Long = System.currentTimeMillis() / 1000
-): Map<String, String> {
-    if (cookiesJson.isBlank()) return emptyMap()
-    val host = hostFromUrl(url) ?: return emptyMap()
-    val scheme = schemeFromUrl(url) ?: return emptyMap()
-    val path = try {
-        Uri.parse(url).path ?: "/"
-    } catch (_: Exception) {
-        "/"
-    }
-    return try {
-        val root = JSONObject(cookiesJson)
-        val hostObj = root.optJSONObject(host) ?: return emptyMap()
-        val out = LinkedHashMap<String, String>()
-        val keys = hostObj.keys()
-        while (keys.hasNext()) {
-            val name = keys.next()
-            val obj = hostObj.optJSONObject(name) ?: continue
-            val value = obj.optString("value", "")
-            val secure = obj.optBoolean("secure", false)
-            val cookiePath = obj.optString("path", "/").ifBlank { "/" }
-            val hasExp = obj.has("expires_at") && !obj.isNull("expires_at")
-            val expiresAt = if (hasExp) obj.optLong("expires_at") else null
-            if (secure && scheme == "http") continue
-            if (expiresAt != null && nowSecs >= expiresAt) continue
-            if (!path.startsWith(cookiePath)) continue
-            out[name] = value
-        }
-        out
-    } catch (_: Exception) {
-        emptyMap()
     }
 }
