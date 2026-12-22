@@ -1,0 +1,1261 @@
+//! Motor de download: fila com prioridade, segmentos dinâmicos, retomada
+//! validada, retry com espera exponencial, limites de velocidade e SHA-256.
+
+use futures_util::StreamExt;
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+};
+use reqwest::{Client, Method, Proxy};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+
+use crate::db::{row_to_snapshot, Db, DownloadRow};
+use crate::model::{
+    now_ms, sanitize_file_name, status as st, ChunkInfo, DownloadSnapshot, DownloadSpec, ProbeResult,
+};
+use crate::ratelimit::RateLimiter;
+use crate::target::Target;
+
+/// Destino das fotografias de progresso (adaptado pela ponte UniFFI / testes).
+pub trait ProgressSink: Send + Sync {
+    fn on_snapshot(&self, snapshot: &DownloadSnapshot);
+}
+
+#[derive(Clone)]
+struct Limits {
+    max_concurrent: i32,
+    global_bps: i64,
+    proxy: Option<String>,
+}
+
+struct ChunkState {
+    idx: i32,
+    start: i64,
+    end: i64,
+    done: AtomicI64,
+    running: Mutex<bool>,
+}
+
+impl ChunkState {
+    fn len(&self) -> i64 {
+        self.end - self.start + 1
+    }
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Relaxed) >= self.len()
+    }
+}
+
+struct TaskCtl {
+    cancel: AtomicBool,
+    running: AtomicBool,
+    downloaded: AtomicI64,
+    active_conns: AtomicI32,
+    last_emit: Mutex<Instant>,
+    meter: Mutex<(Instant, i64, f64)>,
+    chunks: Mutex<Option<Arc<Vec<Arc<ChunkState>>>>>,
+    target: Mutex<Option<Arc<Target>>>,
+}
+
+impl TaskCtl {
+    fn new(downloaded: i64) -> Self {
+        TaskCtl {
+            cancel: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            downloaded: AtomicI64::new(downloaded),
+            active_conns: AtomicI32::new(0),
+            last_emit: Mutex::new(Instant::now() - Duration::from_millis(300)),
+            meter: Mutex::new((Instant::now(), downloaded, 0.0)),
+            chunks: Mutex::new(None),
+            target: Mutex::new(None),
+        }
+    }
+}
+
+pub struct CoreEngine {
+    db: Db,
+    sink: Option<Arc<dyn ProgressSink>>,
+    runtime: Mutex<Option<Runtime>>,
+    tasks: Mutex<HashMap<String, Arc<TaskCtl>>>,
+    pending_targets: Mutex<HashMap<String, Arc<Target>>>,
+    limits: Mutex<Limits>,
+    global_limiter: Arc<RateLimiter>,
+    counter: AtomicU64,
+    self_weak: OnceLock<Weak<CoreEngine>>,
+}
+
+impl CoreEngine {
+    pub fn new(db_path: &str, sink: Option<Arc<dyn ProgressSink>>) -> Result<Arc<Self>, String> {
+        let db = Db::open(std::path::Path::new(db_path))?;
+        // Um processo que morreu no meio: DOWNLOADING volta para a fila.
+        if let Ok(rows) = db.list() {
+            for r in &rows {
+                if r.status == st::DOWNLOADING || r.status == st::VERIFYING {
+                    let _ = db.set_fields(
+                        &r.id,
+                        Some(st::QUEUED),
+                        None, None, None, None, None, None, None, None, None, None,
+                    );
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime tokio: {e}"))?;
+        let engine = Arc::new(CoreEngine {
+            db,
+            sink,
+            runtime: Mutex::new(Some(runtime)),
+            tasks: Mutex::new(HashMap::new()),
+            pending_targets: Mutex::new(HashMap::new()),
+            limits: Mutex::new(Limits {
+                max_concurrent: 3,
+                global_bps: 0,
+                proxy: None,
+            }),
+            global_limiter: Arc::new(RateLimiter::new(0)),
+            counter: AtomicU64::new(0),
+            self_weak: OnceLock::new(),
+        });
+        let _ = engine.self_weak.set(Arc::downgrade(&engine));
+        // Agendador: ocupa slots livres respeitando prioridade.
+        if let (Some(rt), Some(me)) = (
+            engine.runtime.lock().unwrap().as_ref(),
+            engine.self_weak.get().and_then(|w| w.upgrade()),
+        ) {
+            rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    me.tick().await;
+                }
+            });
+        }
+        Ok(engine)
+    }
+
+    fn me(&self) -> Option<Arc<Self>> {
+        self.self_weak.get().and_then(|w| w.upgrade())
+    }
+
+    fn spawn_tick(&self) {
+        if let Some(me) = self.me() {
+            if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
+                rt.spawn(async move {
+                    me.tick().await;
+                });
+            }
+        }
+    }
+
+    // ---------- fotografias / progresso ----------
+
+    fn ctl_for(&self, id: &str, downloaded: i64) -> Arc<TaskCtl> {
+        let mut map = self.tasks.lock().unwrap();
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(TaskCtl::new(downloaded)))
+            .clone()
+    }
+
+    fn snapshot_for(&self, id: &str) -> Option<DownloadSnapshot> {
+        let row = self.db.get(id).ok()??;
+        let mut snap = row_to_snapshot(&row, &self.db);
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            let dl = ctl.downloaded.load(Ordering::Relaxed);
+            if dl > snap.downloaded_bytes {
+                snap.downloaded_bytes = dl;
+            }
+            // Velocidade por janela deslizante simples (última medição >= 0,8 s).
+            let mut meter = ctl.meter.lock().unwrap();
+            let now = Instant::now();
+            let elapsed = now.duration_since(meter.0).as_secs_f64();
+            if elapsed >= 0.8 {
+                let delta = (snap.downloaded_bytes - meter.1).max(0) as f64;
+                meter.2 = delta / elapsed;
+                meter.0 = now;
+                meter.1 = snap.downloaded_bytes;
+            }
+            snap.speed_bps = meter.2 as i64;
+            snap.connections_active = ctl.active_conns.load(Ordering::Relaxed);
+            drop(meter);
+        }
+        if snap.speed_bps > 0 && snap.total_bytes > snap.downloaded_bytes {
+            snap.eta_seconds =
+                (snap.total_bytes - snap.downloaded_bytes) / snap.speed_bps.max(1);
+        }
+        Some(snap)
+    }
+
+    fn emit_force(&self, id: &str) {
+        if let (Some(sink), Some(snap)) = (&self.sink, self.snapshot_for(id)) {
+            sink.on_snapshot(&snap);
+        }
+    }
+
+    /// No máximo 4 atualizações por segundo por item.
+    fn emit_throttled(&self, ctl: &TaskCtl, id: &str) {
+        if self.sink.is_none() {
+            return;
+        }
+        {
+            let mut last = ctl.last_emit.lock().unwrap();
+            if last.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        self.emit_force(id);
+    }
+
+    // ---------- fila / agendador ----------
+
+    async fn tick(&self) {
+        let running = self
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.running.load(Ordering::Relaxed))
+            .count() as i32;
+        let (max_concurrent, _) = {
+            let l = self.limits.lock().unwrap();
+            (l.max_concurrent, l.global_bps)
+        };
+        let mut slots = max_concurrent - running;
+        if slots <= 0 {
+            return;
+        }
+        let candidates = match self.db.next_runnable(slots.saturating_mul(4).max(4)) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        for row in candidates {
+            if slots <= 0 {
+                break;
+            }
+            // Aguarda o Kotlin (re)fornecer o fd de um download antigo, se for o caso.
+            let target = match self.target_for_row(&row.id, &row) {
+                Some(t) => t,
+                None => continue,
+            };
+            let ctl = self.ctl_for(&row.id, row.downloaded_bytes);
+            if ctl.running.load(Ordering::Relaxed) {
+                continue;
+            }
+            ctl.cancel.store(false, Ordering::Relaxed);
+            *ctl.target.lock().unwrap() = Some(target);
+            let me = match self.me() {
+                Some(m) => m,
+                None => return,
+            };
+            let id = row.id.clone();
+            if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
+                rt.spawn(async move {
+                    me.run_download(id).await;
+                });
+            }
+            slots -= 1;
+        }
+    }
+
+    fn target_for_row(&self, id: &str, row: &DownloadRow) -> Option<Arc<Target>> {
+        if let Some(t) = self.pending_targets.lock().unwrap().get(id).cloned() {
+            return Some(t);
+        }
+        if let Some(path) = &row.output_path {
+            if let Ok(t) = Target::open_path(std::path::Path::new(path)) {
+                let arc = Arc::new(t);
+                self.pending_targets
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), arc.clone());
+                return Some(arc);
+            }
+        }
+        None
+    }
+
+    // ---------- API pública ----------
+
+    pub fn set_limits(&self, max_concurrent: i32, global_speed_bps: i64, proxy: Option<String>) {
+        {
+            let mut l = self.limits.lock().unwrap();
+            l.max_concurrent = max_concurrent.clamp(1, 32);
+            l.global_bps = global_speed_bps.max(0);
+            l.proxy = proxy;
+        }
+        self.global_limiter.set_limit(global_speed_bps.max(0));
+        self.spawn_tick();
+    }
+
+    pub fn add_download(&self, spec: DownloadSpec, fd: Option<i32>) -> Result<String, String> {
+        if !spec.url.starts_with("http://") && !spec.url.starts_with("https://") {
+            return Err("URL inválida: use http:// ou https://".to_string());
+        }
+        let file_name = {
+            let raw = if spec.file_name.trim().is_empty() {
+                file_name_from_url(&spec.url)
+            } else {
+                spec.file_name.clone()
+            };
+            sanitize_file_name(&raw)
+        };
+        let id = self.new_id();
+        // Destino: fd destacado do Kotlin tem prioridade; senão o caminho.
+        if let Some(fd) = fd {
+            let target = Target::take_fd(fd)?;
+            self.pending_targets.lock().unwrap().insert(id.clone(), Arc::new(target));
+        } else if let Some(path) = &spec.output_path {
+            let target = Target::open_path(std::path::Path::new(path))
+                .map_err(|e| format!("destino: {e}"))?;
+            self.pending_targets.lock().unwrap().insert(id.clone(), Arc::new(target));
+        } else {
+            return Err("sem destino: informe output_path ou um fd válido".to_string());
+        }
+        let now = now_ms();
+        let status = if spec.scheduled_at_ms > now {
+            st::SCHEDULED
+        } else {
+            st::QUEUED
+        };
+        let headers_json = serde_json::to_string(&spec.headers).unwrap_or_else(|_| "{}".into());
+        let row = DownloadRow {
+            id: id.clone(),
+            url: spec.url.clone(),
+            file_name,
+            output_uri: spec.output_uri.clone(),
+            output_path: spec.output_path.clone(),
+            status: status.to_string(),
+            total_bytes: -1,
+            downloaded_bytes: 0,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            connections: spec.connections.clamp(1, 32),
+            priority: spec.priority,
+            per_item_speed_bps: spec.per_item_speed_bps.max(0),
+            expected_sha256: spec.expected_sha256.clone(),
+            actual_sha256: None,
+            headers_json,
+            proxy: spec.proxy.clone(),
+            error: None,
+            message: None,
+            scheduled_at_ms: spec.scheduled_at_ms.max(0),
+            created_at_ms: now,
+            segments_total: 0,
+        };
+        self.db.insert_download(&row)?;
+        self.db.log(&id, "download criado");
+        self.emit_force(&id);
+        self.spawn_tick();
+        Ok(id)
+    }
+
+    pub fn pause_download(&self, id: &str) -> Result<(), String> {
+        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        self.db.set_fields(
+            id, Some(st::PAUSED), None, None, None, None, None, None, None, None, None, None,
+        )?;
+        let _ = row;
+        self.emit_force(id);
+        Ok(())
+    }
+
+    pub fn cancel_download(&self, id: &str) -> Result<(), String> {
+        self.db.get(id)?.ok_or("download não encontrado")?;
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        self.db.set_fields(
+            id, Some(st::CANCELLED), None, None, None, None, None, None, None, None, None, None,
+        )?;
+        self.db.log(id, "cancelado");
+        self.emit_force(id);
+        Ok(())
+    }
+
+    pub fn resume_download(&self, id: &str, fd: Option<i32>) -> Result<(), String> {
+        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        if let Some(fd) = fd {
+            let target = Target::take_fd(fd)?;
+            self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
+        }
+        let ctl = self.ctl_for(id, row.downloaded_bytes);
+        ctl.cancel.store(false, Ordering::Relaxed);
+        ctl.downloaded.store(row.downloaded_bytes, Ordering::Relaxed);
+        let now = now_ms();
+        let status = if row.scheduled_at_ms > now {
+            st::SCHEDULED
+        } else {
+            st::QUEUED
+        };
+        self.db.set_fields(
+            id, Some(status), None, None, None, None, None, Some(None), None, None, None, None,
+        )?;
+        self.emit_force(id);
+        self.spawn_tick();
+        Ok(())
+    }
+
+    pub fn update_url(&self, id: &str, new_url: &str, fd: Option<i32>) -> Result<(), String> {
+        if !new_url.starts_with("http://") && !new_url.starts_with("https://") {
+            return Err("URL inválida: use http:// ou https://".to_string());
+        }
+        self.db.get(id)?.ok_or("download não encontrado")?;
+        if let Some(fd) = fd {
+            let target = Target::take_fd(fd)?;
+            self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
+        }
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            ctl.cancel.store(false, Ordering::Relaxed);
+        }
+        // O progresso é mantido: quem valida ETag/tamanho é a retomada.
+        self.db.set_fields(
+            id, Some(st::QUEUED), None, None, None, None, None, Some(None), None, None, None,
+            Some(new_url),
+        )?;
+        self.db.log(id, "URL atualizada sem perder o progresso");
+        self.emit_force(id);
+        self.spawn_tick();
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: &str, delete_file: bool) -> Result<(), String> {
+        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        self.tasks.lock().unwrap().remove(id);
+        self.pending_targets.lock().unwrap().remove(id);
+        self.db.delete(id)?;
+        if delete_file {
+            if let Some(path) = &row.output_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_downloads(&self) -> Vec<DownloadSnapshot> {
+        match self.db.list() {
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|r| self.snapshot_for(&r.id))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn get_download(&self, id: &str) -> Option<DownloadSnapshot> {
+        self.snapshot_for(id)
+    }
+
+    pub fn chunk_map(&self, id: &str) -> Vec<ChunkInfo> {
+        let mut chunks = self.db.load_chunks(id).unwrap_or_default();
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            if let Some(states) = ctl.chunks.lock().unwrap().clone() {
+                for ch in &mut chunks {
+                    if let Some(s) = states.iter().find(|s| s.idx == ch.idx) {
+                        ch.done_bytes = s.done.load(Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        chunks
+    }
+
+    pub fn probe_spec(&self, spec: &DownloadSpec) -> Result<ProbeResult, String> {
+        let proxy = spec
+            .proxy
+            .clone()
+            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+        let client = build_client(proxy.as_deref())?;
+        let headers = spec.headers.clone();
+        let url = spec.url.clone();
+        let guard = self.runtime.lock().unwrap();
+        let runtime = guard.as_ref().ok_or("motor encerrado")?;
+        runtime.block_on(async move { probe_remote(&client, &url, &headers).await })
+    }
+
+    pub fn shutdown(&self) {
+        for ctl in self.tasks.lock().unwrap().values() {
+            ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(rt) = self.runtime.lock().unwrap().take() {
+            drop(rt);
+        }
+    }
+
+    fn new_id(&self) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        format!("{}-{}-{:x}", now_ms(), n, nanos ^ (n.wrapping_mul(0x9E3779B97F4A7C15)))
+    }
+
+    // ---------- execução ----------
+
+    async fn run_download(self: &Arc<Self>, id: String) {
+        let ctl = self.ctl_for(&id, 0);
+        if ctl
+            .running
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let result = self.run_inner(&id, &ctl).await;
+        ctl.running.store(false, Ordering::Relaxed);
+        ctl.active_conns.store(0, Ordering::Relaxed);
+        if let Err(msg) = result {
+            if !ctl.cancel.load(Ordering::Relaxed) {
+                let _ = self.db.set_fields(
+                    &id,
+                    Some(st::FAILED),
+                    None, None, None, None, None, Some(Some(msg.clone())), None, None, None, None,
+                );
+                self.db.log(&id, &format!("erro: {msg}"));
+                self.emit_force(&id);
+            }
+        }
+    }
+
+    async fn run_inner(self: &Arc<Self>, id: &str, ctl: &Arc<TaskCtl>) -> Result<(), String> {
+        let mut row = self.db.get(id)?.ok_or("download não encontrado")?;
+        let target = {
+            let t = ctl.target.lock().unwrap().clone();
+            match t {
+                Some(t) => t,
+                None => self
+                    .target_for_row(id, &row)
+                    .ok_or("destino indisponível (aguardando o fd do Android)")?,
+            }
+        };
+        *ctl.target.lock().unwrap() = Some(target.clone());
+        let headers: HashMap<String, String> =
+            serde_json::from_str(&row.headers_json).unwrap_or_default();
+        let proxy = row
+            .proxy
+            .clone()
+            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+        let client = build_client(proxy.as_deref())?;
+
+        self.db.set_fields(
+            id, Some(st::DOWNLOADING), None, None, None, None, None, Some(None), None, None, None,
+            None,
+        )?;
+        self.emit_force(id);
+
+        // Sondagem + validação de retomada (Range / ETag / Last-Modified).
+        let probe = probe_remote(&client, &row.url, &headers).await?;
+        let mut downloaded = row.downloaded_bytes.max(0);
+        let changed = validator_changed(&row, &probe);
+        if downloaded > 0 && changed {
+            self.db.replace_chunks(id, &[])?;
+            downloaded = 0;
+            target.set_len(0)?;
+            self.db.log(id, "remoto mudou (ETag/tamanho): recomeçando do zero");
+        }
+        if downloaded > 0 && !probe.supports_ranges {
+            self.db.replace_chunks(id, &[])?;
+            downloaded = 0;
+            target.set_len(0)?;
+            let msg = "servidor sem suporte a Range: retomada impossível, recomeçando";
+            self.db.set_fields(
+                id, None, None, None, None, None, None, None, Some(Some(msg.to_string())), None,
+                Some(0), None,
+            )?;
+            self.db.log(id, msg);
+        }
+        ctl.downloaded.store(downloaded, Ordering::Relaxed);
+        self.db.set_fields(
+            id,
+            None,
+            Some(probe.total_bytes),
+            Some(downloaded),
+            Some(probe.supports_ranges),
+            Some(probe.etag.clone().or_else(|| row.etag.clone())),
+            Some(probe.last_modified.clone().or_else(|| row.last_modified.clone())),
+            None,
+            if downloaded > 0 && changed {
+                Some(Some("arquivo do servidor mudou: recomeçado".to_string()))
+            } else {
+                None
+            },
+            None,
+            None,
+            None,
+        )?;
+        row.total_bytes = probe.total_bytes;
+        row.downloaded_bytes = downloaded;
+        row.supports_ranges = probe.supports_ranges;
+
+        // Espaço livre antes de escrever qualquer byte.
+        if probe.total_bytes > downloaded && probe.total_bytes > 0 {
+            let free = target.free_space();
+            let need = probe.total_bytes - downloaded;
+            if free >= 0 && free < need + 1_000_000 {
+                return Err(format!(
+                    "espaço livre insuficiente: faltam {} bytes",
+                    (need + 1_000_000 - free).max(0)
+                ));
+            }
+        }
+
+        let per_item = Arc::new(RateLimiter::new(row.per_item_speed_bps));
+        let header_map = build_headers(&headers)?;
+
+        if probe.total_bytes == 0 {
+            target.set_len(0)?;
+            self.db.set_fields(id, None, None, Some(0), None, None, None, None, None, None, None, None)?;
+        } else if probe.supports_ranges && probe.total_bytes > 0 {
+            self.download_segmented(id, ctl, &client, &header_map, &target, &per_item, &row, probe.total_bytes)
+                .await?;
+        } else {
+            self.download_single(id, ctl, &client, &headers, &header_map, &target, &per_item, &row)
+                .await?;
+        }
+
+        if ctl.cancel.load(Ordering::Relaxed) {
+            // Pausa/cancelamento já gravaram o estado definitivo.
+            let dl = ctl.downloaded.load(Ordering::Relaxed);
+            let _ = self.db.set_fields(id, None, None, Some(dl), None, None, None, None, None, None, None, None);
+            self.emit_force(id);
+            return Ok(());
+        }
+
+        // Conferência opcional de SHA-256.
+        if let Some(expected) = &row.expected_sha256 {
+            if !expected.trim().is_empty() {
+                self.db.set_fields(
+                    id, Some(st::VERIFYING), None, None, None, None, None, None, None, None, None,
+                    None,
+                )?;
+                self.emit_force(id);
+                let actual = sha256_of_target(&target, probe.total_bytes)?;
+                let _ = self.db.set_fields(
+                    id, None, None, None, None, None, None, None, None, Some(Some(actual.clone())),
+                    None, None,
+                );
+                if !actual.eq_ignore_ascii_case(expected.trim()) {
+                    return Err(format!(
+                        "SHA-256 não confere (esperado {expected}, veio {actual})"
+                    ));
+                }
+            }
+        }
+
+        target.sync();
+        let total = if probe.total_bytes > 0 {
+            probe.total_bytes
+        } else {
+            ctl.downloaded.load(Ordering::Relaxed)
+        };
+        self.db.set_fields(
+            id,
+            Some(st::COMPLETED),
+            Some(total),
+            Some(total),
+            None, None, None, Some(None), Some(None), None, None, None,
+        )?;
+        self.db.log(id, "concluído");
+        self.emit_force(id);
+        Ok(())
+    }
+
+    async fn download_segmented(
+        self: &Arc<Self>,
+        id: &str,
+        ctl: &Arc<TaskCtl>,
+        client: &Client,
+        header_map: &HeaderMap,
+        target: &Arc<Target>,
+        per_item: &Arc<RateLimiter>,
+        row: &DownloadRow,
+        total: i64,
+    ) -> Result<(), String> {
+        // Grade de segmentos reutilizada na retomada; refeita se mudou o arquivo.
+        let mut chunks = if row.downloaded_bytes > 0 {
+            self.db.load_chunks(id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let valid = !chunks.is_empty()
+            && chunks.first().map(|c| c.start_bytes) == Some(0)
+            && chunks.last().map(|c| c.end_bytes) == Some(total - 1);
+        if !valid {
+            chunks = partition(total, row.connections);
+            self.db.replace_chunks(id, &chunks)?;
+            self.db.set_fields(
+                id, None, None, None, None, None, None, None, None, None,
+                Some(chunks.len() as i32), None,
+            )?;
+        }
+        let states: Arc<Vec<Arc<ChunkState>>> = Arc::new(
+            chunks
+                .into_iter()
+                .map(|c| {
+                    Arc::new(ChunkState {
+                        idx: c.idx,
+                        start: c.start_bytes,
+                        end: c.end_bytes,
+                        done: AtomicI64::new(c.done_bytes),
+                        running: Mutex::new(false),
+                    })
+                })
+                .collect(),
+        );
+        *ctl.chunks.lock().unwrap() = Some(states.clone());
+        let conns = (row.connections.clamp(1, 32)) as usize;
+        let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let mut handles = Vec::new();
+        for _ in 0..conns {
+            let me = self.clone();
+            let ctl = ctl.clone();
+            let client = client.clone();
+            let headers = header_map.clone();
+            let target = target.clone();
+            let per_item = per_item.clone();
+            let states = states.clone();
+            let first_error = first_error.clone();
+            let id_owned = id.to_string();
+            handles.push(tokio::spawn(async move {
+                me.worker_loop(
+                    &id_owned, &ctl, &client, &headers, &target, &per_item, &states, &first_error,
+                )
+                .await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(err) = first_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        // Só conclui se todos os segmentos fecharam 100%.
+        let incomplete = states.iter().any(|s| !s.is_done());
+        if incomplete && !ctl.cancel.load(Ordering::Relaxed) {
+            return Err("segmentos incompletos ao final".to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn worker_loop(
+        self: &Arc<Self>,
+        id: &str,
+        ctl: &Arc<TaskCtl>,
+        client: &Client,
+        headers: &HeaderMap,
+        target: &Arc<Target>,
+        per_item: &Arc<RateLimiter>,
+        states: &[Arc<ChunkState>],
+        first_error: &Arc<Mutex<Option<String>>>,
+    ) {
+        loop {
+            if ctl.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            // Roubo de trabalho: pega o próximo segmento livre. A conexão mais
+            // rápida ajuda a mais lenta pegando os segmentos que faltam.
+            let claim: Option<Arc<ChunkState>> = {
+                let mut found = None;
+                for s in states {
+                    if s.is_done() {
+                        continue;
+                    }
+                    let mut running = s.running.lock().unwrap();
+                    if !*running {
+                        *running = true;
+                        found = Some(s.clone());
+                        break;
+                    }
+                }
+                found
+            };
+            let chunk = match claim {
+                Some(c) => c,
+                None => {
+                    // Tudo reivindicado: se todos concluíram, sai; senão espera um pouco.
+                    if states.iter().all(|s| s.is_done()) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    continue;
+                }
+            };
+            ctl.active_conns.fetch_add(1, Ordering::Relaxed);
+            let res = self
+                .download_chunk(id, ctl, client, headers, target, per_item, &chunk)
+                .await;
+            ctl.active_conns.fetch_sub(1, Ordering::Relaxed);
+            *chunk.running.lock().unwrap() = false;
+            if let Err(e) = res {
+                let mut slot = first_error.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(e);
+                }
+                return;
+            }
+        }
+    }
+
+    async fn download_chunk(
+        self: &Arc<Self>,
+        id: &str,
+        ctl: &Arc<TaskCtl>,
+        client: &Client,
+        headers: &HeaderMap,
+        target: &Arc<Target>,
+        per_item: &Arc<RateLimiter>,
+        chunk: &ChunkState,
+    ) -> Result<(), String> {
+        let mut attempt: u32 = 0;
+        loop {
+            if ctl.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let done = chunk.done.load(Ordering::Relaxed);
+            if done >= chunk.len() {
+                return Ok(());
+            }
+            match self
+                .download_chunk_once(id, ctl, client, headers, target, per_item, chunk, done)
+                .await
+            {
+                Ok(()) => {
+                    if chunk.is_done() || ctl.cancel.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    // O stream terminou antes do fim: tenta de novo (queda).
+                    attempt += 1;
+                }
+                Err(e) => {
+                    if e.starts_with("RANGE_IGNORED") {
+                        return Err("o servidor ignorou o Range no meio do download".to_string());
+                    }
+                    attempt += 1;
+                    if attempt >= 5 {
+                        return Err(e);
+                    }
+                }
+            }
+            if attempt >= 5 {
+                return Err("segmento falhou após 5 tentativas".to_string());
+            }
+            // Espera exponencial cancelável: 1s, 2s, 4s, 8s, 16s (tetos 30s).
+            let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
+            let waited = Instant::now();
+            while waited.elapsed() < delay {
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_chunk_once(
+        self: &Arc<Self>,
+        id: &str,
+        ctl: &Arc<TaskCtl>,
+        client: &Client,
+        headers: &HeaderMap,
+        target: &Arc<Target>,
+        per_item: &Arc<RateLimiter>,
+        chunk: &ChunkState,
+        done_at_start: i64,
+    ) -> Result<(), String> {
+        let from = chunk.start + done_at_start;
+        let range_value = format!("bytes={from}-{}", chunk.end);
+        let resp = client
+            .get(&self.db.get(id).map_err(|e| e)?.ok_or("sumiu")?.url)
+            .headers(headers.clone())
+            .header(RANGE, HeaderValue::from_str(&range_value).map_err(|e| e.to_string())?)
+            .send()
+            .await
+            .map_err(|e| format!("rede: {e}"))?;
+        if resp.status() == reqwest::StatusCode::OK && from > chunk.start {
+            return Err("RANGE_IGNORED".to_string());
+        }
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            if resp.status() == reqwest::StatusCode::OK && done_at_start == 0 {
+                // Servidor respondeu 200 ao Range inicial: trata como segmento válido
+                // apenas se o corpo inteiro couber neste segmento (arquivo pequeno).
+                let len = resp.content_length().unwrap_or(0) as i64;
+                if len > 0 && len <= chunk.len() {
+                    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+                    target.write_at(&body, chunk.start as u64)?;
+                    chunk.done.store(body.len() as i64, Ordering::Relaxed);
+                    ctl.downloaded.fetch_add(body.len() as i64, Ordering::Relaxed);
+                    self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))?;
+                    return Ok(());
+                }
+            }
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let mut stream = resp.bytes_stream();
+        let mut since_flush: i64 = 0;
+        while let Some(item) = stream.next().await {
+            if ctl.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let bytes = item.map_err(|e| format!("rede: {e}"))?;
+            self.global_limiter.acquire(bytes.len()).await;
+            per_item.acquire(bytes.len()).await;
+            if ctl.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
+            if offset > chunk.end {
+                break;
+            }
+            let slice = &bytes[..(((chunk.end - offset + 1) as usize).min(bytes.len()))];
+            target.write_at(slice, offset as u64)?;
+            let n = slice.len() as i64;
+            chunk.done.fetch_add(n, Ordering::Relaxed);
+            ctl.downloaded.fetch_add(n, Ordering::Relaxed);
+            since_flush += n;
+            if since_flush >= 256 * 1024 {
+                since_flush = 0;
+                let _ = self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed));
+                let _ = self.db.set_fields(
+                    id, None, None, Some(ctl.downloaded.load(Ordering::Relaxed)), None, None, None,
+                    None, None, None, None, None,
+                );
+                self.emit_throttled(ctl, id);
+            }
+        }
+        let _ = self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_single(
+        self: &Arc<Self>,
+        id: &str,
+        ctl: &Arc<TaskCtl>,
+        client: &Client,
+        headers: &HashMap<String, String>,
+        header_map: &HeaderMap,
+        target: &Arc<Target>,
+        per_item: &Arc<RateLimiter>,
+        row: &DownloadRow,
+    ) -> Result<(), String> {
+        let url = row.url.clone();
+        let mut attempt: u32 = 0;
+        loop {
+            if ctl.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let start = if row.supports_ranges {
+                ctl.downloaded.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            let mut req = client.get(&url).headers(header_map.clone());
+            if start > 0 && row.supports_ranges {
+                req = req.header(
+                    RANGE,
+                    HeaderValue::from_str(&format!("bytes={start}-")).map_err(|e| e.to_string())?,
+                );
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 5 {
+                        return Err(format!("rede: {e}"));
+                    }
+                    sleep_cancellable(ctl, attempt).await;
+                    continue;
+                }
+            };
+            if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                || (resp.status() == reqwest::StatusCode::OK && start == 0)
+            {
+                if resp.status() == reqwest::StatusCode::OK && start > 0 {
+                    // Servidor ignorou o Range: recomeça do zero neste arquivo.
+                    let _ = target.set_len(0);
+                    ctl.downloaded.store(0, Ordering::Relaxed);
+                }
+                let mut offset = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    start
+                } else {
+                    0
+                };
+                let mut stream = resp.bytes_stream();
+                let mut since_flush: i64 = 0;
+                let mut stream_err: Option<String> = None;
+                ctl.active_conns.store(1, Ordering::Relaxed);
+                while let Some(item) = stream.next().await {
+                    if ctl.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match item {
+                        Ok(bytes) => {
+                            self.global_limiter.acquire(bytes.len()).await;
+                            per_item.acquire(bytes.len()).await;
+                            if ctl.cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            target.write_at(&bytes, offset as u64)?;
+                            offset += bytes.len() as i64;
+                            ctl.downloaded.store(offset, Ordering::Relaxed);
+                            since_flush += bytes.len() as i64;
+                            if since_flush >= 256 * 1024 {
+                                since_flush = 0;
+                                let _ = self.db.set_fields(
+                                    id, None, None, Some(offset), None, None, None, None, None,
+                                    None, None, None,
+                                );
+                                self.emit_throttled(ctl, id);
+                            }
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("rede: {e}"));
+                            break;
+                        }
+                    }
+                }
+                ctl.active_conns.store(0, Ordering::Relaxed);
+                let _ = self.db.set_fields(
+                    id, None, None, Some(ctl.downloaded.load(Ordering::Relaxed)), None, None,
+                    None, None, None, None, None, None,
+                );
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if let Some(e) = stream_err {
+                    attempt += 1;
+                    if attempt >= 5 {
+                        return Err(e);
+                    }
+                    sleep_cancellable(ctl, attempt).await;
+                    continue;
+                }
+                return Ok(());
+            }
+            attempt += 1;
+            if attempt >= 5 {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            sleep_cancellable(ctl, attempt).await;
+            let _ = headers;
+        }
+    }
+}
+
+async fn sleep_cancellable(ctl: &TaskCtl, attempt: u32) {
+    let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
+    let started = Instant::now();
+    while started.elapsed() < delay {
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn partition(total: i64, connections: i32) -> Vec<ChunkInfo> {
+    if total <= 0 {
+        return Vec::new();
+    }
+    let conns = connections.clamp(1, 32) as i64;
+    // Alvo: cerca de 8 segmentos por conexão, entre 256 KiB e 64 MiB cada.
+    let mut chunk_len = total / (conns * 8).max(1);
+    chunk_len = chunk_len.clamp(256 * 1024, 64 * 1024 * 1024);
+    if total < chunk_len {
+        chunk_len = total;
+    }
+    let mut out = Vec::new();
+    let mut start = 0i64;
+    let mut idx = 0i32;
+    while start < total {
+        let end = (start + chunk_len - 1).min(total - 1);
+        out.push(ChunkInfo {
+            idx,
+            start_bytes: start,
+            end_bytes: end,
+            done_bytes: 0,
+        });
+        start = end + 1;
+        idx += 1;
+    }
+    out
+}
+
+fn validator_changed(row: &DownloadRow, probe: &ProbeResult) -> bool {
+    let etag_changed = match (&row.etag, &probe.etag) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    let modified_changed = match (&row.last_modified, &probe.last_modified) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    let size_changed = row.total_bytes > 0 && probe.total_bytes > 0 && row.total_bytes != probe.total_bytes;
+    etag_changed || modified_changed || size_changed
+}
+
+fn build_client(proxy: Option<&str>) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .cookie_store(true)
+        .user_agent("FluxDL/0.1 (Android; Rust)");
+    if let Some(p) = proxy {
+        let p = p.trim();
+        if !p.is_empty() {
+            builder = builder.proxy(Proxy::all(p).map_err(|e| format!("proxy: {e}"))?);
+        }
+    }
+    builder.build().map_err(|e| format!("cliente HTTP: {e}"))
+}
+
+fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
+    let mut out = HeaderMap::new();
+    for (k, v) in map {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| format!("cabeçalho inválido '{k}': {e}"))?;
+        let value =
+            HeaderValue::from_str(v.trim()).map_err(|e| format!("valor inválido em '{k}': {e}"))?;
+        out.insert(name, value);
+    }
+    Ok(out)
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string())
+}
+
+pub async fn probe_remote(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<ProbeResult, String> {
+    let header_map = build_headers(headers)?;
+    // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
+    // para um GET com Range de 1 byte.
+    if let Ok(resp) = client.request(Method::HEAD, url).headers(header_map.clone()).send().await {
+        if resp.status().is_success() {
+            let total = resp.content_length().map(|v| v as i64).unwrap_or(-1);
+            let ranges = header_str(resp.headers(), ACCEPT_RANGES.as_str())
+                .map(|v| v.to_lowercase().contains("bytes"))
+                .unwrap_or(false);
+            return Ok(ProbeResult {
+                total_bytes: total,
+                supports_ranges: ranges,
+                etag: header_str(resp.headers(), ETAG.as_str()),
+                last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
+                final_url: resp.url().to_string(),
+            });
+        }
+    }
+    let resp = client
+        .request(Method::GET, url)
+        .headers(header_map)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .map_err(|e| format!("rede: {e}"))?;
+    let status = resp.status();
+    let headers_resp = resp.headers().clone();
+    let final_url = resp.url().to_string();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
+            .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
+            .unwrap_or(-1);
+        Ok(ProbeResult {
+            total_bytes: total,
+            supports_ranges: true,
+            etag: header_str(&headers_resp, ETAG.as_str()),
+            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
+            final_url,
+        })
+    } else if status.is_success() {
+        Ok(ProbeResult {
+            total_bytes: resp.content_length().map(|v| v as i64).unwrap_or(-1),
+            supports_ranges: false,
+            etag: header_str(&headers_resp, ETAG.as_str()),
+            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
+            final_url,
+        })
+    } else {
+        Err(format!("HTTP {}", status.as_u16()))
+    }
+}
+
+fn sha256_of_target(target: &Target, total: i64) -> Result<String, String> {
+    let len = if total > 0 { total } else { target.len() };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
+    while (offset as i64) < len {
+        let n = target.read_at(&mut buf, offset)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        offset += n as u64;
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+pub fn file_name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next().unwrap_or("download");
+    let decoded = percent_decode(last);
+    if decoded.is_empty() {
+        "download".to_string()
+    } else {
+        decoded
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn free_space_for_path_str(path: &str) -> i64 {
+    crate::target::free_space_for_path(std::path::Path::new(path))
+}
+
+pub fn default_download_dir() -> PathBuf {
+    std::env::temp_dir()
+}

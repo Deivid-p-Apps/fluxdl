@@ -1,0 +1,40 @@
+[package]
+name = "fluxdl_core"
+version = "0.1.0"
+edition = "2021"
+description = "FluxDL: motor de downloads segmentados em Rust (tokio + reqwest/rustls + SQLite) exposto via UniFFI"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "fluxdl_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+# Ponte para Kotlin (proc-macros + geração de bindings em modo library).
+uniffi = { version = "0.29", features = ["cli"] }
+# Runtime assíncrono dos downloads.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync", "fs", "macros", "io-util"] }
+# HTTP/HTTPS com TLS puro Rust (rustls), cookies, redirects e proxy.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "cookies", "socks"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Persistência: estado dos downloads e de cada segmento.
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SHA-256 em streaming para arquivos grandes.
+sha2 = "0.11"
+# dup/fstatvfs/statvfs (descritor do MediaStore/SAF e espaço livre).
+libc = "0.2"
+
+[dev-dependencies]
+sha2 = "0.11"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
