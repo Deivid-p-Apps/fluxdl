@@ -770,7 +770,8 @@ fun BrowserScreen(
                                         if (multiple) {
                                             fileChooserMultipleLauncher.launch(mimeTypes)
                                         } else {
-                                            fileChooserSingleLauncher.launch(mimeTypes.first())
+                                            // OpenDocument recebe Array<String> (todos os MIMEs aceitos).
+                                            fileChooserSingleLauncher.launch(mimeTypes)
                                         }
                                         true
                                     } catch (_: Exception) {

@@ -343,7 +343,7 @@ class BrowserUtilsTest {
         assertFalse(isValidHeaderName(""))
         assertFalse(isValidHeaderName("Bad Name"))
         assertFalse(isValidHeaderName("Bad:Name"))
-        assertFalse(isValidHeaderName("Linha"))
+        assertTrue(isValidHeaderName("Linha"))
 
         assertNull(invalidHeaderLine("User-Agent: ok\nX-Test: a:b"))
         assertEquals("Bad Name", invalidHeaderLine("Bad Name: x"))
