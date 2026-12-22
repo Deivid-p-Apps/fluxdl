@@ -657,7 +657,8 @@ class BrowserUtilsTest {
         assertEquals("file.mp4", downgrade.fileName)
         assertFalse(downgrade.headersText.contains("Authorization"))
         assertFalse(downgrade.headersText.contains("Cookie"))
-        assertTrue(downgrade.headersText.contains("Referer:"))
+        // Downgrade https->http suprime o Referer inteiro (ciclo 5).
+        assertFalse(downgrade.headersText.contains("Referer:"))
 
         val sub = resolveProbeOutcome(
             initialUrl = "https://a.example/get",
@@ -1012,7 +1013,8 @@ class BrowserUtilsTest {
         assertTrue(edited.contains("X-Custom: editado"))
         assertTrue(edited.contains("Authorization: Bearer x"))
         assertTrue(edited.contains("Cookie: challenge=1; mgr=1; old=1"))
-        // Cross-host em headers editados remove credenciais originais.
+        // Cross-host em headers editados: allowlist do ciclo 5 — só headers
+        // seguros viajam; X-Custom e credenciais originais ficam.
         val editedCross = mergeProbeCookiesIntoEditedHeaders(
             currentHeadersText = "X-Custom: editado\nCookie: old=1\nAuthorization: Bearer x",
             initialUrl = "https://site.example/start",
@@ -1020,7 +1022,7 @@ class BrowserUtilsTest {
             cookieForFinalHost = "mgr=1",
             probeCookies = mapOf("challenge" to "1")
         )
-        assertTrue(editedCross.contains("X-Custom: editado"))
+        assertFalse(editedCross.contains("X-Custom"))
         assertFalse(editedCross.contains("Authorization"))
         assertFalse(editedCross.contains("old=1"))
         assertTrue(editedCross.contains("Cookie: challenge=1; mgr=1"))
