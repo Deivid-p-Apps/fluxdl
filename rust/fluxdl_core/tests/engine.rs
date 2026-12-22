@@ -2441,8 +2441,12 @@ async fn start_version_server(
                         if let Some(v) = &if_range {
                             st.seen_if_range.push(v.clone());
                         }
-                        if st.flip_on_first_range_get && st.current == 1 {
-                            // A versão muda entre o probe e o chunk.
+                        if st.flip_on_first_range_get
+                            && st.current == 1
+                            && range != Some((0, 0))
+                        {
+                            // A versão muda entre o probe (HEAD + GET
+                            // Range 0-0) e o primeiro chunk.
                             st.current = 2;
                         }
                     }
