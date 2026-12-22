@@ -1996,13 +1996,13 @@ impl CoreEngine {
             &original_host,
             parsed_original
                 .as_ref()
-                .and_then(|u| u.port_or_known_port())
+                .map(|u| effective_port(u))
                 .unwrap_or(0),
             &final_scheme,
             &final_host,
             parsed_final
                 .as_ref()
-                .and_then(|u| u.port_or_known_port())
+                .map(|u| effective_port(u))
                 .unwrap_or(0),
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
@@ -3892,7 +3892,18 @@ fn default_port(scheme: &str) -> u16 {
 /// (`example.com:8443` não recebe credencial de `example.com`), com uma
 /// exceção: upgrade http->https nas portas padrão dos dois esquemas
 /// (80 -> 443) continua permitido. Sem PSL: comparação direta.
-pub fn is_same_host_no_downgrade(
+pub /// Porta efetiva: explícita ou padrão do scheme (a versão do `url`
+/// aqui não expõe `port_or_known_port`).
+fn effective_port(url: &reqwest::Url) -> u16 {
+    url.port().unwrap_or(match url.scheme() {
+        "https" | "wss" => 443,
+        "http" | "ws" => 80,
+        "ftp" => 21,
+        _ => 0,
+    })
+}
+
+fn is_same_host_no_downgrade(
     original_scheme: &str,
     original_host: &str,
     original_port: u16,
@@ -4012,7 +4023,7 @@ async fn send_following_with_jar(
         .host_str()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let original_port = current.port_or_known_port().unwrap_or(0);
+    let original_port = effective_port(&current);
     let original_cookies = headers
         .get("cookie")
         .and_then(|v| v.to_str().ok())
@@ -4040,7 +4051,7 @@ async fn send_following_with_jar(
             original_port,
             &scheme,
             &host,
-            current.port_or_known_port().unwrap_or(0),
+            effective_port(&current),
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
             && scheme.eq_ignore_ascii_case("http");
