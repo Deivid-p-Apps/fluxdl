@@ -152,8 +152,9 @@ class FluxViewModel(
         var histories: Map<String, List<Float>> = emptyMap()
         var totalHistory: List<Float> = emptyList()
         viewModelScope.launch {
+            // StateFlow já funde valores iguais (operator fusion):
+            // distinctUntilChanged aqui é deprecado e sem efeito.
             repo.snapshots
-                .distinctUntilChanged()
                 .map { snaps ->
                     val ui = snaps.map { it.toUi() }
                     val st = _state.value
