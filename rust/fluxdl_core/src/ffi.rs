@@ -6,21 +6,23 @@ use crate::engine::{free_space_for_path_str, CoreEngine, ProgressSink};
 use crate::model::{ChunkInfo, DownloadSnapshot, ProbeResult};
 
 /// Erros exportados (mapeados como exceção selada no Kotlin).
+/// O campo chama-se `msg`: `message` colidiria com `Throwable.message`
+/// no código Kotlin gerado pelo UniFFI.
 #[derive(uniffi::Error, Debug)]
 pub enum EngineError {
-    Io { message: String },
-    Http { message: String },
-    Invalid { message: String },
-    Database { message: String },
+    Io { msg: String },
+    Http { msg: String },
+    Invalid { msg: String },
+    Database { msg: String },
 }
 
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EngineError::Io { message }
-            | EngineError::Http { message }
-            | EngineError::Invalid { message }
-            | EngineError::Database { message } => write!(f, "{message}"),
+            EngineError::Io { msg }
+            | EngineError::Http { msg }
+            | EngineError::Invalid { msg }
+            | EngineError::Database { msg } => write!(f, "{msg}"),
         }
     }
 }
@@ -30,13 +32,13 @@ impl std::error::Error for EngineError {}
 fn map_err(msg: String) -> EngineError {
     let lower = msg.to_lowercase();
     if lower.contains("sqlite") || lower.contains("banco") {
-        EngineError::Database { message: msg }
+        EngineError::Database { msg }
     } else if lower.starts_with("http") || lower.contains("rede") || lower.contains("proxy") {
-        EngineError::Http { message: msg }
+        EngineError::Http { msg }
     } else if lower.contains("url") || lower.contains("inválid") || lower.contains("inval") || lower.contains("destino") {
-        EngineError::Invalid { message: msg }
+        EngineError::Invalid { msg }
     } else {
-        EngineError::Io { message: msg }
+        EngineError::Io { msg }
     }
 }
 
