@@ -3397,9 +3397,13 @@ fn is_http_url(url: &str) -> bool {
 /// Retry-After). 5xx é transitório exceto 501 (não implementado não
 /// passa a existir). 3xx sem Location utilizável e qualquer outro
 /// status inesperado aqui é permanente: repetir a mesma requisição
-/// rende a mesma resposta.
+/// rende a mesma resposta. 2xx nunca é fatal: o single confere esta
+/// classificação antes do ramo de sucesso (200/206), e o fallback
+/// single do RANGE_IGNORED recebe justamente um 200 — classificá-lo
+/// fatal derrubava o download que o fallback ia concluir.
 fn is_fatal_http_code(code: u16) -> bool {
     match code {
+        200..=299 => false,
         408 | 429 => false,
         400..=499 => true,
         500..=599 => code == 501,
@@ -4596,6 +4600,11 @@ mod cookie_tests {
         // Transitórios: limite, timeout e servidor sobrecarregado.
         for code in [408, 429, 500, 502, 503, 504] {
             assert!(!is_fatal_http_code(code), "{code} deveria ser transitório");
+        }
+        // Sucesso nunca é fatal: o single confere a classificação antes
+        // do ramo 200/206, e o fallback do RANGE_IGNORED recebe 200.
+        for code in [200, 206] {
+            assert!(!is_fatal_http_code(code), "{code} nunca deveria ser fatal");
         }
         // AttemptError::http carrega Retry-After só no transitório.
         let mut headers = HeaderMap::new();
