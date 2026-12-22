@@ -3,9 +3,23 @@ package com.deividpapps.fluxdl.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import kotlinx.coroutines.launch
 
-/** Retomada ao reiniciar o aparelho (se o usuário ativou nas Configurações). */
+private const val TAG = "FluxDL"
+
+/**
+ * Retomada ao reiniciar o aparelho (se o usuário ativou nas Configurações).
+ *
+ * goAsync + trabalho fora da main thread: iniciar o motor Rust dentro do
+ * onReceive travava a main thread (risco de ANR) e, sem goAsync, o processo
+ * podia ser morto assim que o onReceive retornasse, antes de agendar o job.
+ *
+ * No Android 14+ o UIDT não pode ser agendado a partir do boot (app não
+ * está visível); o schedule cai para o job comum de reserva e é promovido
+ * a UIDT quando o usuário abrir o app. Nada aqui pode crashar: toda falha
+ * vira Log.w e os downloads continuam retomáveis do SQLite.
+ */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -14,10 +28,18 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             return
         }
-        DownloadRuntime.init(context)
+        val appContext = context.applicationContext
+        val pending = goAsync()
         DownloadRuntime.scope.launch {
-            DownloadRuntime.resumeIncomplete(context, includePaused = true)
-            DownloadRuntime.ensureBackground(context)
+            try {
+                DownloadRuntime.init(appContext)
+                DownloadRuntime.resumeIncomplete(appContext, includePaused = true)
+                DownloadRuntime.ensureBackground(appContext, force = true)
+            } catch (e: Exception) {
+                Log.w(TAG, "retomada no boot falhou", e)
+            } finally {
+                pending.finish()
+            }
         }
     }
 }
@@ -26,15 +48,36 @@ class BootReceiver : BroadcastReceiver() {
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val id = intent?.getStringExtra(EXTRA_ID) ?: return
-        DownloadRuntime.init(context)
+        val action = intent.action
+        if (action != ACTION_PAUSE && action != ACTION_RESUME &&
+            action != ACTION_CANCEL
+        ) {
+            return
+        }
+        val appContext = context.applicationContext
+        val pending = goAsync()
         DownloadRuntime.scope.launch {
-            val repo = DownloadRuntime.repository() ?: return@launch
-            when (intent.action) {
-                ACTION_PAUSE -> runCatching { repo.pause(id) }
-                ACTION_RESUME -> runCatching { repo.resume(id) }
-                ACTION_CANCEL -> runCatching { repo.cancel(id) }
+            try {
+                DownloadRuntime.init(appContext)
+                val repo = DownloadRuntime.repository()
+                if (repo == null) {
+                    Log.w(TAG, "ação de notificação sem motor disponível: $action")
+                    return@launch
+                }
+                val result = when (action) {
+                    ACTION_PAUSE -> runCatching { repo.pause(id) }
+                    ACTION_RESUME -> runCatching { repo.resume(id) }
+                    else -> runCatching { repo.cancel(id) }
+                }
+                result.onFailure { e ->
+                    Log.w(TAG, "ação de notificação falhou ($action, id=$id)", e)
+                }
+                DownloadRuntime.ensureBackground(appContext, force = true)
+            } catch (e: Exception) {
+                Log.w(TAG, "ação de notificação falhou ($action)", e)
+            } finally {
+                pending.finish()
             }
-            DownloadRuntime.ensureBackground(context)
         }
     }
 

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.deividpapps.fluxdl.MainActivity
 import com.deividpapps.fluxdl.R
@@ -92,10 +93,21 @@ object DownloadNotifications {
                 )
                 builder.setProgress(0, 0, true)
             }
-            else -> {
+            queued > 0 -> {
+                builder.setContentTitle(context.getString(R.string.notif_queued))
+                builder.setContentText("$queued ${context.getString(R.string.queued)}")
+                builder.setProgress(0, 0, true)
+            }
+            paused.isNotEmpty() -> {
                 builder.setContentTitle(context.getString(R.string.notif_paused))
                 builder.setContentText("${paused.size} ${context.getString(R.string.status_paused)}")
                 builder.setProgress(0, 0, false)
+            }
+            else -> {
+                // Lista vazia: notificação inicial do job/FGS antes de o
+                // motor publicar os snapshots. Nunca "0 pausados".
+                builder.setContentTitle(context.getString(R.string.notif_preparing))
+                builder.setProgress(0, 0, true)
             }
         }
 
@@ -122,8 +134,10 @@ object DownloadNotifications {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
             nm.notify(DownloadForegroundService.NOTIF_ID, build(context, list))
-        } catch (_: Exception) {
-            // Sem permissão de notificação, a UI continua funcionando.
+        } catch (e: Exception) {
+            // POST_NOTIFICATIONS negada não lança aqui (só não exibe);
+            // exceção de verdade fica logada em vez de sumir.
+            Log.w("FluxDL", "notify de progresso falhou", e)
         }
     }
 }

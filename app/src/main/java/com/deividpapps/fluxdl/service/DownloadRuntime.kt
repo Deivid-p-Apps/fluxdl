@@ -56,6 +56,8 @@ object DownloadRuntime {
     fun init(context: Context): Engine? {
         engine?.let { return it }
         val appContext = context.applicationContext
+        // Antes de qualquer activity: visibilidade real p/ agendar UIDT.
+        DownloadJobService.trackVisibility(appContext)
         if (settingsStore == null) settingsStore = SettingsStore(appContext)
         if (targets == null) targets = OutputTargets(appContext)
         DownloadNotifications.createChannel(appContext)
@@ -129,6 +131,8 @@ object DownloadRuntime {
                     settings.globalSpeedBps,
                     settings.proxy.ifBlank { null }
                 )
+            }.onFailure { err ->
+                Log.w("FluxDL", "setLimits falhou", err)
             }
         }
     }
@@ -168,7 +172,7 @@ object DownloadRuntime {
 
     /** Retoma itens pendentes (e pausados, no boot) se o usuário permitiu. */
     fun resumeIncomplete(context: Context, includePaused: Boolean) {
-        val e = init(context) ?: return
+        init(context) ?: return
         val settings = settingsStore?.current ?: return
         if (!settings.autoResume) return
         val repo = repository() ?: return
@@ -177,55 +181,74 @@ object DownloadRuntime {
                 (includePaused && snap.status == "PAUSED") ||
                 (includePaused && snap.status == "FAILED")
             if (should) {
-                runCatching { repo.resume(snap.id) }
+                runCatching { repo.resume(snap.id) }.onFailure { e ->
+                    Log.w("FluxDL", "resumeIncomplete falhou para ${snap.id}", e)
+                }
             }
         }
-        val _unused = e
-        ensureBackground(context)
+        ensureBackground(context, force = true)
     }
 
-    fun ensureBackground(context: Context) {
+    /** Evita cancel/stopService a cada snapshot quando nada está rodando. */
+    @Volatile
+    private var backgroundEnsured = false
+
+    /**
+     * Garante o mecanismo que mantém o processo vivo com download pendente:
+     * job UIDT no Android 14+ (com job comum de reserva quando o app não
+     * está visível), foreground service antes disso. Chamado de callbacks
+     * do motor a cada snapshot, daí o freio de 5 s; [force] fura o freio
+     * em boot/ação de notificação/timeout do FGS, onde não haverá outro
+     * snapshot tão cedo para tentar de novo.
+     *
+     * Nenhuma falha aqui pode derrubar quem chamou — mas toda falha é
+     * logada: engolir em silêncio foi o que escondeu o ANR de background.
+     */
+    fun ensureBackground(context: Context, force: Boolean = false) {
         engine ?: return
-        val list = _snapshots.value
-        val anyPending = list.any {
-            it.status == "DOWNLOADING" || it.status == "VERIFYING" ||
-                it.status == "QUEUED" || it.status == "SCHEDULED"
-        }
+        val appContext = context.applicationContext
+        val anyPending = _snapshots.value.any { isPendingStatus(it.status) }
         if (!anyPending) {
-            stopBackground(context)
+            if (backgroundEnsured) {
+                backgroundEnsured = false
+                stopBackground(appContext)
+            }
             return
         }
         val now = System.currentTimeMillis()
-        if (now - lastBackgroundEnsureMs < 5_000) return
+        if (!force && now - lastBackgroundEnsureMs < 5_000) return
         lastBackgroundEnsureMs = now
+        backgroundEnsured = true
         val wifiOnly = settingsStore?.current?.wifiOnly ?: false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            DownloadJobService.schedule(context.applicationContext, wifiOnly)
+            DownloadJobService.schedule(appContext, wifiOnly)
         } else {
             try {
-                val intent = Intent(context, DownloadForegroundService::class.java)
+                val intent = Intent(appContext, DownloadForegroundService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
+                    appContext.startForegroundService(intent)
                 } else {
-                    context.startService(intent)
+                    appContext.startService(intent)
                 }
-            } catch (_: Exception) {
-                // Restrição de background: o job/serviço tenta de novo na próxima.
+            } catch (e: Exception) {
+                // Android 12+: startForegroundService de background sem
+                // isenção lança ForegroundServiceStartNotAllowedException.
+                // O download segue no processo; o próximo snapshot/boot
+                // tenta de novo. Logado, nunca silencioso.
+                Log.w("FluxDL", "startForegroundService recusado", e)
             }
         }
     }
 
-    /** Chamado pelo JobService do Android 14+: ali, quem notifica é o próprio job. */
-    fun ensureForegroundFallback(context: Context) {
-        // Nada adicional: DownloadJobService publica a notificação de progresso.
-        val _ctx = context
-    }
-
     fun stopBackground(context: Context) {
-        DownloadJobService.cancel(context.applicationContext)
+        val appContext = context.applicationContext
+        DownloadJobService.cancel(appContext)
         try {
-            context.stopService(Intent(context, DownloadForegroundService::class.java))
-        } catch (_: Exception) {
+            appContext.stopService(
+                Intent(appContext, DownloadForegroundService::class.java),
+            )
+        } catch (e: Exception) {
+            Log.w("FluxDL", "stopService do FGS falhou", e)
         }
     }
 
@@ -254,7 +277,9 @@ object DownloadRuntime {
             synchronized(wifiPausedIds) {
                 for (snap in _snapshots.value) {
                     if (snap.status == "DOWNLOADING") {
-                        runCatching { e.pauseDownload(snap.id) }
+                        runCatching { e.pauseDownload(snap.id) }.onFailure { err ->
+                            Log.w("FluxDL", "pausa por Wi-Fi falhou para ${snap.id}", err)
+                        }
                         wifiPausedIds.add(snap.id)
                     }
                 }
@@ -267,7 +292,9 @@ object DownloadRuntime {
             }
             val repo = repository() ?: return
             for (id in toResume) {
-                runCatching { repo.resume(id) }
+                runCatching { repo.resume(id) }.onFailure { err ->
+                    Log.w("FluxDL", "retomada por Wi-Fi falhou para $id", err)
+                }
             }
         }
     }

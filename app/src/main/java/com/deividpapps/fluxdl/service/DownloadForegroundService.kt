@@ -1,13 +1,16 @@
 package com.deividpapps.fluxdl.service
 
+import android.app.Notification
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChangedBy
@@ -15,65 +18,111 @@ import kotlinx.coroutines.launch
 
 /**
  * Foreground service das versões < Android 14 (e reserva).
- * No Android 15+ o tipo dataSync tem limite de tempo de execução; nesses
- * casos quem mantém o trabalho é o [DownloadJobService] (UDT job), que
- * reagenda ao parar. Downloads longos (> 9 h) sobrevivem via SQLite no Rust:
- * ao voltar, validam Range/ETag e continuam de onde pararam.
+ * No Android 15+ o tipo dataSync tem limite de tempo de execução (6 h/24 h
+ * para targetSdk 35+); nesses casos quem mantém o trabalho é o
+ * [DownloadJobService] (UIDT job). Downloads longos sobrevivem via SQLite
+ * no Rust: ao voltar, validam Range/ETag e continuam de onde pararam.
+ *
+ * Contrato: quem chama startForegroundService exige startForeground em
+ * poucos segundos, senão ANR/crash ("did not then call startForeground").
+ * Por isso startForeground é a primeira coisa do onStartCommand, ANTES de
+ * iniciar o motor Rust; se ele falhar nas duas tentativas, o serviço para
+ * na hora em vez de ficar pendurado esperando o ANR.
+ *
+ * POST_NOTIFICATIONS negada (Android 13+): startForeground continua
+ * funcionando e o serviço roda; a notificação pode não aparecer na gaveta,
+ * mas consta no gerenciador de tarefas. Não é erro e não derruba nada.
  */
 class DownloadForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** Um único coletor, mesmo com onStartCommand repetido. */
+    private var collectJob: Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        DownloadRuntime.init(this)
         DownloadNotifications.createChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        DownloadRuntime.init(this)
         val initial = DownloadNotifications.build(this, DownloadRuntime.snapshots.value)
-        startForegroundCompat(initial)
-
-        scope.launch {
-            DownloadRuntime.snapshots
-                .distinctUntilChangedBy { list ->
-                    list.map { it.id to it.status }.toSet()
-                }
-                .collect { list ->
-                    val anyActive = list.any {
-                        it.status == "DOWNLOADING" || it.status == "VERIFYING" ||
-                            it.status == "QUEUED" || it.status == "SCHEDULED"
+        if (!startForegroundCompat(initial)) {
+            Log.w(TAG, "startForeground falhou nas duas tentativas; parando serviço")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (collectJob?.isActive != true) {
+            collectJob = scope.launch {
+                // Motor fora da main thread e depois do startForeground.
+                DownloadRuntime.init(applicationContext)
+                DownloadRuntime.snapshots
+                    .distinctUntilChangedBy { list ->
+                        // Status + percentual: progresso atualiza a
+                        // notificação sem postar a cada snapshot do motor.
+                        list.map { snap ->
+                            val pct = if (snap.totalBytes > 0) {
+                                (snap.downloadedBytes * 100 / snap.totalBytes).toInt()
+                            } else {
+                                -1
+                            }
+                            Triple(snap.id, snap.status, pct)
+                        }.toSet()
                     }
-                    if (!anyActive) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    } else {
-                        DownloadNotifications.notify(applicationContext, list)
+                    .collect { list ->
+                        if (list.none { isPendingStatus(it.status) }) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        } else {
+                            DownloadNotifications.notify(applicationContext, list)
+                        }
                     }
-                }
+            }
         }
         return START_NOT_STICKY
     }
 
-    private fun startForegroundCompat(notification: android.app.Notification) {
+    /**
+     * Android 15+ (API 35): orçamento do dataSync esgotado. Parar em poucos
+     * segundos ou o sistema mata com ForegroundServiceDidNotStopInTime.
+     * O override só é chamado em API 35+; em versões antigas nunca dispara.
+     * O trabalho pendente é entregue ao job (UIDT ou reserva) e o estado
+     * dos downloads já está no SQLite do motor.
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "onTimeout dataSync (startId=$startId type=$fgsType); parando FGS")
+        try {
+            DownloadRuntime.ensureBackground(applicationContext, force = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureBackground no onTimeout falhou", e)
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    private fun startForegroundCompat(notification: Notification): Boolean {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIF_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
                 )
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+            return true
         } catch (e: Exception) {
-            Log.w("FluxDL", "startForeground falhou (limite dataSync?): ${e.message}")
-            try {
-                startForeground(NOTIF_ID, notification)
-            } catch (_: Exception) {
-            }
+            Log.w(TAG, "startForeground tipado falhou; tentando sem tipo", e)
+        }
+        return try {
+            startForeground(NOTIF_ID, notification)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground sem tipo também falhou", e)
+            false
         }
     }
 
@@ -83,6 +132,7 @@ class DownloadForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "FluxDL"
         const val NOTIF_ID = 1001
     }
 }

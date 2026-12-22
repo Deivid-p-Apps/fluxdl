@@ -145,6 +145,8 @@
     <string name="notif_title_one">Baixando %1$s</string>
     <string name="notif_title_many">%1$d downloads em andamento</string>
     <string name="notif_paused">FluxDL pausado</string>
+    <string name="notif_preparing">Preparando downloads</string>
+    <string name="notif_queued">Downloads na fila</string>
     <string name="notif_action_pause">Pausar</string>
     <string name="notif_action_resume">Retomar</string>
     <string name="notif_action_cancel">Cancelar</string>
