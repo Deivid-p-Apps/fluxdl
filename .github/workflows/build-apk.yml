@@ -101,7 +101,31 @@ jobs:
       - name: Testes unitários Kotlin
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest --stacktrace
+          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee gradle-test.log
+
+      # Sem isto, uma falha aqui só aparece como "exit code 1" para quem
+      # acompanha pela API (o log completo exige download autenticado).
+      # As linhas de erro viram anotações do run e o relatório sobe como
+      # artefato, igual ao do Lint.
+      - name: Resumir falha dos testes Kotlin
+        if: failure()
+        run: |
+          grep -E '^e: |FAILED|error:|AssertionError|expected' gradle-test.log \
+            | head -n 60 \
+            | while IFS= read -r linha; do
+                echo "::error::${linha//%/%25}"
+              done
+
+      - name: Publicar relatório dos testes Kotlin
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-test-report
+          path: |
+            gradle-test.log
+            app/build/reports/tests/**
+            app/build/test-results/**
+          if-no-files-found: ignore
 
       - name: Android Lint
         run: ./gradlew :app:lintDebug --stacktrace
