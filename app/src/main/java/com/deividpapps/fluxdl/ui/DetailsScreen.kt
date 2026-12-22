@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -14,6 +15,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
@@ -24,6 +28,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,10 +47,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
 import com.deividpapps.fluxdl.data.maskSensitiveHeaders
@@ -55,18 +63,37 @@ fun DetailsScreen(
     state: FluxUiState,
     vm: FluxViewModel,
     downloadId: String,
-    onOpenFile: (UiDownload) -> Unit
+    onOpenFile: (UiDownload) -> Unit,
+    onBack: () -> Unit = {}
 ) {
     val item = state.downloads.firstOrNull { it.id == downloadId }
     LaunchedEffect(downloadId) { vm.loadChunkMap(downloadId) }
 
     if (item == null) {
-        Column(
-            Modifier.fillMaxSize().padding(24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            CircularProgressIndicator()
+        if (state.loading) {
+            Column(
+                Modifier.fillMaxSize().padding(24.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator()
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    stringResource(R.string.loading_downloads),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            // Item excluído com a tela aberta: estado claro com saída,
+            // nunca spinner eterno.
+            EmptyState(
+                icon = Icons.Filled.Download,
+                title = stringResource(R.string.download_not_found),
+                description = stringResource(R.string.download_not_found_desc),
+                actionLabel = stringResource(R.string.back_to_downloads),
+                onAction = onBack,
+                modifier = Modifier.fillMaxSize()
+            )
         }
         return
     }
@@ -79,45 +106,91 @@ fun DetailsScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SectionCard(title = item.fileName) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CategoryBadge(item.category)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    StatusChip(item.status)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}" +
-                            " • %.1f%%".format(item.percent),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+        Card(
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            ),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp, MaterialTheme.colorScheme.outlineVariant
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CategoryBadge(item.category, size = 52.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = item.fileName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        StatusChip(item.status)
+                    }
+                    if (item.totalBytes > 0 || item.status == "COMPLETED") {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = formatPercent(item.percent),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = when (item.status) {
+                                "FAILED" -> MaterialTheme.colorScheme.error
+                                "COMPLETED" -> MaterialTheme.colorScheme.secondary
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                SegmentedProgress(item, height = 12.dp)
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    DetailStat(
+                        label = stringResource(R.string.downloaded_label),
+                        value = if (item.totalBytes > 0) {
+                            "${formatBytes(item.downloadedBytes)} / " +
+                                formatBytes(item.totalBytes)
+                        } else {
+                            formatBytes(item.downloadedBytes)
+                        },
+                        modifier = Modifier.weight(1.3f)
+                    )
+                    DetailStat(
+                        label = stringResource(R.string.speed_total),
+                        value = if (item.isActive) formatSpeed(item.speedBps) else "—",
+                        modifier = Modifier.weight(1f)
+                    )
+                    DetailStat(
+                        label = stringResource(R.string.eta_label),
+                        value = if (item.isActive && item.etaSeconds >= 0) {
+                            formatDuration(item.etaSeconds)
+                        } else {
+                            "—"
+                        },
+                        modifier = Modifier.weight(0.8f)
                     )
                 }
-            }
-            Spacer(Modifier.height(12.dp))
-            SegmentedProgress(item, height = 12.dp)
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth()) {
-                Text(
-                    text = "${formatSpeed(item.speedBps)} • ${formatDuration(item.etaSeconds)}",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${item.connectionsActive}/${item.connections} " +
-                        stringResource(R.string.current_connections).substringBefore(" /"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-            item.error?.let { err ->
                 Spacer(Modifier.height(8.dp))
-                Text(err, color = MaterialTheme.colorScheme.error)
-            }
-            item.message?.let { msg ->
-                Spacer(Modifier.height(4.dp))
-                Text(msg, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = stringResource(
+                        R.string.current_connections,
+                        item.connectionsActive, item.connections
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                item.error?.let { err ->
+                    Spacer(Modifier.height(10.dp))
+                    NoticeBanner(err, NoticeKind.ERROR)
+                }
+                item.message?.let { msg ->
+                    Spacer(Modifier.height(8.dp))
+                    NoticeBanner(msg, NoticeKind.INFO)
+                }
             }
         }
 
@@ -127,14 +200,28 @@ fun DetailsScreen(
             if (chunks.isEmpty()) {
                 Text(
                     text = if (item.segmentsTotal > 0) {
-                        "${item.segmentsDone}/${item.segmentsTotal}"
+                        stringResource(
+                            R.string.segments_summary,
+                            item.segmentsDone, item.segmentsTotal
+                        )
                     } else {
                         "—"
                     },
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                for (chunk in chunks) {
+                Text(
+                    text = stringResource(
+                        R.string.segments_summary,
+                        item.segmentsDone, item.segmentsTotal
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                var showAllChunks by remember(item.id) { mutableStateOf(false) }
+                val visibleChunks = if (showAllChunks) chunks else chunks.take(12)
+                for (chunk in visibleChunks) {
                     val len = (chunk.endBytes - chunk.startBytes + 1).coerceAtLeast(1)
                     val pct = (chunk.doneBytes * 100 / len).toInt().coerceIn(0, 100)
                     Column(Modifier.padding(vertical = 4.dp)) {
@@ -159,6 +246,27 @@ fun DetailsScreen(
                                 segmentsTotal = 1
                             ),
                             height = 6.dp
+                        )
+                    }
+                }
+                if (chunks.size > 12) {
+                    TextButton(onClick = { showAllChunks = !showAllChunks }) {
+                        Icon(
+                            if (showAllChunks) {
+                                Icons.Filled.ExpandLess
+                            } else {
+                                Icons.Filled.ExpandMore
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (showAllChunks) {
+                                stringResource(R.string.show_fewer_segments)
+                            } else {
+                                stringResource(R.string.show_all_segments, chunks.size)
+                            }
                         )
                     }
                 }
@@ -209,33 +317,46 @@ fun DetailsScreen(
         }
 
         SectionCard(title = stringResource(R.string.error_log)) {
-            Text(
-                text = item.logText.ifBlank { stringResource(R.string.no_log) },
-                fontFamily = FontFamily.Monospace,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            androidx.compose.material3.Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(
+                        text = item.logText.ifBlank { stringResource(R.string.no_log) },
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
+            }
         }
 
         // Ações com hierarquia: uma primária, secundárias tonais, excluir
         // em cor de erro (nada de sopa de botões com o mesmo peso).
         when (item.status) {
             "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
-                Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                     Icon(Icons.Filled.Pause, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.pause))
                 }
             }
-            "PAUSED", "FAILED" -> {
-                Button(onClick = { vm.resume(item.id) }, modifier = Modifier.fillMaxWidth()) {
+            "PAUSED", "FAILED", "CANCELLED" -> {
+                Button(onClick = { vm.resume(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.resume))
                 }
             }
             "COMPLETED" -> {
-                Button(onClick = { onOpenFile(item) }, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = { onOpenFile(item) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
                     Icon(Icons.Filled.OpenInNew, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.open_file))
@@ -244,35 +365,35 @@ fun DetailsScreen(
             else -> Unit
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { showUpdate = true }, modifier = Modifier.weight(1f)) {
+            FilledTonalButton(onClick = { showUpdate = true }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
                 Icon(
                     Icons.Filled.Link,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.update_link))
+                Text(stringResource(R.string.update_link), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            FilledTonalButton(onClick = { vm.retry(item.id) }, modifier = Modifier.weight(1f)) {
+            FilledTonalButton(onClick = { vm.retry(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
                 Icon(
                     Icons.Filled.Refresh,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.retry))
+                Text(stringResource(R.string.retry), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (item.status != "COMPLETED" && item.status != "CANCELLED") {
-                OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
                     Icon(
                         Icons.Filled.Cancel,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.cancel))
+                    Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             OutlinedButton(
@@ -280,7 +401,7 @@ fun DetailsScreen(
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = MaterialTheme.colorScheme.error
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
             ) {
                 Icon(
                     Icons.Filled.Delete,
@@ -288,7 +409,7 @@ fun DetailsScreen(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.delete))
+                Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Spacer(Modifier.height(24.dp))
@@ -308,10 +429,10 @@ fun DetailsScreen(
     if (showDelete) {
         AlertDialog(
             onDismissRequest = { showDelete = false },
-            title = { Text(stringResource(R.string.delete)) },
+            title = { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) },
             text = {
                 Column {
-                    Text(item.fileName)
+                    Text(item.fileName, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(8.dp))
                     DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
@@ -326,13 +447,34 @@ fun DetailsScreen(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError
                     )
-                ) { Text(stringResource(R.string.delete)) }
+                ) { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) }
             },
             dismissButton = {
                 TextButton(onClick = { showDelete = false }) {
-                    Text(stringResource(R.string.cancel))
+                    Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun DetailStat(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

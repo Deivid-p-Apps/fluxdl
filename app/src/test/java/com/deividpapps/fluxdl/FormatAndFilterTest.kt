@@ -117,3 +117,25 @@ class FormatAndFilterTest {
         )
     }
 }
+
+class PresentationLogicTest {
+
+    @Test
+    fun progressFractionUnknownTotalIsIndeterminate() {
+        assertEquals(null, com.deividpapps.fluxdl.data.progressFraction(10, 0, "DOWNLOADING"))
+        assertEquals(1f, com.deividpapps.fluxdl.data.progressFraction(10, 0, "COMPLETED"))
+        assertEquals(0.25f, com.deividpapps.fluxdl.data.progressFraction(25, 100, "PAUSED"))
+        assertEquals(1f, com.deividpapps.fluxdl.data.progressFraction(150, 100, "DOWNLOADING"))
+    }
+
+    @Test
+    fun formatPercentEdges() {
+        assertEquals("0%", com.deividpapps.fluxdl.data.formatPercent(0f))
+        assertEquals("0%", com.deividpapps.fluxdl.data.formatPercent(0.04f))
+        assertEquals("0%", com.deividpapps.fluxdl.data.formatPercent(Float.NaN))
+        assertEquals("100%", com.deividpapps.fluxdl.data.formatPercent(99.95f))
+        assertEquals("100%", com.deividpapps.fluxdl.data.formatPercent(99.99f))
+        assertEquals("100%", com.deividpapps.fluxdl.data.formatPercent(100f))
+        assertTrue(com.deividpapps.fluxdl.data.formatPercent(42.5f).endsWith("%"))
+    }
+}

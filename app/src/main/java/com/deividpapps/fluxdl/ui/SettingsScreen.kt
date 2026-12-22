@@ -2,6 +2,8 @@ package com.deividpapps.fluxdl.ui
 
 import android.os.Environment
 import android.os.StatFs
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.animation.Crossfade
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +37,10 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -173,11 +182,21 @@ private fun SettingsCategoryList(
         SectionCard(title = null) {
             SettingsCategory.entries.forEachIndexed { index, category ->
                 if (index > 0) RowDivider()
+                val scheme = MaterialTheme.colorScheme
+                val (iconContainer, iconContent) = when (category) {
+                    SettingsCategory.APPEARANCE, SettingsCategory.BROWSER ->
+                        scheme.tertiaryContainer to scheme.onTertiaryContainer
+                    SettingsCategory.DOWNLOADS, SettingsCategory.NOTIFICATIONS ->
+                        scheme.primaryContainer to scheme.onPrimaryContainer
+                    else -> scheme.secondaryContainer to scheme.onSecondaryContainer
+                }
                 SettingsRow(
                     title = stringResource(category.titleRes),
                     subtitle = summaries[category],
                     icon = category.icon,
                     showChevron = true,
+                    iconContainerColor = iconContainer,
+                    iconContentColor = iconContent,
                     onClick = { onOpenCategory(category) }
                 )
             }
@@ -190,6 +209,9 @@ private fun SettingsCategoryList(
 private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
     val settings = state.settings
     SettingsPage {
+        SectionCard(title = stringResource(R.string.appearance_preview)) {
+            AppearancePreview()
+        }
         SectionCard(title = stringResource(R.string.theme_mode)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
@@ -200,13 +222,27 @@ private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
                     FilterChip(
                         selected = settings.themeMode == mode,
                         onClick = { vm.updateSettings { it.copy(themeMode = mode) } },
+                        leadingIcon = if (settings.themeMode == mode) {
+                            {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         label = { Text(stringResource(labelRes)) }
                     )
                 }
             }
         }
         SectionCard(title = stringResource(R.string.accent_color)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 listOf(
                     "VERDE" to R.string.accent_green,
                     "AZUL" to R.string.accent_blue,
@@ -243,9 +279,19 @@ private fun AccentSwatch(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val scaleState = animateFloatAsState(
+        targetValue = if (selected) 1.08f else 1f,
+        animationSpec = tween(180),
+        label = "accentSwatchScale"
+    )
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier
+                // Escala lida na fase de desenho: sem recomposição por frame.
+                .graphicsLayer {
+                    scaleX = scaleState.value
+                    scaleY = scaleState.value
+                }
                 .size(52.dp)
                 .clip(CircleShape)
                 .background(color)
@@ -322,9 +368,9 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
             )
         }
         SectionCard(title = stringResource(R.string.connections)) {
-            Text(
-                "${stringResource(R.string.max_concurrent)}: ${settings.maxConcurrent}",
-                style = MaterialTheme.typography.labelLarge
+            SliderLabel(
+                label = stringResource(R.string.max_concurrent),
+                value = settings.maxConcurrent.toString()
             )
             Slider(
                 value = settings.maxConcurrent.toFloat(),
@@ -335,10 +381,9 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
                 steps = 6
             )
             Spacer(Modifier.height(8.dp))
-            Text(
-                "${stringResource(R.string.default_connections)}: " +
-                    settings.defaultConnections,
-                style = MaterialTheme.typography.labelLarge
+            SliderLabel(
+                label = stringResource(R.string.default_connections),
+                value = settings.defaultConnections.toString()
             )
             Slider(
                 value = settings.defaultConnections.toFloat(),
@@ -364,6 +409,17 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
                     FilterChip(
                         selected = settings.globalSpeedBps == bps,
                         onClick = { vm.updateSettings { it.copy(globalSpeedBps = bps) } },
+                        leadingIcon = if (settings.globalSpeedBps == bps) {
+                            {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         label = { Text(label) }
                     )
                 }
@@ -421,7 +477,7 @@ private fun BrowserSettings(
                     onFeedback(clearedMsg)
                 },
                 enabled = historyCount > 0,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
             ) {
                 Icon(Icons.Filled.Delete, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
@@ -457,7 +513,7 @@ private fun ConnectionsSettings(
                     vm.updateSettings { it.copy(proxy = proxyText.trim()) }
                     onFeedback(savedMsg)
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
             ) {
                 Text(stringResource(R.string.save))
             }
@@ -477,13 +533,15 @@ private fun StorageSettings(
 ) {
     val settings = state.settings
     val clearedFmt = stringResource(R.string.clear_completed_done)
-    val freeSpace = remember {
+    val storageStats = remember {
         try {
-            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+            val stat = StatFs(Environment.getExternalStorageDirectory().path)
+            stat.availableBytes to stat.totalBytes
         } catch (_: Exception) {
-            -1L
+            -1L to -1L
         }
     }
+    val freeSpace = storageStats.first
     SettingsPage {
         SectionCard(title = stringResource(R.string.storage_section)) {
             SettingsRow(
@@ -501,6 +559,24 @@ private fun StorageSettings(
                 subtitle = formatBytes(freeSpace),
                 icon = Icons.Filled.Storage
             )
+            if (freeSpace >= 0 && storageStats.second > 0) {
+                val used = (storageStats.second - freeSpace).coerceAtLeast(0)
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { used.toFloat() / storageStats.second.toFloat() },
+                    modifier = Modifier.fillMaxWidth().height(8.dp)
+                        .clip(MaterialTheme.shapes.small)
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stringResource(
+                        R.string.storage_used,
+                        formatBytes(used), formatBytes(storageStats.second)
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         SectionCard(title = stringResource(R.string.clear_completed)) {
             OutlinedButton(
@@ -509,7 +585,7 @@ private fun StorageSettings(
                         onFeedback(clearedFmt.format(removed))
                     }
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
             ) {
                 Icon(Icons.Filled.Delete, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
@@ -545,11 +621,19 @@ private fun NotificationsSettings(state: FluxUiState, vm: FluxViewModel) {
 private fun AboutSettings() {
     SettingsPage {
         SectionCard(title = stringResource(R.string.about_title)) {
-            Text(
-                text = "FluxDL",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconTile(
+                    icon = Icons.Filled.Download,
+                    contentDescription = null,
+                    size = 56.dp
+                )
+                Spacer(Modifier.width(14.dp))
+                Text(
+                    text = "FluxDL",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            }
             Spacer(Modifier.height(12.dp))
             InfoRow(stringResource(R.string.settings_version), "0.1.0")
             InfoRow(
@@ -562,6 +646,87 @@ private fun AboutSettings() {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+/** Rótulo de slider com valor atual em pill (leitura rápida, fonte grande ok). */
+@Composable
+private fun SliderLabel(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.weight(1f)
+        )
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            shape = MaterialTheme.shapes.small
+        ) {
+            Text(
+                value,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+/** Miniatura viva do tema/accent atuais: card, progresso e botão de exemplo. */
+@Composable
+private fun AppearancePreview() {
+    Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+        ),
+        // Prévia decorativa: nada aqui é anunciável (o progresso de 65%
+        // é fictício e não pode ir pro TalkBack como download real).
+        modifier = Modifier.fillMaxWidth().clearAndSetSemantics { }
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconTile(
+                    icon = Icons.Filled.Download,
+                    contentDescription = null,
+                    size = 40.dp
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "FluxDL",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        stringResource(R.string.status_downloading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                StatusChip("DOWNLOADING")
+            }
+            Spacer(Modifier.height(12.dp))
+            LinearProgressIndicator(
+                progress = { 0.65f },
+                modifier = Modifier.fillMaxWidth().height(8.dp)
+                    .clip(MaterialTheme.shapes.small)
+            )
+            Spacer(Modifier.height(12.dp))
+            // Pill decorativa (não é botão de verdade: nada focável na prévia).
+            Surface(
+                color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = MaterialTheme.shapes.extraLarge
+            ) {
+                Text(
+                    stringResource(R.string.new_download),
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                )
+            }
         }
     }
 }

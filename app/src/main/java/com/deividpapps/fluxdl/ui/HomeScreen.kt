@@ -2,12 +2,26 @@ package com.deividpapps.fluxdl.ui
 
 import android.os.Environment
 import android.os.StatFs
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +34,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -27,6 +43,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.FilterListOff
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -38,6 +55,8 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +66,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,7 +77,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,9 +92,11 @@ import com.deividpapps.fluxdl.data.DownloadFilter
 import com.deividpapps.fluxdl.data.SortMode
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     state: FluxUiState,
@@ -79,7 +106,25 @@ fun HomeScreen(
     onOpenFile: (UiDownload) -> Unit
 ) {
     if (state.loading) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.fillMaxSize().padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            IconTile(icon = Icons.Filled.Download, contentDescription = null, size = 72.dp)
+            Spacer(Modifier.height(20.dp))
+            Text(
+                "FluxDL",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.loading_downloads),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(24.dp))
             CircularProgressIndicator()
         }
         return
@@ -103,10 +148,15 @@ fun HomeScreen(
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
             ),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
         ) {
             Column(Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.downloads.any { it.isActive }) {
+                        LiveDot()
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Text(
                         text = stringResource(R.string.speed_total),
                         style = MaterialTheme.typography.labelLarge,
@@ -117,11 +167,17 @@ fun HomeScreen(
                         text = formatSpeed(state.totalSpeedBps),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                DotSpeedGraph(state.totalSpeedHistory)
+                val graphHeight by animateDpAsState(
+                    targetValue = if (state.downloads.any { it.isActive }) 92.dp else 52.dp,
+                    animationSpec = tween(350),
+                    label = "speedGraphHeight"
+                )
+                DotSpeedGraph(state.totalSpeedHistory, height = graphHeight)
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth()) {
                     StatCell(
@@ -172,6 +228,18 @@ fun HomeScreen(
                         contentDescription = null
                     )
                 },
+                trailingIcon = if (state.query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { vm.setQuery("") }) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.clear_search)
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
                 singleLine = true,
                 shape = MaterialTheme.shapes.extraLarge,
                 modifier = Modifier.weight(1f)
@@ -179,12 +247,20 @@ fun HomeScreen(
             Spacer(Modifier.width(8.dp))
             var sortMenu by remember { mutableStateOf(false) }
             Box {
-                IconButton(onClick = { sortMenu = true }) {
+                FilledTonalIconButton(
+                    onClick = { sortMenu = true },
+                    modifier = Modifier.size(52.dp)
+                ) {
                     Icon(Icons.Filled.Sort, contentDescription = stringResource(R.string.sort))
                 }
                 DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
                     SortMode.entries.forEach { mode ->
                         DropdownMenuItem(
+                            leadingIcon = if (state.sort == mode) {
+                                { Icon(Icons.Filled.Check, contentDescription = null) }
+                            } else {
+                                null
+                            },
                             text = {
                                 Text(
                                     stringResource(
@@ -221,33 +297,96 @@ fun HomeScreen(
                 FilterChip(
                     selected = state.filter == filter,
                     onClick = { vm.setFilter(filter) },
+                    leadingIcon = if (state.filter == filter) {
+                        {
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else {
+                        null
+                    },
                     label = { Text("${stringResource(labelRes)} (${state.count(filter)})") }
                 )
             }
         }
 
-        if (state.selectionMode) {
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(R.string.selected_count, state.selectedIds.size),
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(onClick = { vm.pauseSelected() }) {
-                    Text(stringResource(R.string.selection_pause))
-                }
-                TextButton(onClick = { vm.resumeSelected() }) {
-                    Text(stringResource(R.string.resume))
-                }
-                TextButton(
-                    onClick = { deleteSelection = true },
-                    enabled = state.selectedIds.isNotEmpty()
+        AnimatedVisibility(
+            visible = state.selectionMode,
+            enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(150)) + shrinkVertically(tween(180))
+        ) {
+            Column {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(stringResource(R.string.delete))
-                }
-                IconButton(onClick = { vm.exitSelection() }) {
-                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close))
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                stringResource(
+                                    R.string.selected_count, state.selectedIds.size
+                                ),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { vm.exitSelection() }) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.close)
+                                )
+                            }
+                        }
+                        // FlowRow: com fonte grande as ações quebram de linha
+                        // em vez de estourar a largura.
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { vm.pauseSelected() }) {
+                                Icon(
+                                    Icons.Filled.Pause,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.selection_pause))
+                            }
+                            TextButton(onClick = { vm.resumeSelected() }) {
+                                Icon(
+                                    Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.resume))
+                            }
+                            TextButton(
+                                onClick = { deleteSelection = true },
+                                enabled = state.selectedIds.isNotEmpty(),
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                )
+                            ) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.delete))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -261,6 +400,7 @@ fun HomeScreen(
                 title = stringResource(R.string.empty_title),
                 description = stringResource(R.string.empty_desc),
                 actionLabel = stringResource(R.string.new_download),
+                actionIcon = Icons.Filled.Add,
                 onAction = onNewDownload,
                 modifier = Modifier.weight(1f)
             )
@@ -270,6 +410,7 @@ fun HomeScreen(
                 title = stringResource(R.string.empty_filtered_title),
                 description = stringResource(R.string.empty_filtered_desc),
                 actionLabel = stringResource(R.string.clear_filters),
+                actionIcon = Icons.Filled.FilterListOff,
                 onAction = {
                     vm.setFilter(DownloadFilter.ALL)
                     vm.setCategory(null)
@@ -283,8 +424,9 @@ fun HomeScreen(
                 contentPadding = PaddingValues(bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(list, key = { it.id }) { item ->
+                items(list, key = { it.id }, contentType = { "download" }) { item ->
                     DownloadRowCard(
+                        modifier = Modifier.animateItem(),
                         item = item,
                         selected = item.id in state.selectedIds,
                         pinned = item.id in state.settings.pinnedIds,
@@ -338,10 +480,16 @@ fun HomeScreen(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    vm.deleteSelected(deleteFiles)
-                    deleteSelection = false
-                }) { Text(stringResource(R.string.delete)) }
+                Button(
+                    onClick = {
+                        vm.deleteSelected(deleteFiles)
+                        deleteSelection = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) { Text(stringResource(R.string.delete)) }
             },
             dismissButton = {
                 TextButton(onClick = { deleteSelection = false }) {
@@ -358,16 +506,26 @@ fun HomeScreen(
             title = { Text(stringResource(R.string.delete)) },
             text = {
                 Column {
-                    Text(target.fileName)
+                    Text(
+                        target.fileName,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Spacer(Modifier.height(8.dp))
                     DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    vm.delete(target.id, deleteFile)
-                    deleteTarget = null
-                }) { Text(stringResource(R.string.delete)) }
+                Button(
+                    onClick = {
+                        vm.delete(target.id, deleteFile)
+                        deleteTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) { Text(stringResource(R.string.delete)) }
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) {
@@ -384,14 +542,38 @@ private fun StatCell(label: String, value: String, modifier: Modifier = Modifier
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = value,
             style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+/** Ponto pulsante discreto: há download ativo agora. */
+@Composable
+private fun LiveDot() {
+    val transition = rememberInfiniteTransition(label = "liveDot")
+    val alphaState = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+        label = "liveDotAlpha"
+    )
+    Box(
+        Modifier
+            .size(10.dp)
+            // Alpha lido na fase de desenho: pulso sem recomposição.
+            .graphicsLayer { alpha = alphaState.value }
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .background(MaterialTheme.colorScheme.primary)
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -411,9 +593,13 @@ private fun DownloadRowCard(
     onUpdateLink: () -> Unit,
     onTogglePin: () -> Unit,
     onOpenFile: () -> Unit,
-    onDetails: () -> Unit
+    onDetails: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var menu by remember(item.id) { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val selectedLabel = stringResource(R.string.selected_item)
+    val pinnedLabel = stringResource(R.string.pinned_item)
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -423,23 +609,55 @@ private fun DownloadRowCard(
                 MaterialTheme.colorScheme.surfaceContainerHigh
             }
         ),
-        modifier = Modifier
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        modifier = modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.large)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .semantics {
+                stateDescription = listOfNotNull(
+                    if (selected) selectedLabel else null,
+                    if (pinned) pinnedLabel else null
+                ).joinToString(", ")
+            }
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                }
+            )
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CategoryBadge(item.category)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        text = item.fileName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = item.fileName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (pinned) {
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                Icons.Filled.Star,
+                                contentDescription = pinnedLabel,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = metaLine(item),
@@ -449,22 +667,43 @@ private fun DownloadRowCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                // Ação rápida por estado.
+                // Ação primária óbvia por estado, em botão tonal de 48dp.
                 when (item.status) {
-                    "DOWNLOADING", "VERIFYING" -> IconButton(onClick = onPause) {
+                    "DOWNLOADING", "VERIFYING" -> FilledTonalIconButton(
+                        onClick = onPause,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
                     }
-                    "PAUSED", "QUEUED", "SCHEDULED" -> IconButton(onClick = onResume) {
+                    "PAUSED", "QUEUED", "SCHEDULED" -> FilledTonalIconButton(
+                        onClick = onResume,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.resume))
                     }
-                    "FAILED" -> IconButton(onClick = onRetry) {
+                    "FAILED", "CANCELLED" -> FilledTonalIconButton(
+                        onClick = onRetry,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.retry))
+                    }
+                    "COMPLETED" -> FilledTonalIconButton(
+                        onClick = onOpenFile,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.OpenInNew,
+                            contentDescription = stringResource(R.string.open_file)
+                        )
                     }
                     else -> Unit
                 }
                 Box {
                     IconButton(onClick = { menu = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.details))
+                        Icon(
+                            Icons.Filled.MoreVert,
+                            contentDescription = stringResource(R.string.more_options)
+                        )
                     }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
@@ -475,6 +714,7 @@ private fun DownloadRowCard(
                         if (item.status == "COMPLETED") {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.open_file)) },
+                                leadingIcon = { Icon(Icons.Filled.OpenInNew, null) },
                                 onClick = { menu = false; onOpenFile() }
                             )
                         }
@@ -494,33 +734,51 @@ private fun DownloadRowCard(
                             onClick = { menu = false; onUpdateLink() }
                         )
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delete)) },
-                            leadingIcon = { Icon(Icons.Filled.Delete, null) },
+                            text = {
+                                Text(
+                                    stringResource(R.string.delete),
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Filled.Delete, null,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            },
                             onClick = { menu = false; onDelete() }
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             SegmentedProgress(item)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusChip(item.status)
                 Spacer(Modifier.width(8.dp))
-                val msg = item.error ?: item.message
                 Text(
-                    text = if (!msg.isNullOrBlank()) msg else progressText(item),
+                    text = progressText(item),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (item.status == "FAILED") {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (item.totalBytes > 0 || item.status == "COMPLETED") {
+                    Text(
+                        text = formatPercent(item.percent),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = when (item.status) {
+                            "FAILED" -> MaterialTheme.colorScheme.error
+                            "COMPLETED" -> MaterialTheme.colorScheme.secondary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                    )
+                }
                 if (selectionMode) {
+                    Spacer(Modifier.width(8.dp))
                     Icon(
                         imageVector = if (selected) {
                             Icons.Filled.CheckCircle
@@ -534,14 +792,24 @@ private fun DownloadRowCard(
                                 R.string.not_selected_item
                             }
                         ),
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
+            }
+            val msg = item.error ?: item.message
+            if (!msg.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                NoticeBanner(
+                    text = msg,
+                    kind = if (item.status == "FAILED") NoticeKind.ERROR else NoticeKind.INFO
+                )
             }
         }
     }
 }
 
+@Composable
 private fun metaLine(item: UiDownload): String {
     val sizePart = if (item.totalBytes > 0) {
         "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}"
@@ -549,15 +817,27 @@ private fun metaLine(item: UiDownload): String {
         formatBytes(item.downloadedBytes)
     }
     val speedPart = if (item.isActive) formatSpeed(item.speedBps) else ""
-    val etaPart = if (item.isActive && item.etaSeconds >= 0) formatDuration(item.etaSeconds) else ""
+    val etaPart = if (item.isActive && item.etaSeconds >= 0) {
+        stringResource(R.string.eta_remaining, formatDuration(item.etaSeconds))
+    } else {
+        ""
+    }
     return listOf(sizePart, speedPart, etaPart).filter { it.isNotBlank() }.joinToString(" • ")
 }
 
+@Composable
 private fun progressText(item: UiDownload): String {
     return when (item.status) {
-        "DOWNLOADING", "VERIFYING" -> "%.1f%%".format(item.percent)
-        "COMPLETED" -> formatBytes(item.totalBytes)
-        else -> item.status.lowercase()
+        "DOWNLOADING", "VERIFYING" -> if (item.totalBytes > 0) {
+            "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}"
+        } else {
+            formatBytes(item.downloadedBytes)
+        }
+        "COMPLETED" -> formatBytes(
+            if (item.totalBytes > 0) item.totalBytes else item.downloadedBytes
+        )
+        // Chip já anuncia o status; aqui vai o tamanho baixado, sem repetir.
+        else -> formatBytes(item.downloadedBytes)
     }
 }
 

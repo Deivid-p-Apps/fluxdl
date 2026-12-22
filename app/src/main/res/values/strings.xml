@@ -234,4 +234,22 @@
     <string name="not_selected_item">Não selecionado</string>
     <string name="expanded">Expandido</string>
     <string name="collapsed">Recolhido</string>
+    <string name="open_menu">Abrir menu</string>
+    <string name="more_options">Mais opções</string>
+    <string name="clear_search">Limpar busca</string>
+    <string name="loading_downloads">Carregando downloads…</string>
+    <string name="eta_remaining">restam %1$s</string>
+    <string name="download_not_found">Download não encontrado</string>
+    <string name="download_not_found_desc">Este item pode ter sido excluído. Volte para a lista de downloads.</string>
+    <string name="back_to_downloads">Voltar aos downloads</string>
+    <string name="show_all_segments">Mostrar todos os %1$d segmentos</string>
+    <string name="show_fewer_segments">Mostrar menos segmentos</string>
+    <string name="segments_summary">%1$d de %2$d segmentos concluídos</string>
+    <string name="new_download_subtitle">Cole o link: o FluxDL busca o nome real, o tamanho e a retomada antes de adicionar.</string>
+    <string name="appearance_preview">Pré-visualização</string>
+    <string name="storage_used">%1$s usados de %2$s</string>
+    <string name="speed_graph_description">Gráfico da velocidade total recente</string>
+    <string name="pinned_item">Fixado</string>
+    <string name="downloaded_label">Baixado</string>
+    <string name="eta_label">Tempo restante</string>
 </resources>

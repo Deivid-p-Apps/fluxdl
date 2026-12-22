@@ -29,6 +29,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -698,6 +699,8 @@ fun BrowserScreen(
                 if (isLoading) {
                     LinearProgressIndicator(
                         progress = { progress / 100f },
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1218,16 +1221,36 @@ private fun BottomNavItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        BadgedBox(
-            badge = {
-                if (badgeCount > 0) {
-                    Badge {
-                        Text(if (badgeCount > 99) "99+" else badgeCount.toString())
+        // Indicador pill do item selecionado, como na NavigationBar do M3.
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                // background com shape em vez de clip: o badge do
+                // BadgedBox transborda a pill e não pode ser cortado.
+                .background(
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        androidx.compose.ui.graphics.Color.Transparent
+                    },
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(50)
+                )
+                .padding(horizontal = 16.dp, vertical = 5.dp)
+        ) {
+            BadgedBox(
+                badge = {
+                    if (badgeCount > 0) {
+                        Badge {
+                            Text(if (badgeCount > 99) "99+" else badgeCount.toString())
+                        }
                     }
                 }
+            ) {
+                Icon(
+                    icon, contentDescription = null, tint = color,
+                    modifier = Modifier.size(22.dp)
+                )
             }
-        ) {
-            Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.height(2.dp))
         Text(

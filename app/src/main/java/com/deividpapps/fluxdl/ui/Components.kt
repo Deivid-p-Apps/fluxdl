@@ -1,7 +1,18 @@
 package com.deividpapps.fluxdl.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.progressSemantics
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,8 +34,16 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.HourglassEmpty
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
@@ -33,25 +52,33 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.progressFraction
 
 fun statusResId(status: String): Int = when (status) {
     "DOWNLOADING" -> R.string.status_downloading
@@ -65,25 +92,63 @@ fun statusResId(status: String): Int = when (status) {
     else -> R.string.status_queued
 }
 
-/** Chip de status theme-aware (containers do tema, funciona claro/escuro). */
+/** Ícone de cada status: cor nunca é o único sinal (daltonismo/TalkBack). */
+fun statusIcon(status: String): ImageVector = when (status) {
+    "DOWNLOADING", "VERIFYING" -> Icons.Filled.Sync
+    "QUEUED" -> Icons.Filled.HourglassEmpty
+    "SCHEDULED" -> Icons.Filled.Schedule
+    "PAUSED" -> Icons.Filled.PauseCircle
+    "COMPLETED" -> Icons.Filled.CheckCircle
+    "FAILED" -> Icons.Filled.Error
+    "CANCELLED" -> Icons.Filled.WarningAmber
+    else -> Icons.Filled.HourglassEmpty
+}
+
+/** Chip de status theme-aware, com ícone e transição de cor entre estados. */
 @Composable
 fun StatusChip(status: String) {
     val scheme = MaterialTheme.colorScheme
-    val (bg, fg) = when (status) {
+    val (bgTarget, fgTarget) = when (status) {
         "DOWNLOADING", "VERIFYING" -> scheme.primaryContainer to scheme.onPrimaryContainer
         "COMPLETED" -> scheme.secondaryContainer to scheme.onSecondaryContainer
         "FAILED" -> scheme.errorContainer to scheme.onErrorContainer
         "PAUSED" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
         else -> scheme.surfaceVariant to scheme.onSurfaceVariant
     }
-    Surface(color = bg, shape = RoundedCornerShape(50)) {
-        Text(
-            text = stringResource(statusResId(status)),
-            color = fg,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
+    // Fundo animado lido só na fase de desenho (drawBehind): mudar de
+    // status não recompõe o chip a cada frame da transição. O primeiro
+    // plano vai direto ao alvo, sem animação própria.
+    val bgState = animateColorAsState(bgTarget, tween(300), label = "statusChipBg")
+    val fg = fgTarget
+    Surface(
+        color = Color.Transparent,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier.drawBehind {
+            drawRoundRect(
+                color = bgState.value,
+                cornerRadius = CornerRadius(size.height / 2, size.height / 2)
+            )
+        }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-        )
+        ) {
+            Icon(
+                imageVector = statusIcon(status),
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = stringResource(statusResId(status)),
+                color = fg,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -111,10 +176,12 @@ fun IconTile(
     icon: ImageVector,
     contentDescription: String?,
     modifier: Modifier = Modifier,
-    size: Dp = 44.dp
+    size: Dp = 44.dp,
+    containerColor: Color = MaterialTheme.colorScheme.primaryContainer,
+    contentColor: Color = MaterialTheme.colorScheme.onPrimaryContainer
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.primaryContainer,
+        color = containerColor,
         shape = MaterialTheme.shapes.medium,
         modifier = modifier.size(size)
     ) {
@@ -122,59 +189,157 @@ fun IconTile(
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                tint = contentColor,
                 modifier = Modifier.size(size * 0.55f)
             )
         }
     }
 }
 
-/** Ícone em caixinha arredondada, por categoria/tipo de arquivo. */
+/** Badge por categoria: cada tipo tem seu par container/onContainer do tema. */
 @Composable
 fun CategoryBadge(category: DownloadCategory, modifier: Modifier = Modifier, size: Dp = 44.dp) {
+    val scheme = MaterialTheme.colorScheme
+    val (container, content) = when (category) {
+        DownloadCategory.VIDEO -> scheme.primaryContainer to scheme.onPrimaryContainer
+        DownloadCategory.AUDIO -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        DownloadCategory.DOCUMENT -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        DownloadCategory.ARCHIVE -> scheme.surfaceVariant to scheme.onSurfaceVariant
+        DownloadCategory.APK -> scheme.primaryContainer to scheme.onPrimaryContainer
+        DownloadCategory.OTHER -> scheme.surfaceVariant to scheme.onSurfaceVariant
+    }
     IconTile(
         icon = categoryIcon(category),
         contentDescription = stringResource(categoryLabelRes(category)),
         modifier = modifier,
-        size = size
+        size = size,
+        containerColor = container,
+        contentColor = content
     )
 }
 
-/** Barra de progresso com marcas dos segmentos do Rust. */
+/**
+ * Barra de progresso com marcas dos segmentos do Rust.
+ * Fração animada entre atualizações, cor por status, estado indeterminado
+ * honesto quando o total é desconhecido (nada de 0% parado) e semântica de
+ * progresso pro TalkBack. A animação infinita só existe no indeterminado:
+ * card comum não fica redesenhando pra sempre.
+ */
 @Composable
 fun SegmentedProgress(download: UiDownload, modifier: Modifier = Modifier, height: Dp = 8.dp) {
-    val track = MaterialTheme.colorScheme.surfaceVariant
-    val fill = MaterialTheme.colorScheme.primary
-    val tick = MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
-    Canvas(modifier = modifier.fillMaxWidth().height(height)) {
+    val scheme = MaterialTheme.colorScheme
+    val track = scheme.surfaceVariant
+    val fillTarget = when (download.status) {
+        "COMPLETED" -> scheme.secondary
+        "FAILED" -> scheme.error
+        "PAUSED" -> scheme.tertiary
+        "CANCELLED" -> scheme.outline
+        else -> scheme.primary
+    }
+    val fillState = animateColorAsState(fillTarget, tween(300), label = "progressColor")
+    val tick = scheme.background.copy(alpha = 0.55f)
+    val fraction = progressFraction(download.downloadedBytes, download.totalBytes, download.status)
+    val animatedFractionState = animateFloatAsState(
+        targetValue = fraction ?: 0f,
+        animationSpec = tween(450),
+        label = "progressFraction"
+    )
+    if (fraction == null && download.isActive) {
+        IndeterminateProgress(
+            track = track, fillState = fillState, tick = tick,
+            segments = download.segmentsTotal, modifier = modifier, height = height
+        )
+        return
+    }
+    val semanticsModifier = if (fraction != null) {
+        Modifier.progressSemantics(fraction)
+    } else {
+        Modifier.progressSemantics()
+    }
+    // clip pill: Canvas não clipa o desenho aos bounds por conta própria.
+    Canvas(
+        modifier = modifier.fillMaxWidth().height(height)
+            .clip(RoundedCornerShape(50)).then(semanticsModifier)
+    ) {
+        drawProgressTrack(track)
         val w = size.width
         val h = size.height
-        drawRoundRect(
-            color = track,
-            cornerRadius = CornerRadius(h / 2, h / 2),
-            size = Size(w, h)
-        )
-        val fraction = download.percent / 100f
-        if (fraction > 0f) {
+        // Leitura dos estados animados só aqui, na fase de desenho:
+        // a animação de 450ms não recompõe a tela a cada frame.
+        val animatedFraction = animatedFractionState.value
+        if (animatedFraction > 0f) {
             drawRoundRect(
-                color = fill,
+                color = fillState.value,
                 cornerRadius = CornerRadius(h / 2, h / 2),
-                size = Size(w * fraction, h)
+                size = Size((w * animatedFraction).coerceAtLeast(h), h)
             )
         }
-        val segments = download.segmentsTotal
-        if (segments in 2..200) {
-            var i = 1
-            while (i < segments) {
-                val x = w * i / segments
-                drawLine(
-                    color = tick,
-                    start = Offset(x, 1f),
-                    end = Offset(x, h - 1f),
-                    strokeWidth = 1.5f
-                )
-                i++
-            }
+        drawSegmentTicks(tick, download.segmentsTotal)
+    }
+}
+
+@Composable
+private fun IndeterminateProgress(
+    track: Color,
+    fillState: State<Color>,
+    tick: Color,
+    segments: Int,
+    modifier: Modifier,
+    height: Dp
+) {
+    val transition = rememberInfiniteTransition(label = "progressIndeterminate")
+    val sweepState = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "progressSweep"
+    )
+    Canvas(
+        modifier = modifier.fillMaxWidth().height(height)
+            .clip(RoundedCornerShape(50)).progressSemantics()
+    ) {
+        drawProgressTrack(track)
+        val w = size.width
+        val h = size.height
+        val segW = w * 0.35f
+        // Sweep linear de -segW até w: o segmento entra e sai por inteiro,
+        // sem parar nas bordas. O clip pill do modifier recorta o que está
+        // fora da trilha (Canvas sozinho não clipa aos bounds). Sweep e
+        // cor lidos só na fase de desenho.
+        val x = sweepState.value * (w + segW) - segW
+        drawRoundRect(
+            color = fillState.value,
+            cornerRadius = CornerRadius(h / 2, h / 2),
+            topLeft = Offset(x, 0f),
+            size = Size(segW.coerceAtMost(w), h)
+        )
+        drawSegmentTicks(tick, segments)
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProgressTrack(track: Color) {
+    drawRoundRect(
+        color = track,
+        cornerRadius = CornerRadius(size.height / 2, size.height / 2),
+        size = Size(size.width, size.height)
+    )
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSegmentTicks(
+    tick: Color,
+    segments: Int
+) {
+    if (segments in 2..200) {
+        var i = 1
+        while (i < segments) {
+            val x = size.width * i / segments
+            drawLine(
+                color = tick,
+                start = Offset(x, 1f),
+                end = Offset(x, size.height - 1f),
+                strokeWidth = 1.5f
+            )
+            i++
         }
     }
 }
@@ -190,7 +355,11 @@ fun DotSpeedGraph(
     val accent = MaterialTheme.colorScheme.primary
     val faint = accent.copy(alpha = 0.14f)
     val values = historyKbPerSec.takeLast(maxPoints)
-    Canvas(modifier = modifier.fillMaxWidth().height(height)) {
+    val graphDescription = stringResource(R.string.speed_graph_description)
+    Canvas(
+        modifier = modifier.fillMaxWidth().height(height)
+            .semantics { contentDescription = graphDescription }
+    ) {
         val cols = maxPoints
         val rows = 7
         val cellW = size.width / cols
@@ -207,7 +376,11 @@ fun DotSpeedGraph(
                 val cx = cellW * c + cellW / 2f
                 val cy = size.height - cellH * fromBottom - cellH / 2f
                 drawCircle(
-                    color = if (isOn) accent else faint,
+                    color = if (isOn) {
+                        accent.copy(alpha = 0.45f + 0.55f * (fromBottom + 1) / rows)
+                    } else {
+                        faint
+                    },
                     radius = radius,
                     center = Offset(cx, cy)
                 )
@@ -216,7 +389,7 @@ fun DotSpeedGraph(
     }
 }
 
-/** Linha de velocidade simples para os Detalhes. */
+/** Linha de velocidade dos Detalhes, com grade, área preenchida e ponto final. */
 @Composable
 fun SpeedLineGraph(
     historyKbPerSec: List<Float>,
@@ -224,8 +397,17 @@ fun SpeedLineGraph(
     height: Dp = 80.dp
 ) {
     val accent = MaterialTheme.colorScheme.primary
+    val grid = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
     val values = historyKbPerSec.takeLast(60)
-    Canvas(modifier = modifier.fillMaxWidth().height(height)) {
+    val graphDescription = stringResource(R.string.speed_graph_description)
+    Canvas(
+        modifier = modifier.fillMaxWidth().height(height)
+            .semantics { contentDescription = graphDescription }
+    ) {
+        for (i in 1..3) {
+            val y = size.height * i / 4f
+            drawLine(grid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+        }
         if (values.size < 2) {
             drawLine(
                 accent.copy(alpha = 0.35f),
@@ -244,11 +426,18 @@ fun SpeedLineGraph(
             val y = size.height - (v / peak * size.height * 0.92f) - size.height * 0.04f
             if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
         }
+        val area = Path().apply {
+            addPath(path)
+            lineTo(size.width, size.height)
+            lineTo(0f, size.height)
+            close()
+        }
+        drawPath(area, accent.copy(alpha = 0.14f))
         drawPath(path, accent.copy(alpha = 0.18f), style = Stroke(width = 10f))
-        drawPath(
-            path, accent,
-            style = Stroke(width = 3f, cap = StrokeCap.Round)
-        )
+        drawPath(path, accent, style = Stroke(width = 3f, cap = StrokeCap.Round))
+        val lastY = size.height -
+            (values.last() / peak * size.height * 0.92f) - size.height * 0.04f
+        drawCircle(accent, radius = 5f, center = Offset(size.width, lastY))
     }
 }
 
@@ -263,6 +452,7 @@ fun SectionCard(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shape = MaterialTheme.shapes.large
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -271,7 +461,9 @@ fun SectionCard(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(10.dp))
             }
@@ -287,15 +479,55 @@ fun InfoRow(label: String, value: String, modifier: Modifier = Modifier) {
             text = label,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(0.9f)
         )
         Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1.4f)
+        // URL/hash/pasta selecionáveis: copiar sem precisar de botão novo.
+        SelectionContainer(Modifier.weight(1.5f)) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+enum class NoticeKind { INFO, SUCCESS, ERROR }
+
+/** Aviso em container tingido com ícone (probe, erro, mensagem do motor). */
+@Composable
+fun NoticeBanner(text: String, kind: NoticeKind, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    val (container, content, icon) = when (kind) {
+        NoticeKind.INFO -> Triple(
+            scheme.surfaceVariant, scheme.onSurfaceVariant, Icons.Filled.Info
         )
+        NoticeKind.SUCCESS -> Triple(
+            scheme.secondaryContainer, scheme.onSecondaryContainer, Icons.Filled.CheckCircle
+        )
+        NoticeKind.ERROR -> Triple(
+            scheme.errorContainer, scheme.onErrorContainer, Icons.Filled.Error
+        )
+    }
+    Surface(
+        color = container,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = content,
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }
 
@@ -306,6 +538,7 @@ fun EmptyState(
     description: String,
     modifier: Modifier = Modifier,
     actionLabel: String? = null,
+    actionIcon: ImageVector? = null,
     onAction: (() -> Unit)? = null
 ) {
     Column(
@@ -313,22 +546,34 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.size(72.dp)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(36.dp)
-                )
+        Box(contentAlignment = Alignment.Center) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                modifier = Modifier.size(104.dp)
+            ) {}
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(76.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(16.dp))
-        Text(text = title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(20.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
         Spacer(Modifier.height(8.dp))
         Text(
             text = description,
@@ -338,7 +583,11 @@ fun EmptyState(
         )
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(20.dp))
-            androidx.compose.material3.Button(onClick = onAction) {
+            Button(onClick = onAction, modifier = Modifier.heightIn(min = 52.dp)) {
+                if (actionIcon != null) {
+                    Icon(actionIcon, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(actionLabel)
             }
         }
@@ -369,6 +618,8 @@ fun SettingsRow(
     icon: ImageVector? = null,
     showChevron: Boolean = false,
     onClick: (() -> Unit)? = null,
+    iconContainerColor: Color? = null,
+    iconContentColor: Color? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     Row(
@@ -392,13 +643,27 @@ fun SettingsRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
-            IconTile(icon = icon, contentDescription = null)
+            IconTile(
+                icon = icon,
+                contentDescription = null,
+                containerColor = iconContainerColor
+                    ?: MaterialTheme.colorScheme.primaryContainer,
+                contentColor = iconContentColor
+                    ?: MaterialTheme.colorScheme.onPrimaryContainer
+            )
             Spacer(Modifier.width(16.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
             if (!subtitle.isNullOrBlank()) {
                 Spacer(Modifier.height(2.dp))
+                // Sem teto de linhas: resumo de pasta/proxy/valor precisa
+                // continuar legível inteiro, inclusive com fonte grande.
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,

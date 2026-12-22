@@ -8,25 +8,30 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,11 +40,13 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -124,17 +132,12 @@ fun FluxAppRoute(
     FluxTheme(settings = state.settings) {
         if (DownloadRuntime.engine == null) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                Column(Modifier.fillMaxSize().padding(28.dp)) {
-                    Text(
-                        stringResource(R.string.engine_unavailable),
-                        style = MaterialTheme.typography.headlineSmall
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        stringResource(R.string.engine_unavailable_desc),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                EmptyState(
+                    icon = Icons.Filled.Error,
+                    title = stringResource(R.string.engine_unavailable),
+                    description = stringResource(R.string.engine_unavailable_desc),
+                    modifier = Modifier.fillMaxSize()
+                )
             }
             return@FluxTheme
         }
@@ -244,14 +247,45 @@ fun FluxAppRoute(
             }
         ) {
             Scaffold(
-                snackbarHost = { SnackbarHost(snackbarHost) },
+                snackbarHost = {
+                    SnackbarHost(snackbarHost) { data ->
+                        Snackbar(
+                            snackbarData = data,
+                            shape = MaterialTheme.shapes.large,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                    }
+                },
                 topBar = {
                     when (val current = screen) {
                         is Screen.Home -> TopAppBar(
-                            title = { Text("FluxDL", fontWeight = FontWeight.Bold) },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
+                            title = {
+                                Row(
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                                ) {
+                                    IconTile(
+                                        icon = Icons.Filled.Download,
+                                        contentDescription = null,
+                                        size = 36.dp
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        "FluxDL",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                            },
                             navigationIcon = {
                                 IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                    Icon(Icons.Filled.Menu, contentDescription = stringResource(R.string.home))
+                                    Icon(
+                                        Icons.Filled.Menu,
+                                        contentDescription = stringResource(R.string.open_menu)
+                                    )
                                 }
                             },
                             actions = {
@@ -275,11 +309,16 @@ fun FluxAppRoute(
                         // sem TopAppBar aqui, nada de barra dupla.
                         is Screen.Browser -> Unit
                         is Screen.Settings -> TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
                             title = {
                                 Text(
                                     stringResource(
                                         settingsCategory?.titleRes ?: R.string.settings
-                                    )
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             },
                             navigationIcon = {
@@ -304,7 +343,16 @@ fun FluxAppRoute(
                             }
                         )
                         is Screen.Details -> TopAppBar(
-                            title = { Text(stringResource(R.string.details)) },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
+                            title = {
+                                Text(
+                                    stringResource(R.string.details),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             navigationIcon = {
                                 IconButton(onClick = { screen = Screen.Home }) {
                                     Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.home))
@@ -315,13 +363,16 @@ fun FluxAppRoute(
                 },
                 floatingActionButton = {
                     if (screen is Screen.Home) {
-                        FloatingActionButton(
+                        ExtendedFloatingActionButton(
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,
-                            shape = MaterialTheme.shapes.large
-                        ) {
-                            Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.new_download))
-                        }
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            shape = MaterialTheme.shapes.large,
+                            icon = {
+                                Icon(Icons.Filled.Add, contentDescription = null)
+                            },
+                            text = { Text(stringResource(R.string.new_download)) }
+                        )
                     }
                 }
             ) { padding ->
@@ -353,7 +404,8 @@ fun FluxAppRoute(
                             state = state,
                             vm = vm,
                             downloadId = current.id,
-                            onOpenFile = { openDownloadFile(it) }
+                            onOpenFile = { openDownloadFile(it) },
+                            onBack = { screen = Screen.Home }
                         )
                     }
                 }
@@ -397,19 +449,40 @@ private fun DrawerContent(
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
-        Text("FluxDL", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            stringResource(R.string.speed_total) + ": " +
-                com.deividpapps.fluxdl.data.formatSpeed(state.totalSpeedBps),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall
-        )
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            IconTile(icon = Icons.Filled.Download, contentDescription = null, size = 48.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "FluxDL",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+                Text(
+                    stringResource(R.string.speed_total) + ": " +
+                        com.deividpapps.fluxdl.data.formatSpeed(state.totalSpeedBps),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
 
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.home)) },
             icon = { Icon(Icons.Filled.Home, null) },
+            badge = if (state.downloads.any { it.isActive }) {
+                {
+                    Badge {
+                        Text(state.downloads.count { it.isActive }.toString())
+                    }
+                }
+            } else {
+                null
+            },
             selected = currentScreen is Screen.Home && state.category == null,
             onClick = onHome
         )
@@ -436,6 +509,7 @@ private fun DrawerContent(
         )
         Spacer(Modifier.height(8.dp))
         DownloadCategory.entries.forEach { category ->
+            val count = state.downloads.count { it.category == category }
             NavigationDrawerItem(
                 label = { Text(stringResource(categoryLabelRes(category))) },
                 icon = {
@@ -443,6 +517,11 @@ private fun DrawerContent(
                         categoryIcon(category), null,
                         tint = MaterialTheme.colorScheme.primary
                     )
+                },
+                badge = if (count > 0) {
+                    { Text(count.toString(), style = MaterialTheme.typography.labelMedium) }
+                } else {
+                    null
                 },
                 selected = currentScreen is Screen.Home && state.category == category,
                 onClick = { onCategory(category) }
@@ -466,10 +545,25 @@ private fun DrawerContent(
                         Text(
                             download.fileName,
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
-                    selected = false,
+                    icon = {
+                        Icon(
+                            categoryIcon(download.category), null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    badge = {
+                        Icon(
+                            statusIcon(download.status),
+                            contentDescription = stringResource(statusResId(download.status)),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    selected = currentScreen is Screen.Details &&
+                        currentScreen.id == download.id,
                     onClick = { onOpenDetails(download.id) }
                 )
             }
@@ -492,10 +586,25 @@ private fun DrawerContent(
                         Text(
                             download.fileName,
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis
                         )
                     },
-                    selected = false,
+                    icon = {
+                        Icon(
+                            categoryIcon(download.category), null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
+                    badge = {
+                        Icon(
+                            statusIcon(download.status),
+                            contentDescription = stringResource(statusResId(download.status)),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    selected = currentScreen is Screen.Details &&
+                        currentScreen.id == download.id,
                     onClick = { onOpenDetails(download.id) }
                 )
             }

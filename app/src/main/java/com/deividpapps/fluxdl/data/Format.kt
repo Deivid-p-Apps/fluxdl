@@ -80,3 +80,25 @@ fun sanitizeFileName(name: String): String {
         .trim('.')
     return cleaned.ifBlank { "download" }
 }
+
+/**
+ * Fração 0..1 da barra, ou null quando o total é desconhecido e o download
+ * ainda não concluiu (barra indeterminada em vez de um 0% mentiroso).
+ */
+fun progressFraction(downloadedBytes: Long, totalBytes: Long, status: String): Float? = when {
+    status == "COMPLETED" -> 1f
+    totalBytes > 0 -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+    else -> null
+}
+
+/** Percentual curto e estável: "0%", "42,5%", "100%". */
+fun formatPercent(percent: Float): String {
+    val safe = if (percent.isNaN()) 0f else percent.coerceIn(0f, 100f)
+    return when {
+        safe >= 99.95f -> "100%"
+        safe < 0.05f -> "0%"
+        else -> {
+            String.format(Locale.getDefault(), "%.1f%%", safe)
+        }
+    }
+}
