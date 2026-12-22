@@ -105,7 +105,8 @@ import java.util.Locale
 private data class PendingBrowserDownload(
     val url: String,
     val fileName: String,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val autoProbe: Boolean = false
 )
 
 private class FileChooserHolder {
@@ -295,7 +296,7 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = canGoBackState.value) {
+    BackHandler(enabled = canGoBackState.value && !rendererGone) {
         webViewHolder.webView?.goBack()
     }
 
@@ -650,9 +651,11 @@ fun BrowserScreen(
                                         isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
                                     ) {
                                         mainHandler.post {
-                                            sniffedState.value = addSniffCandidate(
-                                                sniffedState.value, reqUrl, pageUrl
-                                            )
+                                            if (pageUrl == webViewHolder.pageUrl) {
+                                                sniffedState.value = addSniffCandidate(
+                                                    sniffedState.value, reqUrl, pageUrl
+                                                )
+                                            }
                                         }
                                     }
                                     if (request?.isForMainFrame == true) {
@@ -664,9 +667,14 @@ fun BrowserScreen(
                                     super.onLoadResource(view, url)
                                     val resUrl = url?.trim().orEmpty()
                                     if (resUrl.isNotEmpty() && isDownloadableUrl(resUrl)) {
-                                        sniffedState.value = addSniffCandidate(
-                                            sniffedState.value, resUrl, webViewHolder.pageUrl
-                                        )
+                                        val pageUrl = webViewHolder.pageUrl
+                                        mainHandler.post {
+                                            if (pageUrl == webViewHolder.pageUrl) {
+                                                sniffedState.value = addSniffCandidate(
+                                                    sniffedState.value, resUrl, pageUrl
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 
@@ -682,9 +690,11 @@ fun BrowserScreen(
                                     ) {
                                         val pageUrl = webViewHolder.pageUrl
                                         mainHandler.post {
-                                            sniffedState.value = addSniffCandidate(
-                                                sniffedState.value, reqUrl, pageUrl
-                                            )
+                                            if (pageUrl == webViewHolder.pageUrl) {
+                                                sniffedState.value = addSniffCandidate(
+                                                    sniffedState.value, reqUrl, pageUrl
+                                                )
+                                            }
                                         }
                                     }
                                     return null
@@ -700,6 +710,8 @@ fun BrowserScreen(
                                         rendererGone = true
                                         errorState.value = null
                                         progressState.value = 100
+                                        canGoBackState.value = false
+                                        canGoForwardState.value = false
                                         webViewHolder.webView = null
                                         try {
                                             dead?.stopLoading()
@@ -866,8 +878,28 @@ fun BrowserScreen(
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
+                                TextButton(
+                                    onClick = {
+                                        pendingState.value = PendingBrowserDownload(
+                                            url = link.url,
+                                            fileName = link.fileName,
+                                            headers = buildHeadersFor(
+                                                link.url,
+                                                referer = link.pageUrl.ifBlank {
+                                                    currentUrlState.value
+                                                }
+                                            ),
+                                            autoProbe = true
+                                        )
+                                        showLinks = false
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.fetch_info))
+                                }
                                 Button(
                                     onClick = {
+                                        sniffedState.value = sniffedState.value
+                                            .filterNot { it.url == link.url }
                                         pendingState.value = PendingBrowserDownload(
                                             url = link.url,
                                             fileName = link.fileName,
@@ -891,6 +923,16 @@ fun BrowserScreen(
             confirmButton = {
                 TextButton(onClick = { showLinks = false }) {
                     Text(stringResource(R.string.close))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        sniffedState.value = emptyList()
+                        showLinks = false
+                    }
+                ) {
+                    Text(stringResource(R.string.browser_clear_links))
                 }
             }
         )
@@ -963,7 +1005,15 @@ fun BrowserScreen(
             initialUrl = pending.url,
             onDismiss = { pendingState.value = null },
             initialFileName = pending.fileName,
-            initialHeaders = pending.headers
+            initialHeaders = pending.headers,
+            cookieProvider = { url ->
+                try {
+                    CookieManager.getInstance().getCookie(url)
+                } catch (_: Exception) {
+                    null
+                }
+            },
+            autoProbe = pending.autoProbe
         )
     }
 }

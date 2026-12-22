@@ -17,6 +17,7 @@ import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isAttachmentDisposition
 import com.deividpapps.fluxdl.data.isDownloadableContentType
@@ -24,9 +25,12 @@ import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.isValidHeaderName
+import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
+import com.deividpapps.fluxdl.data.replaceCookieHeader
+import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -46,7 +50,13 @@ class BrowserUtilsTest {
             "https://example.com/abc?x=1",
             normalizeBrowserInput("example.com/abc?x=1")
         )
-        assertEquals("https://localhost:8080", normalizeBrowserInput("localhost:8080"))
+        assertEquals("http://localhost:8080", normalizeBrowserInput("localhost:8080"))
+        assertEquals("http://localhost", normalizeBrowserInput("localhost"))
+        assertEquals("https://example.com/path", normalizeBrowserInput("exa\tmple.com\n/path"))
+        assertEquals(
+            "https://example.com/ab",
+            normalizeBrowserInput("https://example.com/a\tb")
+        )
         assertEquals(
             "https://www.google.com/search?q=como+baixar+videos",
             normalizeBrowserInput("como baixar videos")
@@ -122,6 +132,11 @@ class BrowserUtilsTest {
         assertTrue(isDownloadableContentType("application/zip"))
         assertTrue(isDownloadableContentType("application/octet-stream"))
         assertTrue(isDownloadableContentType("application/vnd.android.package-archive"))
+        assertTrue(isDownloadableContentType("application/x-mpegURL"))
+        assertTrue(isDownloadableContentType("application/vnd.apple.mpegurl"))
+        assertTrue(isDownloadableContentType("application/dash+xml"))
+        assertTrue(isDownloadableContentType("application/x-matroska"))
+        assertTrue(isDownloadableContentType("application/x-iso9660-image"))
         assertFalse(isDownloadableContentType("text/html; charset=utf-8"))
         assertFalse(isDownloadableContentType("application/json"))
         assertFalse(isDownloadableContentType(null))
@@ -350,6 +365,61 @@ class BrowserUtilsTest {
         assertEquals("linha solta", invalidHeaderLine("User-Agent: ok\nlinha solta"))
         assertEquals("X-Nul", invalidHeaderLine("X-Nul: a\u0000b"))
         assertTrue(parseHeadersText("").isEmpty())
+    }
+
+    @Test
+    fun hostCookieAndMaskHelpers() {
+        assertEquals("example.com", hostFromUrl("https://Example.com:8443/a/b?x=1"))
+        assertEquals("localhost", hostFromUrl("http://localhost:8080/x"))
+        assertNull(hostFromUrl("not a url"))
+
+        val original = "User-Agent: UA\nCookie: sid=old; x=1\nReferer: https://ref.example/"
+        assertEquals(
+            "User-Agent: UA\nReferer: https://ref.example/\nCookie: sid=new; y=2",
+            replaceCookieHeader(original, "sid=new; y=2")
+        )
+        assertEquals(
+            "User-Agent: UA\nReferer: https://ref.example/",
+            replaceCookieHeader(original, null)
+        )
+        assertEquals(
+            "User-Agent: UA\nCookie: sid=new",
+            replaceCookieHeader("User-Agent: UA", "sid=new")
+        )
+
+        val masked = maskSensitiveHeaders(
+            linkedMapOf(
+                "Cookie" to "sid=abc; x=1",
+                "authorization" to "Bearer secret",
+                "Proxy-Authorization" to "Basic xyz",
+                "User-Agent" to "UA",
+                "X-Vazio" to ""
+            )
+        )
+        assertEquals("••••", masked["Cookie"])
+        assertEquals("••••", masked["authorization"])
+        assertEquals("••••", masked["Proxy-Authorization"])
+        assertEquals("UA", masked["User-Agent"])
+        assertEquals("", masked["X-Vazio"])
+        assertEquals("••••", maskSensitiveHeaders(mapOf("COOKIE" to "a")).get("COOKIE"))
+
+        val crossHost = stripSensitiveHeadersForHostChange(
+            "User-Agent: UA\nCookie: sid=old\nAuthorization: Bearer x\n" +
+                "Proxy-Authorization: Basic y\nReferer: https://a.example/",
+            "sid=new"
+        )
+        assertEquals(
+            "User-Agent: UA\nReferer: https://a.example/\nCookie: sid=new",
+            crossHost
+        )
+        assertEquals(
+            "User-Agent: UA\nReferer: https://a.example/",
+            stripSensitiveHeadersForHostChange(
+                "User-Agent: UA\nCookie: sid=old\nAuthorization: Bearer x\n" +
+                    "Proxy-Authorization: Basic y\nReferer: https://a.example/",
+                null
+            )
+        )
     }
 
     @Test

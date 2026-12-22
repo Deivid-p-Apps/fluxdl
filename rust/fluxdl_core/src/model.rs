@@ -68,7 +68,7 @@ impl DownloadSnapshot {
     }
 }
 
-/// Resultado da sondagem remota (tamanho, Ranges, validadores).
+/// Resultado da sondagem remota (tamanho, Ranges, validadores, metadados).
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct ProbeResult {
     pub total_bytes: i64,
@@ -76,6 +76,8 @@ pub struct ProbeResult {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub final_url: String,
+    pub content_type: Option<String>,
+    pub content_disposition: Option<String>,
 }
 
 /// Um segmento (chunk) do mapa de conexões exibido nos Detalhes.

@@ -9,7 +9,9 @@ import java.util.Locale
  *
  * Decisões simples e documentadas:
  * - Entrada com esquema http/https é aceita (esquema em minúsculas, espaços -> %20).
- * - Entrada sem esquema que parece host (contém '.' ou é localhost) ganha https://.
+ * - Entrada sem esquema que parece host (contém '.' ou é localhost) ganha https://
+ *   (localhost ganha http:// para dev servers locais).
+ * - Tabs/quebras de linha internos são removidos antes da normalização.
  * - Qualquer outra coisa (com espaço ou palavra solta) vira busca web no Google.
  */
 
@@ -61,7 +63,8 @@ private fun formEncode(value: String): String {
 
 /** Normaliza o texto da barra de endereço. Null apenas para entrada em branco. */
 fun normalizeBrowserInput(raw: String): String? {
-    val input = raw.trim()
+    // Tabs/quebras de linha internos (colados por engano) são removidos.
+    val input = raw.filterNot { it == '\t' || it == '\n' || it == '\r' }.trim()
     if (input.isBlank()) return null
 
     val schemeMatch = SCHEME_REGEX.find(input)
@@ -78,11 +81,14 @@ fun normalizeBrowserInput(raw: String): String? {
             .let { if (it < 0) input.length else it }
         val host = input.substring(0, hostEnd)
         val hostNoPort = host.substringBefore(':')
+        val isLocalhost = hostNoPort.equals("localhost", ignoreCase = true)
         val looksLikeHost = HOST_CANDIDATE_REGEX.matches(host) &&
-            (hostNoPort.contains('.') || hostNoPort.equals("localhost", ignoreCase = true)) &&
+            (hostNoPort.contains('.') || isLocalhost) &&
             !hostNoPort.startsWith(".") && !hostNoPort.endsWith(".")
         if (looksLikeHost) {
-            return "https://" + input.replace(" ", "%20")
+            // Localhost normalmente roda em HTTP (dev servers locais).
+            val scheme = if (isLocalhost) "http" else "https"
+            return "$scheme://" + input.replace(" ", "%20")
         }
     }
 
@@ -126,7 +132,10 @@ fun isDownloadableContentType(contentType: String?): Boolean {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "application/x-tar", "application/gzip"
+        "application/x-tar", "application/gzip",
+        "application/x-mpegurl", "application/vnd.apple.mpegurl",
+        "application/dash+xml", "application/x-matroska",
+        "application/x-iso9660-image"
     )
 }
 
@@ -268,6 +277,67 @@ fun invalidHeaderLine(text: String): String? {
         if (value.any { it == '\r' || it == '\n' || it == '\u0000' }) return name
     }
     return null
+}
+
+/** Host em minúsculas de uma URL (sem porta), ou null se não for possível. */
+fun hostFromUrl(url: String): String? {
+    return try {
+        java.net.URI(url.trim()).host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * Substitui/remove a linha `Cookie:` do texto de headers (case-insensitive),
+ * preservando as demais linhas. Usado quando o probe muda de host.
+ */
+fun replaceCookieHeader(headersText: String, cookie: String?): String {
+    val kept = headersText.lineSequence()
+        .filter { it.isNotBlank() }
+        .filterNot { line ->
+            val idx = line.indexOf(':')
+            idx > 0 && line.substring(0, idx).trim().equals("Cookie", ignoreCase = true)
+        }
+        .toMutableList()
+    if (!cookie.isNullOrBlank()) {
+        kept.add("Cookie: ${cookie.trim()}")
+    }
+    return kept.joinToString("\n")
+}
+
+private const val MASKED_HEADER_VALUE = "••••"
+
+private val SENSITIVE_HEADER_NAMES = setOf("cookie", "authorization", "proxy-authorization")
+
+/** Mascara valores de headers sensíveis (Cookie/Authorization/Proxy-Authorization). */
+fun maskSensitiveHeaders(headers: Map<String, String>): Map<String, String> {
+    return headers.mapValues { (name, value) ->
+        if (name.trim().lowercase(Locale.ROOT) in SENSITIVE_HEADER_NAMES) {
+            if (value.isBlank()) "" else MASKED_HEADER_VALUE
+        } else {
+            value
+        }
+    }
+}
+
+/**
+ * Ao trocar de host (ex.: final_url do probe), remove Cookie/Authorization/
+ * Proxy-Authorization antigos; adiciona o Cookie do novo host se houver.
+ */
+fun stripSensitiveHeadersForHostChange(headersText: String, newCookie: String?): String {
+    val kept = headersText.lineSequence()
+        .filter { it.isNotBlank() }
+        .filterNot { line ->
+            val idx = line.indexOf(':')
+            idx > 0 &&
+                line.substring(0, idx).trim().lowercase(Locale.ROOT) in SENSITIVE_HEADER_NAMES
+        }
+        .toMutableList()
+    if (!newCookie.isNullOrBlank()) {
+        kept.add("Cookie: ${newCookie.trim()}")
+    }
+    return kept.joinToString("\n")
 }
 
 /** Remove o marcador "; wv" do UA padrão do WebView (páginas tratam como app). */

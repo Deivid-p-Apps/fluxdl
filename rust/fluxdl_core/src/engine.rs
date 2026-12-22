@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 
 use crate::db::{row_to_snapshot, Db, DownloadRow};
 use crate::model::{
@@ -80,7 +80,8 @@ impl TaskCtl {
 pub struct CoreEngine {
     db: Db,
     sink: Option<Arc<dyn ProgressSink>>,
-    runtime: Arc<Runtime>,
+    runtime: Mutex<Option<Runtime>>,
+    stopped: AtomicBool,
     tasks: Mutex<HashMap<String, Arc<TaskCtl>>>,
     pending_targets: Mutex<HashMap<String, Arc<Target>>>,
     limits: Mutex<Limits>,
@@ -104,17 +105,16 @@ impl CoreEngine {
                 }
             }
         }
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .map_err(|e| format!("runtime tokio: {e}"))?,
-        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime tokio: {e}"))?;
         let engine = Arc::new(CoreEngine {
             db,
             sink,
-            runtime,
+            runtime: Mutex::new(Some(runtime)),
+            stopped: AtomicBool::new(false),
             tasks: Mutex::new(HashMap::new()),
             pending_targets: Mutex::new(HashMap::new()),
             limits: Mutex::new(Limits {
@@ -127,11 +127,21 @@ impl CoreEngine {
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
-        // Agendador: ocupa slots livres respeitando prioridade.
-        if let Some(me) = engine.self_weak.get().and_then(|w| w.upgrade()) {
-            engine.runtime.spawn(async move {
+        // Agendador: usa Weak para não formar ciclo com o runtime; para quando
+        // o engine é encerrado (shutdown) ou não há mais referências fortes.
+        if let (Some(handle), Some(weak)) =
+            (engine.runtime_handle(), engine.self_weak.get().cloned())
+        {
+            handle.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(400)).await;
+                    let me = match weak.upgrade() {
+                        Some(me) => me,
+                        None => break,
+                    };
+                    if me.stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
                     me.tick().await;
                 }
             });
@@ -143,10 +153,23 @@ impl CoreEngine {
         self.self_weak.get().and_then(|w| w.upgrade())
     }
 
+    fn runtime_handle(&self) -> Option<Handle> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+    }
+
     fn spawn_tick(&self) {
-        if let Some(me) = self.me() {
-            self.runtime.spawn(async move {
-                me.tick().await;
+        if let (Some(handle), Some(me)) = (self.runtime_handle(), self.me()) {
+            handle.spawn(async move {
+                if !me.stopped.load(Ordering::Relaxed) {
+                    me.tick().await;
+                }
             });
         }
     }
@@ -228,6 +251,10 @@ impl CoreEngine {
         if slots <= 0 {
             return;
         }
+        let handle = match self.runtime_handle() {
+            Some(h) => h,
+            None => return,
+        };
         let candidates = match self.db.next_runnable(slots.saturating_mul(4).max(4)) {
             Ok(v) => v,
             Err(_) => return,
@@ -252,7 +279,10 @@ impl CoreEngine {
                 None => return,
             };
             let id = row.id.clone();
-            self.runtime.spawn(async move {
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            handle.spawn(async move {
                 me.run_download(id).await;
             });
             slots -= 1;
@@ -504,13 +534,18 @@ impl CoreEngine {
         let client = build_probe_client(proxy.as_deref())?;
         let headers = spec.headers.clone();
         let url = spec.url.clone();
-        let runtime = self.runtime.clone();
-        runtime.block_on(async move { probe_remote(&client, &url, &headers).await })
+        let handle = self.runtime_handle().ok_or("motor encerrado")?;
+        handle.block_on(async move { probe_remote(&client, &url, &headers).await })
     }
 
     pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
         for ctl in self.tasks.lock().unwrap().values() {
             ctl.cancel.store(true, Ordering::Relaxed);
+        }
+        let rt = self.runtime.lock().unwrap().take();
+        if let Some(rt) = rt {
+            rt.shutdown_background();
         }
     }
 
@@ -569,6 +604,9 @@ impl CoreEngine {
             .clone()
             .or_else(|| self.limits.lock().unwrap().proxy.clone());
         let client = build_client(proxy.as_deref())?;
+        // Probe usa cliente com timeout total curto (30s); o download usa o
+        // cliente sem timeout total (apenas connect/read timeout).
+        let probe_client = build_probe_client(proxy.as_deref())?;
 
         self.db.set_fields(
             id, Some(st::DOWNLOADING), None, None, None, None, None, Some(None), None, None, None,
@@ -577,7 +615,7 @@ impl CoreEngine {
         self.emit_force(id);
 
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
-        let probe = probe_remote(&client, &row.url, &headers).await?;
+        let probe = probe_remote(&probe_client, &row.url, &headers).await?;
         let final_url = if probe.final_url.is_empty() {
             row.url.clone()
         } else {
@@ -638,7 +676,23 @@ impl CoreEngine {
         }
 
         let per_item = Arc::new(RateLimiter::new(row.per_item_speed_bps));
-        let header_map = build_headers(&headers)?;
+        let mut header_map = build_headers(&headers)?;
+        // Se o probe terminou num host cross-site, as requisições de download
+        // vão direto para o final_url: não leve Cookie/Authorization do host
+        // original para o host final.
+        let original_host = reqwest::Url::parse(&row.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let final_host = reqwest::Url::parse(&final_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !same_site_host(&original_host, &final_host) {
+            let _ = header_map.remove("authorization");
+            let _ = header_map.remove("proxy-authorization");
+            let _ = header_map.remove("cookie");
+        }
 
         if probe.total_bytes == 0 {
             target.set_len(0)?;
@@ -1208,14 +1262,18 @@ fn is_http_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+fn is_fatal_code(code: u16) -> bool {
+    (400..500).contains(&code) && code != 408 && code != 429
+}
+
 fn is_fatal_status(status: reqwest::StatusCode) -> bool {
-    status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429
+    status.is_client_error() && is_fatal_code(status.as_u16())
 }
 
 fn is_fatal_http(err: &str) -> bool {
     if let Some(rest) = err.strip_prefix("HTTP ") {
         if let Ok(code) = rest.trim().parse::<u16>() {
-            return (400..500).contains(&code) && code != 408 && code != 429;
+            return is_fatal_code(code);
         }
     }
     false
@@ -1253,8 +1311,75 @@ fn build_probe_client(proxy: Option<&str>) -> Result<Client, String> {
     build_client_inner(proxy, Some(Duration::from_secs(30)))
 }
 
-/// Envia a requisição seguindo redirects manualmente (até 10), preservando
-/// todos os headers originais (inclusive Cookie) mesmo ao mudar de host.
+fn parse_cookie_pairs(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((k, v)) => {
+                let k = k.trim();
+                if !k.is_empty() {
+                    out.insert(k.to_string(), v.trim().to_string());
+                }
+            }
+            None => {
+                out.insert(part.to_string(), String::new());
+            }
+        }
+    }
+    out
+}
+
+fn parse_set_cookie(value: &str) -> Option<(String, String)> {
+    let first = value.split(';').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let (k, v) = first.split_once('=')?;
+    let k = k.trim();
+    if k.is_empty() {
+        return None;
+    }
+    Some((k.to_string(), v.trim().to_string()))
+}
+
+fn format_cookie_header(cookies: &HashMap<String, String>) -> Option<HeaderValue> {
+    if cookies.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = cookies
+        .iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k.clone()
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect();
+    parts.sort();
+    HeaderValue::from_str(&parts.join("; ")).ok()
+}
+
+/// Comparação simples de host (sem PSL): mesmo host ou subdomínio do host
+/// original (`sub.host`). Irmãos como `a.exemplo.com` -> `b.exemplo.com` não
+/// são considerados same-site (conservador).
+fn same_site_host(original_host: &str, host: &str) -> bool {
+    if original_host.is_empty() || host.is_empty() {
+        return false;
+    }
+    host == original_host || host.ends_with(&format!(".{original_host}"))
+}
+
+/// Envia a requisição seguindo redirects manualmente (até 10) com isolamento
+/// de credenciais:
+/// - `Authorization`/`Proxy-Authorization` são removidos em redirect cross-host;
+/// - `Cookie` original só é reenviado em host igual ou subdomínio do original;
+/// - cookies recebidos via `Set-Cookie` ficam num jar simples por host (sem
+///   Domain/Path/PSL) e só são reenviados para o mesmo host.
 async fn send_following(
     client: &Client,
     method: Method,
@@ -1263,15 +1388,69 @@ async fn send_following(
     range: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
+    let original_host = current
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let original_cookies = headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_cookie_pairs)
+        .unwrap_or_default();
+    let mut static_headers = HeaderMap::new();
+    for (name, value) in headers.iter() {
+        if name.as_str().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        static_headers.insert(name.clone(), value.clone());
+    }
+    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut method = method;
     for _ in 0..=10 {
+        let host = current
+            .host_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let same_site = same_site_host(&original_host, &host);
+        let mut hop_headers = static_headers.clone();
+        if !same_site {
+            let _ = hop_headers.remove("authorization");
+            let _ = hop_headers.remove("proxy-authorization");
+        }
+        let mut cookies: HashMap<String, String> = HashMap::new();
+        if same_site {
+            for (k, v) in &original_cookies {
+                cookies.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(host_jar) = jar.get(&host) {
+            for (k, v) in host_jar {
+                cookies.insert(k.clone(), v.clone());
+            }
+        }
+        match format_cookie_header(&cookies) {
+            Some(value) => {
+                hop_headers.insert(HeaderName::from_static("cookie"), value);
+            }
+            None => {
+                let _ = hop_headers.remove("cookie");
+            }
+        }
         let mut req = client
             .request(method.clone(), current.clone())
-            .headers(headers.clone());
+            .headers(hop_headers);
         if let Some(range) = range {
             req = req.header(RANGE, range);
         }
         let resp = req.send().await.map_err(|e| format!("rede: {e}"))?;
+        // Captura Set-Cookie para o jar deste host (simples, sem Domain/Path).
+        for value in resp.headers().get_all("set-cookie") {
+            if let Ok(text) = value.to_str() {
+                if let Some((k, v)) = parse_set_cookie(text) {
+                    jar.entry(host.clone()).or_default().insert(k, v);
+                }
+            }
+        }
         let status = resp.status();
         if status.is_redirection() {
             let loc = resp
@@ -1337,6 +1516,8 @@ pub async fn probe_remote(
                     etag: header_str(resp.headers(), ETAG.as_str()),
                     last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
                     final_url: resp.url().to_string(),
+                    content_type: header_str(resp.headers(), "content-type"),
+                    content_disposition: header_str(resp.headers(), "content-disposition"),
                 });
             }
             // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
@@ -1363,6 +1544,8 @@ pub async fn probe_remote(
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
             final_url,
+            content_type: header_str(&headers_resp, "content-type"),
+            content_disposition: header_str(&headers_resp, "content-disposition"),
         })
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Recurso vazio: Content-Range: bytes */0
@@ -1375,6 +1558,8 @@ pub async fn probe_remote(
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
             final_url,
+            content_type: header_str(&headers_resp, "content-type"),
+            content_disposition: header_str(&headers_resp, "content-disposition"),
         })
     } else if status.is_success() {
         Ok(ProbeResult {
@@ -1383,6 +1568,8 @@ pub async fn probe_remote(
             etag: header_str(&headers_resp, ETAG.as_str()),
             last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
             final_url,
+            content_type: header_str(&headers_resp, "content-type"),
+            content_disposition: header_str(&headers_resp, "content-disposition"),
         })
     } else {
         Err(format!("HTTP {}", status.as_u16()))

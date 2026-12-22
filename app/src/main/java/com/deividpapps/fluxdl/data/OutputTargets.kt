@@ -130,7 +130,10 @@ class OutputTargets(private val context: Context) {
         }
     }
 
-    /** Em falha, não deixa a entrada do MediaStore presa em IS_PENDING. */
+    /**
+     * Em falha, não deixa a entrada do MediaStore presa em IS_PENDING, mas
+     * mantém o arquivo parcial para permitir retomada/retry.
+     */
     fun markFailed(outputUri: String?) {
         markComplete(outputUri)
     }

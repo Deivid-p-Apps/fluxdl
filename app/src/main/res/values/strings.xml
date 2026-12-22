@@ -44,6 +44,7 @@
     <string name="add">Adicionar</string>
     <string name="cancel">Cancelar</string>
     <string name="size_detected">Servidor: %1$s • %2$s</string>
+    <string name="probe_details">Servidor: %1$s • %2$s • %3$s</string>
     <string name="ranges_yes">aceita retomada (Range)</string>
     <string name="ranges_no">sem retomada (1 conexão)</string>
     <string name="probe_failed">Não foi possível sondar o servidor: %1$s</string>
@@ -179,4 +180,5 @@
     <string name="browser_blob_unsupported">Downloads blob:/data: não são suportados pelo navegador; use o link direto do arquivo.</string>
     <string name="browser_renderer_gone">O processo de renderização da página foi encerrado. Recarregue para continuar.</string>
     <string name="browser_download_current">Baixar URL atual</string>
+    <string name="browser_clear_links">Limpar</string>
 </resources>

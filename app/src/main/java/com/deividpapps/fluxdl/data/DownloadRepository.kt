@@ -47,6 +47,15 @@ class EngineRepository(
     override val snapshots: StateFlow<List<DownloadSnapshot>>
 ) : DownloadRepository {
 
+    /** O Rust faz dup do fd; a posse do fd original é sempre do Kotlin. */
+    private fun closeQuietly(fd: Int) {
+        if (fd < 0) return
+        try {
+            ParcelFileDescriptor.adoptFd(fd).close()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun spec(
         url: String,
         fileName: String,
@@ -99,19 +108,17 @@ class EngineRepository(
             url, safeName, connections, priority, perItemSpeedBps,
             expectedSha256, headers, scheduledAtMs, proxy, created.uri, created.path
         )
+        var failed = false
         return try {
             engine.addDownload(spec, created.fd)
         } catch (t: Throwable) {
-            // O Rust pode ter recusado antes de assumir o fd (URL/headers inválidos):
-            // fecha o fd e apaga o destino criado para não deixar lixo pendente.
-            if (created.fd >= 0) {
-                try {
-                    ParcelFileDescriptor.adoptFd(created.fd).close()
-                } catch (_: Exception) {
-                }
-            }
-            targets.deleteOutput(created.uri, created.path)
+            failed = true
             throw t
+        } finally {
+            // O Rust duplica o fd internamente; o fd original é sempre nosso.
+            // Fecha uma única vez e, em falha, apaga o destino criado.
+            closeQuietly(created.fd)
+            if (failed) targets.deleteOutput(created.uri, created.path)
         }
     }
 
@@ -121,12 +128,22 @@ class EngineRepository(
 
     override fun resume(id: String) {
         val snap = engine.getDownload(id)
-        engine.resumeDownload(id, targets.openFd(snap?.outputUri))
+        val fd = targets.openFd(snap?.outputUri)
+        try {
+            engine.resumeDownload(id, fd)
+        } finally {
+            closeQuietly(fd)
+        }
     }
 
     override fun retry(id: String) {
         val snap = engine.getDownload(id)
-        engine.retryDownload(id, targets.openFd(snap?.outputUri))
+        val fd = targets.openFd(snap?.outputUri)
+        try {
+            engine.retryDownload(id, fd)
+        } finally {
+            closeQuietly(fd)
+        }
     }
 
     override fun cancel(id: String) {
@@ -143,7 +160,12 @@ class EngineRepository(
 
     override fun updateUrl(id: String, newUrl: String) {
         val snap = engine.getDownload(id)
-        engine.updateUrl(id, newUrl, targets.openFd(snap?.outputUri))
+        val fd = targets.openFd(snap?.outputUri)
+        try {
+            engine.updateUrl(id, newUrl, fd)
+        } finally {
+            closeQuietly(fd)
+        }
     }
 
     override fun chunkMap(id: String): List<ChunkInfo> = engine.chunkMap(id)

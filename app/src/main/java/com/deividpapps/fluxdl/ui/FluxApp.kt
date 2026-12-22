@@ -2,6 +2,7 @@ package com.deividpapps.fluxdl.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -344,6 +345,13 @@ fun FluxAppRoute(
                 onDismiss = {
                     showNew = false
                     onConsumePendingUrl()
+                },
+                cookieProvider = { url ->
+                    try {
+                        CookieManager.getInstance().getCookie(url)
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
             )
         }

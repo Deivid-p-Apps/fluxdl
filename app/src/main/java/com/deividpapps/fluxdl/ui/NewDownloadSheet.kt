@@ -47,12 +47,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.parseHeadersText
+import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
 import kotlinx.coroutines.launch
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
@@ -70,7 +73,9 @@ fun NewDownloadSheet(
     initialUrl: String,
     onDismiss: () -> Unit,
     initialFileName: String? = null,
-    initialHeaders: Map<String, String> = emptyMap()
+    initialHeaders: Map<String, String> = emptyMap(),
+    cookieProvider: (String) -> String? = { null },
+    autoProbe: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -84,6 +89,10 @@ fun NewDownloadSheet(
     }
     var nameEdited by remember(initialUrl, initialFileName) {
         mutableStateOf(!initialFileName.isNullOrBlank())
+    }
+    // true apenas quando o usuário digitou/colou um nome manualmente.
+    var userEditedName by remember(initialUrl, initialFileName) {
+        mutableStateOf(false)
     }
     var connections by remember { mutableFloatStateOf(settings.defaultConnections.toFloat()) }
     var priority by remember { mutableIntStateOf(0) }
@@ -99,6 +108,7 @@ fun NewDownloadSheet(
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
+    val probeDetailsFmt = stringResource(R.string.probe_details)
     val invalidUrlMsg = stringResource(R.string.invalid_url)
     val searchingMsg = stringResource(R.string.searching)
     val probeFailedFmt = stringResource(R.string.probe_failed)
@@ -117,6 +127,71 @@ fun NewDownloadSheet(
         scope.launch { scrollState.animateScrollTo(0) }
     }
 
+    fun runProbe() {
+        if (probing) return
+        val trimmed = url.trim()
+        if (!isHttpUrl(trimmed)) {
+            reportError(invalidUrlMsg)
+            return
+        }
+        val badHeader = invalidHeaderLine(headersText)
+        if (badHeader != null) {
+            reportError(invalidHeaderFmt.format(badHeader))
+            return
+        }
+        localError = null
+        probeInfo = null
+        probing = true
+        scope.launch {
+            val result = vm.probeResult(trimmed, parseHeadersText(headersText))
+            probing = false
+            result.onSuccess { info ->
+                val finalUrl = info.finalUrl.trim()
+                    .takeIf { it.isNotEmpty() } ?: trimmed
+                if (finalUrl != url.trim()) {
+                    val hostChanged = hostFromUrl(trimmed) != hostFromUrl(finalUrl)
+                    url = finalUrl
+                    if (hostChanged) {
+                        // Não leva Cookie do host antigo para o host final.
+                        val cookie = try {
+                            cookieProvider(finalUrl)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        headersText = stripSensitiveHeadersForHostChange(headersText, cookie)
+                    }
+                }
+                if (!userEditedName) {
+                    val dispName = fileNameFromContentDisposition(info.contentDisposition)
+                    if (dispName != null && dispName.isNotBlank()) {
+                        fileName = dispName
+                        // Evita que LaunchedEffect(url) sobrescreva com o nome da URL.
+                        nameEdited = true
+                    }
+                }
+                val size = formatBytes(info.totalBytes)
+                val ranges = if (info.supportsRanges) rangesYes else rangesNo
+                val mime = info.contentType
+                    ?.substringBefore(';')
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                probeInfo = if (mime != null) {
+                    probeDetailsFmt.format(size, ranges, mime)
+                } else {
+                    sizeDetectedFmt.format(size, ranges)
+                }
+            }.onFailure { t ->
+                reportError(probeFailedFmt.format(t.message ?: t.javaClass.simpleName))
+            }
+        }
+    }
+
+    LaunchedEffect(initialUrl, autoProbe) {
+        if (autoProbe && initialUrl.isNotBlank()) {
+            runProbe()
+        }
+    }
+
     fun pasteFromClipboard() {
         try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -125,6 +200,7 @@ fun NewDownloadSheet(
             if (!text.isNullOrBlank()) {
                 url = text.trim()
                 nameEdited = false
+                userEditedName = false
             }
         } catch (_: Exception) {
         }
@@ -183,32 +259,7 @@ fun NewDownloadSheet(
             Spacer(Modifier.height(8.dp))
             TextButton(
                 enabled = !probing && url.isNotBlank(),
-                onClick = {
-                    val trimmed = url.trim()
-                    if (!isHttpUrl(trimmed)) {
-                        reportError(invalidUrlMsg)
-                        return@TextButton
-                    }
-                    val badHeader = invalidHeaderLine(headersText)
-                    if (badHeader != null) {
-                        reportError(invalidHeaderFmt.format(badHeader))
-                        return@TextButton
-                    }
-                    localError = null
-                    probeInfo = null
-                    probing = true
-                    scope.launch {
-                        val result = vm.probeResult(trimmed, parseHeadersText(headersText))
-                        probing = false
-                        result.onSuccess { info ->
-                            val size = formatBytes(info.totalBytes)
-                            val ranges = if (info.supportsRanges) rangesYes else rangesNo
-                            probeInfo = sizeDetectedFmt.format(size, ranges)
-                        }.onFailure { t ->
-                            reportError(probeFailedFmt.format(t.message ?: t.javaClass.simpleName))
-                        }
-                    }
-                }
+                onClick = { runProbe() }
             ) {
                 if (probing) {
                     CircularProgressIndicator(
@@ -225,6 +276,7 @@ fun NewDownloadSheet(
                 onValueChange = {
                     fileName = it
                     nameEdited = true
+                    userEditedName = true
                 },
                 label = { Text(stringResource(R.string.file_name)) },
                 singleLine = true,

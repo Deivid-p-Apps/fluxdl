@@ -44,6 +44,7 @@ import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
+import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import org.json.JSONObject
 
 @Composable
@@ -190,7 +191,12 @@ fun DetailsScreen(
             }
         }
 
-        val headers = remember(item.headersJson) { parseHeaders(item.headersJson) }
+        val headers = remember(item.headersJson) {
+            parseHeaders(item.headersJson).map { (name, value) ->
+                val masked = maskSensitiveHeaders(mapOf(name to value))[name] ?: value
+                name to masked
+            }
+        }
         if (headers.isNotEmpty()) {
             SectionCard(title = stringResource(R.string.headers)) {
                 headers.forEach { (name, value) ->

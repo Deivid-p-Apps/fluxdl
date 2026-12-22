@@ -397,6 +397,8 @@ struct TestServerConfig {
     head_ranges: bool,
     range_mode: RangeMode,
     redirect_to: Option<String>,
+    redirect_on_path: Option<String>,
+    redirect_set_cookie: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -462,21 +464,35 @@ async fn start_behavior_server(
                 };
                 seen.lock().unwrap().push(CapturedRequest {
                     method: method.clone(),
-                    path,
+                    path: path.clone(),
                     headers: headers.clone(),
                 });
                 if let Some(target) = &cfg.redirect_to {
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    let _ = socket.flush().await;
-                    let _ = socket.shutdown().await;
-                    return;
+                    let should_redirect = cfg
+                        .redirect_on_path
+                        .as_deref()
+                        .map(|p| p == path)
+                        .unwrap_or(true);
+                    if should_redirect {
+                        let set_cookie = cfg
+                            .redirect_set_cookie
+                            .as_ref()
+                            .map(|c| format!("Set-Cookie: {c}\r\n"))
+                            .unwrap_or_default();
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\n{set_cookie}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
                 }
                 let total = cfg.data.len();
                 let mut status_line = "200 OK";
                 let mut extra = String::new();
+                extra.push_str("Content-Type: video/mp4\r\n");
+                extra.push_str("Content-Disposition: attachment; filename=\"file.bin\"\r\n");
                 let body: Vec<u8>;
                 if method == "HEAD" {
                     if cfg.head_ranges {
@@ -537,6 +553,8 @@ async fn headers_reach_probe_and_download() {
             head_ranges: true,
             range_mode: RangeMode::Honor,
             redirect_to: None,
+            redirect_on_path: None,
+            redirect_set_cookie: None,
         },
         seen.clone(),
     )
@@ -584,7 +602,7 @@ async fn headers_reach_probe_and_download() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn redirect_cross_host_preserves_cookie() {
+async fn redirect_cross_host_isolates_credentials() {
     let data = pattern(300_000, 0);
     let seen_b = Arc::new(Mutex::new(Vec::new()));
     let base_b = start_behavior_server(
@@ -593,6 +611,8 @@ async fn redirect_cross_host_preserves_cookie() {
             head_ranges: true,
             range_mode: RangeMode::Honor,
             redirect_to: None,
+            redirect_on_path: None,
+            redirect_set_cookie: None,
         },
         seen_b.clone(),
     )
@@ -606,6 +626,8 @@ async fn redirect_cross_host_preserves_cookie() {
             head_ranges: false,
             range_mode: RangeMode::Honor,
             redirect_to: Some(target),
+            redirect_on_path: None,
+            redirect_set_cookie: None,
         },
         seen_a.clone(),
     )
@@ -616,6 +638,8 @@ async fn redirect_cross_host_preserves_cookie() {
     let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
     let mut s = spec(format!("{base_a}/start"), &out, 2, None);
     s.headers.insert("Cookie".into(), "sid=abc".into());
+    s.headers.insert("Authorization".into(), "Bearer secret".into());
+    s.headers.insert("Proxy-Authorization".into(), "Basic xyz".into());
     let id = engine.add_download(s, None).unwrap();
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
@@ -625,15 +649,94 @@ async fn redirect_cross_host_preserves_cookie() {
     let reqs_b = seen_b.lock().unwrap().clone();
     assert!(!reqs_a.is_empty(), "servidor inicial não recebeu requisições");
     assert!(!reqs_b.is_empty(), "servidor final não recebeu requisições");
-    for r in reqs_a.iter().chain(reqs_b.iter()) {
+    for r in &reqs_a {
         assert_eq!(
             r.headers.get("cookie").map(String::as_str),
             Some("sid=abc"),
-            "Cookie perdido em {} {}",
+            "Cookie deveria ir para o host inicial em {} {}",
+            r.method,
+            r.path
+        );
+        assert_eq!(
+            r.headers.get("authorization").map(String::as_str),
+            Some("Bearer secret"),
+            "Authorization deveria ir para o host inicial em {} {}",
             r.method,
             r.path
         );
     }
+    for r in &reqs_b {
+        assert!(
+            r.headers.get("cookie").is_none(),
+            "Cookie do host A vazou para o host B em {} {}: {:?}",
+            r.method,
+            r.path,
+            r.headers.get("cookie")
+        );
+        assert!(
+            r.headers.get("authorization").is_none(),
+            "Authorization vazou para o host B em {} {}",
+            r.method,
+            r.path
+        );
+        assert!(
+            r.headers.get("proxy-authorization").is_none(),
+            "Proxy-Authorization vazou para o host B em {} {}",
+            r.method,
+            r.path
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_host_redirect_forwards_set_cookie_to_next_hop() {
+    let data = pattern(300_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: Some("/file.bin".to_string()),
+            redirect_on_path: Some("/start".to_string()),
+            redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("redirect-setcookie");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut s = spec(format!("{base}/start"), &out, 2, None);
+    s.headers.insert("Cookie".into(), "orig=abc".into());
+    let id = engine.add_download(s, None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+
+    let reqs = seen.lock().unwrap().clone();
+    let start = reqs
+        .iter()
+        .find(|r| r.method == "HEAD" && r.path == "/start")
+        .expect("HEAD /start não recebido");
+    assert_eq!(
+        start.headers.get("cookie").map(String::as_str),
+        Some("orig=abc")
+    );
+    let hop = reqs
+        .iter()
+        .find(|r| r.method == "HEAD" && r.path == "/file.bin")
+        .expect("hop HEAD /file.bin não recebido");
+    let hop_cookie = hop.headers.get("cookie").cloned().unwrap_or_default();
+    assert!(
+        hop_cookie.contains("hop=1"),
+        "Set-Cookie do hop intermediário não foi reenviado: {hop_cookie:?}"
+    );
+    assert!(
+        hop_cookie.contains("orig=abc"),
+        "Cookie same-host original deveria permanecer: {hop_cookie:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -646,6 +749,8 @@ async fn head_without_ranges_confirms_with_get() {
             head_ranges: false,
             range_mode: RangeMode::Honor,
             redirect_to: None,
+            redirect_on_path: None,
+            redirect_set_cookie: None,
         },
         seen.clone(),
     )
@@ -673,6 +778,8 @@ async fn range_ignored_mid_download_falls_back_to_single() {
             head_ranges: true,
             range_mode: RangeMode::ProbeOnly,
             redirect_to: None,
+            redirect_on_path: None,
+            redirect_set_cookie: None,
         },
         seen.clone(),
     )
@@ -708,4 +815,40 @@ async fn invalid_headers_and_url_rejected_without_db_row() {
     assert!(engine.add_download(bad_url, None).is_err());
     assert!(engine.list_downloads().is_empty());
     assert!(!out.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_reports_content_type_and_disposition() {
+    let data = pattern(1024, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data,
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: None,
+            redirect_on_path: None,
+            redirect_set_cookie: None,
+        },
+        seen.clone(),
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let headers: HashMap<String, String> = HashMap::new();
+    let probe = fluxdl_core::engine::probe_remote(
+        &client,
+        &format!("{base}/file.bin"),
+        &headers,
+    )
+    .await
+    .unwrap();
+    assert_eq!(probe.content_type.as_deref(), Some("video/mp4"));
+    assert_eq!(
+        probe.content_disposition.as_deref(),
+        Some("attachment; filename=\"file.bin\"")
+    );
+    assert_eq!(probe.final_url, format!("{base}/file.bin"));
 }

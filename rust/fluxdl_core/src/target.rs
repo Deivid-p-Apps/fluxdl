@@ -31,8 +31,9 @@ impl Target {
         })
     }
 
-    /// Assume a posse de um fd já destacado pelo Kotlin (`detachFd()`):
-    /// duplica internamente e fecha o fd original recebido.
+    /// Duplica um fd destacado pelo Kotlin (`detachFd()`) SEM fechar o
+    /// original: a posse do fd original continua sendo do Kotlin, que o fecha
+    /// sempre após a chamada (sucesso ou erro). Assim não há duplo close.
     pub fn take_fd(fd: i32) -> Result<Self, String> {
         if fd < 0 {
             return Err("fd inválido".to_string());
@@ -41,7 +42,6 @@ impl Target {
         if dup < 0 {
             return Err(format!("dup(fd): {}", io::Error::last_os_error()));
         }
-        unsafe { libc::close(fd) };
         let file = unsafe { File::from_raw_fd(dup) };
         Ok(Target::Fd {
             file: Arc::new(file),

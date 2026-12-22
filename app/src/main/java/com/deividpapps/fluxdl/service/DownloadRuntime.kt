@@ -79,8 +79,13 @@ object DownloadRuntime {
             // Refornecemos os fds dos itens de mídia/SAF aguardando destino.
             for (snap in initial) {
                 if (snap.status == "QUEUED") {
-                    runCatching {
-                        created.resumeDownload(snap.id, targets?.openFd(snap.outputUri) ?: -1)
+                    val fd = targets?.openFd(snap.outputUri) ?: -1
+                    try {
+                        runCatching {
+                            created.resumeDownload(snap.id, fd)
+                        }
+                    } finally {
+                        closeFdQuietly(fd)
                     }
                 }
             }
@@ -97,6 +102,15 @@ object DownloadRuntime {
         val e = engine ?: return null
         val t = targets ?: return null
         return EngineRepository(e, t, _snapshots)
+    }
+
+    /** O Rust duplica o fd; o fd original devolvido por openFd é fechado aqui. */
+    private fun closeFdQuietly(fd: Int) {
+        if (fd < 0) return
+        try {
+            android.os.ParcelFileDescriptor.adoptFd(fd).close()
+        } catch (_: Exception) {
+        }
     }
 
     fun applySettingsLimits() {
