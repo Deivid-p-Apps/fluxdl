@@ -9,12 +9,13 @@ use reqwest::header::{
 use reqwest::{Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::Notify;
 
 use crate::db::{row_to_snapshot, Db, DownloadRow};
 use crate::ffi::CookieProvider;
@@ -22,7 +23,7 @@ use crate::model::{
     now_ms, sanitize_file_name, status as st, ChunkInfo, DownloadSnapshot, DownloadSpec,
     ProbeOutcome, ProbeResult,
 };
-use crate::ratelimit::RateLimiter;
+use crate::ratelimit::{wait_cancelled, RateLimiter};
 use crate::target::Target;
 
 /// Destino das fotografias de progresso (adaptado pela ponte UniFFI / testes).
@@ -56,7 +57,14 @@ impl ChunkState {
 
 struct TaskCtl {
     cancel: AtomicBool,
+    /// Acorda quem dorme esperando (sono, stream, rate limiter) quando
+    /// `cancel` liga — sem polling (B3).
+    cancel_notify: Notify,
     running: AtomicBool,
+    /// Ack de término do worker para o delete aguardar (B2): sinalizado em
+    /// toda transição running true -> false.
+    done_cv: Condvar,
+    done_lock: Mutex<()>,
     downloaded: AtomicI64,
     active_conns: AtomicI32,
     last_emit: Mutex<Instant>,
@@ -69,13 +77,99 @@ impl TaskCtl {
     fn new(downloaded: i64) -> Self {
         TaskCtl {
             cancel: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
             running: AtomicBool::new(false),
+            done_cv: Condvar::new(),
+            done_lock: Mutex::new(()),
             downloaded: AtomicI64::new(downloaded),
             active_conns: AtomicI32::new(0),
             last_emit: Mutex::new(Instant::now() - Duration::from_millis(300)),
             meter: Mutex::new((Instant::now(), downloaded, 0.0)),
             chunks: Mutex::new(None),
             target: Mutex::new(None),
+        }
+    }
+
+    /// Liga o cancelamento e acorda todos os esperadores na hora.
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel_notify.notify_waiters();
+    }
+
+    fn clear_cancel(&self) {
+        self.cancel.store(false, Ordering::Relaxed);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    async fn wait_cancelled(&self) {
+        wait_cancelled(&self.cancel, &self.cancel_notify).await
+    }
+
+    /// Marca o worker como parado e acorda quem aguarda o ack (delete).
+    /// Tolerante a poison: roda também no Drop durante unwind de panic,
+    /// onde um segundo panic abortaria o processo.
+    fn mark_stopped(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        let _guard = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.done_cv.notify_all();
+    }
+
+    /// Aguarda (thread síncrona do FFI) o worker terminar, com teto.
+    /// True se parou; false se o teto estourou com o worker ainda vivo.
+    fn wait_stopped(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.running.load(Ordering::Relaxed) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // Fatias curtas como cinto de segurança: mesmo se um notify se
+            // perder, o ack é percebido em no máximo 100 ms.
+            let slice = remaining.min(Duration::from_millis(100));
+            let (g, _) = self
+                .done_cv
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = g;
+        }
+        true
+    }
+}
+
+/// Guard de término do worker: garante o ack (`mark_stopped`) e a chamada
+/// do tick em QUALQUER saída de `run_download` — retorno normal, erro ou
+/// panic com unwind. Sem ele, um panic no worker deixava `running=true`
+/// para sempre: o delete esperava o teto inteiro e o slot nunca liberava.
+struct WorkerStopGuard {
+    ctl: Arc<TaskCtl>,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl WorkerStopGuard {
+    fn new(ctl: Arc<TaskCtl>, on_stop: impl FnOnce() + Send + 'static) -> Self {
+        WorkerStopGuard {
+            ctl,
+            on_stop: Some(Box::new(on_stop)),
+        }
+    }
+}
+
+impl Drop for WorkerStopGuard {
+    fn drop(&mut self) {
+        self.ctl.active_conns.store(0, Ordering::Relaxed);
+        self.ctl.mark_stopped();
+        if let Some(on_stop) = self.on_stop.take() {
+            on_stop();
         }
     }
 }
@@ -89,6 +183,20 @@ pub struct CoreEngine {
     pending_targets: Mutex<HashMap<String, Arc<Target>>>,
     limits: Mutex<Limits>,
     global_limiter: Arc<RateLimiter>,
+    /// Serializa o tick: dois ticks simultâneos não podem contar os mesmos
+    /// slots livres e claimar downloads além do limite de simultâneos.
+    tick_lock: tokio::sync::Mutex<()>,
+    /// Tombstones de exclusão em andamento: o delete marca o id ANTES de
+    /// esperar o ack e só limpa depois de remover a linha. Resume/
+    /// update_url/tick respeitam a marca, então nenhum worker novo nasce
+    /// escrevendo enquanto o delete remove registro/arquivo. Ids nunca são
+    /// reutilizados (`new_id`), então o conjunto dispensa geração.
+    deleting: Mutex<HashSet<String>>,
+    /// Serializa o trecho crítico marcar-tombstone × checar-e-reenfileirar:
+    /// sem ele, um resume poderia checar o tombstone (ausente), o delete
+    /// marcar e transicionar, e o resume gravar QUEUED por cima depois.
+    /// Nunca segurado durante espera de ack nem chamada async.
+    lifecycle_lock: Mutex<()>,
     counter: AtomicU64,
     self_weak: OnceLock<Weak<CoreEngine>>,
 }
@@ -101,7 +209,7 @@ impl Drop for CoreEngine {
         self.stopped.store(true, Ordering::Relaxed);
         if let Ok(tasks) = self.tasks.lock() {
             for ctl in tasks.values() {
-                ctl.cancel.store(true, Ordering::Relaxed);
+                ctl.request_cancel();
             }
         }
         if let Ok(mut g) = self.runtime.lock() {
@@ -145,6 +253,9 @@ impl CoreEngine {
                 proxy: None,
             }),
             global_limiter: Arc::new(RateLimiter::new(0)),
+            tick_lock: tokio::sync::Mutex::new(()),
+            deleting: Mutex::new(HashSet::new()),
+            lifecycle_lock: Mutex::new(()),
             counter: AtomicU64::new(0),
             self_weak: OnceLock::new(),
         });
@@ -258,6 +369,9 @@ impl CoreEngine {
     // ---------- fila / agendador ----------
 
     async fn tick(&self) {
+        // Um tick por vez: contar slots e claimar é uma seção crítica,
+        // senão dois ticks veem os mesmos slots livres e estouram o limite.
+        let _tick_guard = self.tick_lock.lock().await;
         let running = self
             .tasks
             .lock()
@@ -265,10 +379,7 @@ impl CoreEngine {
             .values()
             .filter(|c| c.running.load(Ordering::Relaxed))
             .count() as i32;
-        let (max_concurrent, _) = {
-            let l = self.limits.lock().unwrap();
-            (l.max_concurrent, l.global_bps)
-        };
+        let max_concurrent = self.limits.lock().unwrap().max_concurrent;
         let mut slots = max_concurrent - running;
         if slots <= 0 {
             return;
@@ -285,25 +396,73 @@ impl CoreEngine {
             if slots <= 0 {
                 break;
             }
-            // Aguarda o Kotlin (re)fornecer o fd de um download antigo, se for o caso.
-            let target = match self.target_for_row(&row.id, &row) {
-                Some(t) => t,
-                None => continue,
-            };
-            let ctl = self.ctl_for(&row.id, row.downloaded_bytes);
-            if ctl.running.load(Ordering::Relaxed) {
+            // Exclusão em andamento: nunca claimar, mesmo que um resume
+            // anterior ao tombstone tenha deixado QUEUED na linha (o
+            // delete transiciona para CANCELLED e o claim condicional
+            // também barraria; isto é a primeira das duas portas).
+            if self.deleting.lock().unwrap().contains(&row.id) {
                 continue;
             }
-            ctl.cancel.store(false, Ordering::Relaxed);
+            // Sem destino possível (aguardando o Kotlin re-fornecer o fd de
+            // um download antigo): não claimar, continua na fila. Só checa
+            // a possibilidade aqui; abrir o caminho vem depois do claim,
+            // para um candidato obsoleto (delete venceu) não recriar arquivo.
+            let has_target = self.pending_targets.lock().unwrap().contains_key(&row.id)
+                || row.output_path.is_some();
+            if !has_target {
+                continue;
+            }
+            let ctl = self.ctl_for(&row.id, row.downloaded_bytes);
+            // Reserva o slot no ctl antes do claim: quem pausa/cancela/
+            // deleta a partir daqui enxerga running=true e o delete aguarda
+            // o ack mesmo se o worker ainda nem nasceu.
+            if ctl
+                .running
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            // Claim atômico no DB (B1): só dispara se QUEUED/SCHEDULED
+            // vencido virou DOWNLOADING nesta transação. Se pause/cancel/
+            // delete gravou primeiro, o claim falha e nada ressuscita —
+            // e o cancel de quem não foi claimado não é limpo.
+            match self.db.claim_runnable(&row.id) {
+                Ok(true) => {}
+                _ => {
+                    ctl.mark_stopped();
+                    continue;
+                }
+            }
+            // Claimado: agora sim limpa um cancel antigo (pausa anterior já
+            // retomada). Se pause/cancel/delete entrar depois daqui, ele
+            // grava o status definitivo + liga o cancel, e o run_inner
+            // confere status/cancel antes de escrever qualquer byte.
+            ctl.clear_cancel();
+            let target = match self.target_for_row(&row.id, &row) {
+                Some(t) => t,
+                None => {
+                    // Destino sumiu entre a checagem e a abertura: devolve
+                    // para a fila só se ainda for nosso claim (DOWNLOADING);
+                    // se pause/cancel/delete venceu, o status dele fica.
+                    let _ = self.db.transition_status(&row.id, &[st::DOWNLOADING], st::QUEUED);
+                    ctl.mark_stopped();
+                    continue;
+                }
+            };
             *ctl.target.lock().unwrap() = Some(target);
             let me = match self.me() {
                 Some(m) => m,
-                None => return,
+                None => {
+                    ctl.mark_stopped();
+                    return;
+                }
             };
-            let id = row.id.clone();
             if self.stopped.load(Ordering::Relaxed) {
+                ctl.mark_stopped();
                 return;
             }
+            let id = row.id.clone();
             handle.spawn(async move {
                 me.run_download(id).await;
             });
@@ -418,7 +577,7 @@ impl CoreEngine {
     pub fn pause_download(&self, id: &str) -> Result<(), String> {
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            ctl.cancel.store(true, Ordering::Relaxed);
+            ctl.request_cancel();
             // Grava o progresso já alcançado (o worker confirma ao sair).
             let dl = ctl.downloaded.load(Ordering::Relaxed);
             if dl > row.downloaded_bytes {
@@ -427,8 +586,13 @@ impl CoreEngine {
                 );
             }
         }
-        self.db.set_fields(
-            id, Some(st::PAUSED), None, None, None, None, None, None, None, None, None, None,
+        // Transição condicional (B1): pausa só grava sobre estados vivos.
+        // Se o worker concluiu/falhou/cancelou primeiro, esse estado fica;
+        // se a pausa grava primeiro, claim/COMPLETED tardios não sobrescrevem.
+        let _ = self.db.transition_status(
+            id,
+            &[st::QUEUED, st::SCHEDULED, st::DOWNLOADING, st::VERIFYING],
+            st::PAUSED,
         )?;
         let _ = row;
         self.emit_force(id);
@@ -438,10 +602,19 @@ impl CoreEngine {
     pub fn cancel_download(&self, id: &str) -> Result<(), String> {
         self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            ctl.cancel.store(true, Ordering::Relaxed);
+            ctl.request_cancel();
         }
-        self.db.set_fields(
-            id, Some(st::CANCELLED), None, None, None, None, None, None, None, None, None, None,
+        let _ = self.db.transition_status(
+            id,
+            &[
+                st::QUEUED,
+                st::SCHEDULED,
+                st::DOWNLOADING,
+                st::VERIFYING,
+                st::PAUSED,
+                st::FAILED,
+            ],
+            st::CANCELLED,
         )?;
         self.db.log(id, "cancelado");
         self.emit_force(id);
@@ -449,29 +622,62 @@ impl CoreEngine {
     }
 
     pub fn resume_download(&self, id: &str, fd: Option<i32>) -> Result<(), String> {
+        // Trecho crítico sob lifecycle_lock: checar tombstone e gravar a
+        // transição são atômicos em relação à marcação do delete.
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        if self.deleting.lock().unwrap().contains(id) {
+            return Err("download sendo excluído".to_string());
+        }
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
             self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
         }
-        let ctl = self.ctl_for(id, row.downloaded_bytes);
-        // Se o worker anterior ainda está parando (pausa recém-pedida), NÃO
-        // limpamos o cancel dele: deixaríamos a execução velha continuar com
-        // o conteúdo antigo. O agendador religa o cancel ao disparar a nova
-        // execução — que reprova Range/ETag antes de escrever qualquer byte.
-        if !ctl.running.load(Ordering::Relaxed) {
-            ctl.cancel.store(false, Ordering::Relaxed);
-            ctl.downloaded.store(row.downloaded_bytes, Ordering::Relaxed);
+        // Já baixando/verificando: resume é idempotente, NÃO reenfileira
+        // (reenfileirar derrubaria o claim do worker vivo e travaria a
+        // transição final dele para COMPLETED/FAILED).
+        if row.status == st::DOWNLOADING || row.status == st::VERIFYING {
+            return Ok(());
         }
+        let ctl = self.ctl_for(id, row.downloaded_bytes);
         let now = now_ms();
         let status = if row.scheduled_at_ms > now {
             st::SCHEDULED
         } else {
             st::QUEUED
         };
-        self.db.set_fields(
-            id, Some(status), None, None, None, None, None, Some(None), None, None, None, None,
+        // Transição condicional: só reenfileira de estados parados. Se o
+        // tick claimou (DOWNLOADING) ou a linha sumiu entre o get e aqui,
+        // nada é sobrescrito.
+        let moved = self.db.conditional_requeue(
+            id,
+            &[
+                st::QUEUED,
+                st::SCHEDULED,
+                st::PAUSED,
+                st::FAILED,
+                st::CANCELLED,
+                st::COMPLETED,
+            ],
+            status,
+            None,
         )?;
+        if !moved {
+            return match self.db.get(id)? {
+                Some(r) if r.status == st::DOWNLOADING || r.status == st::VERIFYING => Ok(()),
+                Some(_) => Ok(()),
+                None => Err("download não encontrado".to_string()),
+            };
+        }
+        // Se o worker anterior ainda está parando (pausa recém-pedida), NÃO
+        // limpamos o cancel dele: deixaríamos a execução velha continuar com
+        // o conteúdo antigo. O tick limpa o cancel ao claimar a nova
+        // execução — que reprova Range/ETag antes de escrever qualquer byte.
+        if !ctl.running.load(Ordering::Relaxed) {
+            ctl.clear_cancel();
+            ctl.downloaded.store(row.downloaded_bytes, Ordering::Relaxed);
+        }
+        drop(_lifecycle);
         self.emit_force(id);
         self.spawn_tick();
         Ok(())
@@ -481,31 +687,131 @@ impl CoreEngine {
         if !is_http_url(new_url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
+        // Mesmo trecho crítico do resume: tombstone + transição atômicos
+        // em relação à marcação do delete.
+        let _lifecycle = self.lifecycle_lock.lock().unwrap();
+        if self.deleting.lock().unwrap().contains(id) {
+            return Err("download sendo excluído".to_string());
+        }
         self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
             self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
         }
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            // Para a execução atual (se houver): a nova só começa no agendador,
-            // já com a URL nova e a validação de ETag/tamanho da retomada.
-            ctl.cancel.store(true, Ordering::Relaxed);
-        }
-        // O progresso é mantido: quem valida ETag/tamanho é a retomada.
-        self.db.set_fields(
-            id, Some(st::QUEUED), None, None, None, None, None, Some(None), None, None, None,
+        // Status + URL + erro num único UPDATE condicional: o tick nunca
+        // claima QUEUED com a URL velha, e uma linha removida pelo delete
+        // não é ressuscitada. O progresso é mantido: quem valida
+        // ETag/tamanho é a retomada.
+        let moved = self.db.conditional_requeue(
+            id,
+            &[
+                st::QUEUED,
+                st::SCHEDULED,
+                st::DOWNLOADING,
+                st::VERIFYING,
+                st::PAUSED,
+                st::FAILED,
+                st::CANCELLED,
+                st::COMPLETED,
+            ],
+            st::QUEUED,
             Some(new_url),
         )?;
+        if !moved {
+            return Err("download não encontrado".to_string());
+        }
+        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            // Para a execução atual (se houver): a nova só começa no tick,
+            // já com a URL nova e a validação de ETag/tamanho da retomada.
+            // Cancel DEPOIS de gravar QUEUED: se o worker velho ainda
+            // estiver parando, o tick não claima até o ack dele
+            // (running=true) e limpa o cancel só no claim da nova execução.
+            ctl.request_cancel();
+        }
+        drop(_lifecycle);
         self.db.log(id, "URL atualizada sem perder o progresso");
         self.emit_force(id);
         self.spawn_tick();
         Ok(())
     }
 
+    /// Exclui o download aguardando o worker parar (B2).
+    ///
+    /// Contrato: sinaliza cancel, grava CANCELLED (o tick não reclama) e
+    /// espera o ack de término do worker com teto de 10 s antes de remover
+    /// registro/arquivo. Ao retornar Ok, nenhum byte mais é escrito neste
+    /// destino — o Kotlin pode apagar o output (URI/path) em seguida com
+    /// segurança. Se o teto estourar com o worker vivo, retorna Err e NÃO
+    /// apaga nada (o item fica CANCELLED e o delete pode ser repetido).
+    /// Bloqueia a thread chamadora: chamar fora da UI (o Kotlin já chama
+    /// em Dispatchers.IO). Sem worker (nunca rodou ou já parou), não espera.
     pub fn delete_download(&self, id: &str, delete_file: bool) -> Result<(), String> {
-        let row = self.db.get(id)?.ok_or("download não encontrado")?;
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            ctl.cancel.store(true, Ordering::Relaxed);
+        // Marca o tombstone sob lifecycle_lock ANTES de qualquer espera:
+        // a partir daqui resume/update_url retornam erro e o tick não
+        // claima, então nenhum worker novo nasce durante a exclusão.
+        // Um resume que venceu o lock antes da marca já gravou QUEUED —
+        // a transição para CANCELLED abaixo cobre esse caso, e um worker
+        // que o tick tenha claimado nesse intervalo é aguardado no ack.
+        let row = {
+            let _lifecycle = self.lifecycle_lock.lock().unwrap();
+            if !self.deleting.lock().unwrap().insert(id.to_string()) {
+                return Err("exclusão já em andamento".to_string());
+            }
+            match self.db.get(id) {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    self.deleting.lock().unwrap().remove(id);
+                    return Err("download não encontrado".to_string());
+                }
+                Err(e) => {
+                    self.deleting.lock().unwrap().remove(id);
+                    return Err(e);
+                }
+            }
+        };
+        // Daqui em diante, todo erro limpa o tombstone: o item continua
+        // existindo (CANCELLED) e o delete pode ser repetido.
+        let result = self.delete_marked(id, &row, delete_file);
+        self.deleting.lock().unwrap().remove(id);
+        result
+    }
+
+    /// Corpo do delete com o tombstone já marcado (ver `delete_download`).
+    fn delete_marked(
+        &self,
+        id: &str,
+        row: &DownloadRow,
+        delete_file: bool,
+    ) -> Result<(), String> {
+        let ctl = self.tasks.lock().unwrap().get(id).cloned();
+        if let Some(ctl) = &ctl {
+            ctl.request_cancel();
+        }
+        // CANCELLED antes de esperar: fecha a porta do claim do tick e das
+        // transições tardias do worker (COMPLETED/FAILED condicionais).
+        // Erro de DB é propagado, nunca engolido: sem essa transição o
+        // tick poderia claimar durante a espera do ack. `false` é normal
+        // para COMPLETED/CANCELLED (nada a transicionar).
+        self.db.transition_status(
+            id,
+            &[
+                st::QUEUED,
+                st::SCHEDULED,
+                st::DOWNLOADING,
+                st::VERIFYING,
+                st::PAUSED,
+                st::FAILED,
+            ],
+            st::CANCELLED,
+        )?;
+        if let Some(ctl) = &ctl {
+            if ctl.running.load(Ordering::Relaxed)
+                && !ctl.wait_stopped(Duration::from_secs(10))
+            {
+                return Err(
+                    "download ainda parando; tente excluir de novo em instantes".to_string(),
+                );
+            }
         }
         self.tasks.lock().unwrap().remove(id);
         self.pending_targets.lock().unwrap().remove(id);
@@ -515,6 +821,8 @@ impl CoreEngine {
                 let _ = std::fs::remove_file(path);
             }
         }
+        // Slot liberado pode admitir o próximo da fila já.
+        self.spawn_tick();
         Ok(())
     }
 
@@ -619,7 +927,7 @@ impl CoreEngine {
         self.stopped.store(true, Ordering::Relaxed);
         if let Ok(tasks) = self.tasks.lock() {
             for ctl in tasks.values() {
-                ctl.cancel.store(true, Ordering::Relaxed);
+                ctl.request_cancel();
             }
         }
         if let Ok(mut g) = self.runtime.lock() {
@@ -640,33 +948,50 @@ impl CoreEngine {
 
     // ---------- execução ----------
 
+    /// Executa um download já claimado pelo tick (running=true e status
+    /// DOWNLOADING gravados lá). Ao sair, libera o slot, sinaliza o ack
+    /// para um delete que esteja aguardando e chama o tick para admitir
+    /// o próximo da fila (pausado/cancelado não ocupa slot, B3).
     async fn run_download(self: &Arc<Self>, id: String) {
         let ctl = self.ctl_for(&id, 0);
-        if ctl
-            .running
-            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
+        // Guard primeiro: ack + tick garantidos em qualquer saída,
+        // inclusive panic com unwind dentro do run_inner.
+        let engine = self.clone();
+        let _stop_guard = WorkerStopGuard::new(ctl.clone(), move || engine.spawn_tick());
         let result = self.run_inner(&id, &ctl).await;
-        ctl.running.store(false, Ordering::Relaxed);
-        ctl.active_conns.store(0, Ordering::Relaxed);
         if let Err(msg) = result {
-            if !ctl.cancel.load(Ordering::Relaxed) {
-                let _ = self.db.set_fields(
-                    &id,
-                    Some(st::FAILED),
-                    None, None, None, None, None, Some(Some(msg.clone())), None, None, None, None,
-                );
-                self.db.log(&id, &format!("erro: {msg}"));
-                self.emit_force(&id);
+            if !ctl.cancelled() {
+                // FAILED condicional: não sobrescreve PAUSED/CANCELLED que
+                // tenham vencido a corrida no fim da execução.
+                let moved = self
+                    .db
+                    .transition_status(&id, &[st::DOWNLOADING, st::VERIFYING], st::FAILED)
+                    .unwrap_or(false);
+                if moved {
+                    let _ = self.db.set_fields(
+                        &id, None, None, None, None, None, None, Some(Some(msg.clone())), None,
+                        None, None, None,
+                    );
+                    self.db.log(&id, &format!("erro: {msg}"));
+                    self.emit_force(&id);
+                }
             }
         }
+        // mark_stopped + spawn_tick: responsabilidade do _stop_guard.
     }
 
     async fn run_inner(self: &Arc<Self>, id: &str, ctl: &Arc<TaskCtl>) -> Result<(), String> {
-        let mut row = self.db.get(id)?.ok_or("download não encontrado")?;
+        // Claim do tick já gravou DOWNLOADING. Se pause/cancel/delete
+        // entrou entre o claim e o nascimento do worker, o status não é
+        // mais DOWNLOADING (ou o registro sumiu, ou o cancel ligou):
+        // sair sem escrever byte nem sobrescrever o estado definitivo.
+        let mut row = match self.db.get(id)? {
+            Some(row) => row,
+            None => return Ok(()),
+        };
+        if ctl.cancelled() || row.status != st::DOWNLOADING {
+            return Ok(());
+        }
         let target = {
             let t = ctl.target.lock().unwrap().clone();
             match t {
@@ -688,16 +1013,26 @@ impl CoreEngine {
         // cliente sem timeout total (apenas connect/read timeout).
         let probe_client = build_probe_client(proxy.as_deref())?;
 
+        // DOWNLOADING já foi gravado pelo claim atômico do tick; aqui só
+        // limpa o erro anterior sem tocar no status (pause/cancel que
+        // entrar agora grava o dele e não é sobrescrito).
         self.db.set_fields(
-            id, Some(st::DOWNLOADING), None, None, None, None, None, Some(None), None, None, None,
-            None,
+            id, None, None, None, None, None, None, Some(None), None, None, None, None,
         )?;
         self.emit_force(id);
 
         // Jar persistido (retomada) + sondagem com coleta de Set-Cookie.
         let mut jar = load_jar(&row.jar_json);
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
-        let probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar).await?;
+        // Probe cancelável: pause/cancel/delete não esperam o timeout do
+        // probe (até 30 s) para o worker parar e liberar o slot/ack.
+        let probe = tokio::select! {
+            _ = ctl.wait_cancelled() => return Ok(()),
+            probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe?,
+        };
+        if ctl.cancelled() {
+            return Ok(());
+        }
         let jar_json = serialize_jar(&jar);
         self.db.set_jar_json(id, &jar_json)?;
         row.jar_json = jar_json;
@@ -905,12 +1240,16 @@ impl CoreEngine {
         // Conferência opcional de SHA-256.
         if let Some(expected) = &row.expected_sha256 {
             if !expected.trim().is_empty() {
-                self.db.set_fields(
-                    id, Some(st::VERIFYING), None, None, None, None, None, None, None, None, None,
-                    None,
-                )?;
+                // VERIFYING condicional: se pause/cancel venceu, não
+                // sobrescreve nem segue para um COMPLETED tardio.
+                if !self
+                    .db
+                    .transition_status(id, &[st::DOWNLOADING], st::VERIFYING)?
+                {
+                    return Ok(());
+                }
                 self.emit_force(id);
-                let actual = sha256_of_target(&target, probe.total_bytes)?;
+                let actual = sha256_of_target(&target, probe.total_bytes, &ctl.cancel)?;
                 let _ = self.db.set_fields(
                     id, None, None, None, None, None, None, None, None, Some(Some(actual.clone())),
                     None, None,
@@ -923,15 +1262,27 @@ impl CoreEngine {
             }
         }
 
+        if ctl.cancelled() {
+            return Ok(());
+        }
         target.sync();
         let total = if probe.total_bytes > 0 {
             probe.total_bytes
         } else {
             ctl.downloaded.load(Ordering::Relaxed)
         };
+        // COMPLETED condicional (B1): pause/cancel/delete que gravou
+        // primeiro vence; concluir por cima dele ressuscitaria o item.
+        if !self.db.transition_status(
+            id,
+            &[st::DOWNLOADING, st::VERIFYING],
+            st::COMPLETED,
+        )? {
+            return Ok(());
+        }
         self.db.set_fields(
             id,
-            Some(st::COMPLETED),
+            None,
             Some(total),
             Some(total),
             None, None, None, Some(None), Some(None), None, None, None,
@@ -1071,7 +1422,10 @@ impl CoreEngine {
                     if states.iter().all(|s| s.is_done()) {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio::select! {
+                        _ = ctl.wait_cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                    }
                     continue;
                 }
             };
@@ -1162,12 +1516,9 @@ impl CoreEngine {
             }
             // Espera exponencial cancelável: 1s, 2s, 4s, 8s, 16s (tetos 30s).
             let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
-            let waited = Instant::now();
-            while waited.elapsed() < delay {
-                if ctl.cancel.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::select! {
+                _ = ctl.wait_cancelled() => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -1188,15 +1539,12 @@ impl CoreEngine {
     ) -> Result<(), String> {
         let from = chunk.start + done_at_start;
         let range_value = format!("bytes={from}-{}", chunk.end);
-        let resp = send_following(
-            client,
-            Method::GET,
-            final_url,
-            headers,
-            Some(&range_value)
-
-        )
-        .await?;
+        // Envio cancelável: pause/cancel/delete não esperam connect/read
+        // timeout para o worker parar (slot/ack do B2/B3).
+        let resp = tokio::select! {
+            _ = ctl.wait_cancelled() => return Ok(()),
+            resp = send_following(client, Method::GET, final_url, headers, Some(&range_value)) => resp?,
+        };
         if resp.status() == reqwest::StatusCode::OK {
             // Servidor respondeu 200 ao Range: o corpo é o arquivo desde o
             // byte 0. Só serve como segmento se este for o primeiro segmento
@@ -1219,14 +1567,16 @@ impl CoreEngine {
             // vira RANGE_IGNORED e o fallback single refaz do zero.
                 let mut stream = resp.bytes_stream();
             let mut since_flush: i64 = 0;
-            while let Some(item) = stream.next().await {
-                if ctl.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
+            loop {
+                // Stream cancelável: servidor lento/parado não segura o worker
+                // (nem o slot, nem o ack do delete) até o read timeout.
+                let item = tokio::select! {
+                    _ = ctl.wait_cancelled() => break,
+                    item = stream.next() => item,
+                };
+                let Some(item) = item else { break };
                 let bytes = item.map_err(|e| format!("rede: {e}"))?;
-                self.global_limiter.acquire(bytes.len()).await;
-                per_item.acquire(bytes.len()).await;
-                if ctl.cancel.load(Ordering::Relaxed) {
+                if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                     break;
                 }
                 let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
@@ -1291,14 +1641,16 @@ impl CoreEngine {
         }
         let mut stream = resp.bytes_stream();
         let mut since_flush: i64 = 0;
-        while let Some(item) = stream.next().await {
-            if ctl.cancel.load(Ordering::Relaxed) {
-                break;
-            }
+        loop {
+            // Stream cancelável: servidor lento/parado não segura o worker
+            // (nem o slot, nem o ack do delete) até o read timeout.
+            let item = tokio::select! {
+                _ = ctl.wait_cancelled() => break,
+                item = stream.next() => item,
+            };
+            let Some(item) = item else { break };
             let bytes = item.map_err(|e| format!("rede: {e}"))?;
-            self.global_limiter.acquire(bytes.len()).await;
-            per_item.acquire(bytes.len()).await;
-            if ctl.cancel.load(Ordering::Relaxed) {
+            if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                 break;
             }
             let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
@@ -1374,15 +1726,16 @@ impl CoreEngine {
             } else {
                 None
             };
-            let resp = match send_following(
-                client,
-                Method::GET,
-                final_url,
-                header_map,
-                range_value.as_deref(),
-            )
-            .await
-            {
+            let resp = match tokio::select! {
+                _ = ctl.wait_cancelled() => return Ok(()),
+                resp = send_following(
+                    client,
+                    Method::GET,
+                    final_url,
+                    header_map,
+                    range_value.as_deref(),
+                ) => resp,
+            } {
                 Ok(r) => r,
                 Err(e) => {
                     attempt += 1;
@@ -1489,15 +1842,22 @@ impl CoreEngine {
                 let mut stream_err: Option<String> = None;
                 let mut excess = false;
                 ctl.active_conns.store(1, Ordering::Relaxed);
-                while let Some(item) = stream.next().await {
-                    if ctl.cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
+                loop {
+                    let item = tokio::select! {
+                        _ = ctl.wait_cancelled() => break,
+                        item = stream.next() => item,
+                    };
+                    let Some(item) = item else { break };
                     match item {
                         Ok(bytes) => {
-                            self.global_limiter.acquire(bytes.len()).await;
-                            per_item.acquire(bytes.len()).await;
-                            if ctl.cancel.load(Ordering::Relaxed) {
+                            if !acquire_both(
+                                ctl,
+                                &self.global_limiter,
+                                per_item,
+                                bytes.len(),
+                            )
+                            .await
+                            {
                                 break;
                             }
                             // Teto de escrita: nunca além do fim da faixa
@@ -1648,14 +2008,15 @@ impl CoreEngine {
     }
 }
 
-/// Delay curto cancelável (freio anti-flood / retry após progresso).
+/// Delay curto cancelável (freio anti-flood / retry após progresso):
+/// acorda na hora no cancel, sem polling.
 async fn sleep_ms_cancellable(ctl: &TaskCtl, ms: u64) {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(ms) {
-        if ctl.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if ms == 0 {
+        return;
+    }
+    tokio::select! {
+        _ = ctl.wait_cancelled() => {}
+        _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
     }
 }
 
@@ -1673,13 +2034,44 @@ fn tiny_progress_delay_ms(gained: i64) -> u64 {
 
 async fn sleep_cancellable(ctl: &TaskCtl, attempt: u32) {
     let delay = Duration::from_millis((1000u64 << attempt.min(5)).min(30_000));
-    let started = Instant::now();
-    while started.elapsed() < delay {
-        if ctl.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::select! {
+        _ = ctl.wait_cancelled() => {}
+        _ = tokio::time::sleep(delay) => {}
     }
+}
+
+/// Adquire cota global + por item de forma cancelável (B3). False se
+/// cancelado em qualquer etapa — com a reserva já feita devolvida, para o
+/// bloco que não será escrito não consumir banda dos outros.
+async fn acquire_both(
+    ctl: &TaskCtl,
+    global: &RateLimiter,
+    per_item: &RateLimiter,
+    bytes: usize,
+) -> bool {
+    let global_span = match global
+        .acquire_cancellable(bytes, &ctl.cancel, &ctl.cancel_notify)
+        .await
+    {
+        Some(span) => span,
+        None => return false,
+    };
+    let per_item_span = match per_item
+        .acquire_cancellable(bytes, &ctl.cancel, &ctl.cancel_notify)
+        .await
+    {
+        Some(span) => span,
+        None => {
+            global.refund_span(global_span);
+            return false;
+        }
+    };
+    if ctl.cancelled() {
+        global.refund_span(global_span);
+        per_item.refund_span(per_item_span);
+        return false;
+    }
+    true
 }
 
 fn partition(total: i64, connections: i32) -> Vec<ChunkInfo> {
@@ -2484,12 +2876,21 @@ pub async fn probe_remote(
     probe_remote_with_jar(client, url, headers, &mut jar).await
 }
 
-fn sha256_of_target(target: &Target, total: i64) -> Result<String, String> {
+fn sha256_of_target(
+    target: &Target,
+    total: i64,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let len = if total > 0 { total } else { target.len() };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut offset: u64 = 0;
     while (offset as i64) < len {
+        // Cancelável por bloco: pause/cancel/delete em VERIFYING param a
+        // conferência em vez de esperar o arquivo inteiro (ack do B2).
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelado durante a verificação".to_string());
+        }
         let n = target.read_at(&mut buf, offset)?;
         if n == 0 {
             break;
@@ -2550,6 +2951,32 @@ mod cookie_tests {
         let mut jar: CookieJar = HashMap::new();
         jar.entry(host.to_string()).or_default().insert(name.to_string(), cookie);
         jar
+    }
+
+    #[test]
+    fn worker_stop_guard_acks_on_panic_unwind() {
+        // Panic no worker não pode deixar running=true para sempre: o
+        // guard sinaliza o ack no Drop durante o unwind, e quem espera
+        // (delete) acorda.
+        let ctl = Arc::new(TaskCtl::new(0));
+        ctl.running.store(true, Ordering::Relaxed);
+        ctl.active_conns.store(3, Ordering::Relaxed);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (c, s) = (ctl.clone(), stopped.clone());
+        let handle = std::thread::spawn(move || {
+            let _guard = WorkerStopGuard::new(c, move || {
+                s.store(true, Ordering::Relaxed);
+            });
+            panic!("panic simulado do worker");
+        });
+        assert!(handle.join().is_err(), "a thread deveria ter panicado");
+        assert!(
+            ctl.wait_stopped(Duration::from_secs(2)),
+            "ack nunca sinalizado após panic"
+        );
+        assert!(!ctl.running.load(Ordering::Relaxed));
+        assert_eq!(ctl.active_conns.load(Ordering::Relaxed), 0);
+        assert!(stopped.load(Ordering::Relaxed), "on_stop não rodou");
     }
 
     #[test]

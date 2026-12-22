@@ -1984,3 +1984,202 @@ async fn chunk_200_chunked_within_segment_stays_segmented() {
     assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
     assert_file_eq(&out, &data);
 }
+
+// ---------- ciclo 2: estado/concorrência (B1/B2/B3) ----------
+
+fn slow_state(data: Vec<u8>, no_range: bool) -> Arc<Mutex<ServerState>> {
+    Arc::new(Mutex::new(ServerState {
+        data,
+        etag: "\"v1\"".to_string(),
+        no_range,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_pause_cancel_never_resurrect_after_slot_frees() {
+    // B1: com 1 slot ocupado, pausar/cancelar quem está na fila e depois
+    // liberar o slot não pode ressuscitar nenhum dos dois pelo tick.
+    let data = pattern(2_000_000, 0);
+    let url = start_server(slow_state(data.clone(), false)).await;
+    let dir = test_dir("b1-fila");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    engine.set_limits(1, 0, None);
+
+    let out_a = dir.join("a.bin");
+    let a = engine
+        .add_download(spec_speed(url.clone(), &out_a, 1, None, 500_000), None)
+        .unwrap();
+    let _ = wait_for(&engine, &a, |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 0, 15).await;
+
+    let out_b = dir.join("b.bin");
+    let b = engine.add_download(spec(url.clone(), &out_b, 1, None), None).unwrap();
+    let out_c = dir.join("c.bin");
+    let c = engine.add_download(spec(url.clone(), &out_c, 1, None), None).unwrap();
+    engine.pause_download(&b).unwrap();
+    engine.cancel_download(&c).unwrap();
+
+    // Libera o slot: vários ticks acontecem com B pausado e C cancelado.
+    engine.cancel_download(&a).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let snap_b = engine.get_download(&b).unwrap();
+    assert_eq!(snap_b.status, "PAUSED", "pausado ressuscitou: {snap_b:?}");
+    assert_eq!(snap_b.downloaded_bytes, 0);
+    let snap_c = engine.get_download(&c).unwrap();
+    assert_eq!(snap_c.status, "CANCELLED", "cancelado ressuscitou: {snap_c:?}");
+    assert_eq!(snap_c.downloaded_bytes, 0);
+
+    // E a retomada legítima continua funcionando depois disso.
+    engine.resume_download(&b, None).unwrap();
+    let done = wait_for(&engine, &b, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out_b, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_during_download_no_write_after_return() {
+    // B2: delete aguarda o worker; depois que retorna, nenhum byte mais
+    // é escrito no destino (o Kotlin apaga o output em seguida).
+    let data = pattern(3_000_000, 0);
+    // Sem Range = single sequencial: o tamanho do arquivo cresce com a escrita.
+    let url = start_server(slow_state(data, true)).await;
+    let dir = test_dir("b2-delete");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 1, None, 300_000), None)
+        .unwrap();
+    let _ = wait_for(&engine, &id, |s| s.downloaded_bytes > 100_000, 15).await;
+
+    let started = std::time::Instant::now();
+    engine.delete_download(&id, false).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "delete demorou demais para o ack: {:?}",
+        started.elapsed()
+    );
+    assert!(engine.get_download(&id).is_none(), "registro deveria sumir");
+    let len_after = std::fs::metadata(&out).unwrap().len();
+    assert!(len_after > 0, "deveria ter escrita parcial antes do delete");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let len_later = std::fs::metadata(&out).unwrap().len();
+    assert_eq!(
+        len_after, len_later,
+        "worker escreveu depois do delete retornar ({len_after} -> {len_later})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_with_file_during_download_stays_gone() {
+    let data = pattern(3_000_000, 0);
+    let url = start_server(slow_state(data, true)).await;
+    let dir = test_dir("b2-delete-file");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 1, None, 300_000), None)
+        .unwrap();
+    let _ = wait_for(&engine, &id, |s| s.downloaded_bytes > 100_000, 15).await;
+    engine.delete_download(&id, true).unwrap();
+    assert!(!out.exists(), "arquivo deveria ser removido");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(!out.exists(), "arquivo ressuscitou após o delete");
+    assert!(engine.list_downloads().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_during_rate_limit_sleep_frees_slot_fast() {
+    // B3: worker dormindo no rate limiter (5 KB/s, bloco de dezenas de KiB
+    // = vários segundos de sono) acorda na hora no cancel e libera o slot
+    // para o próximo da fila, sem esperar o sono acabar.
+    let data = pattern(2_000_000, 0);
+    let url = start_server(slow_state(data.clone(), false)).await;
+    let dir = test_dir("b3-ratelimit");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    engine.set_limits(1, 0, None);
+
+    let out_a = dir.join("a.bin");
+    let a = engine
+        .add_download(spec_speed(url.clone(), &out_a, 1, None, 5_000), None)
+        .unwrap();
+    let _ = wait_for(&engine, &a, |s| s.status == "DOWNLOADING", 15).await;
+    // Dá tempo de entrar no sono do rate limiter.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+
+    let out_b = dir.join("b.bin");
+    let b = engine.add_download(spec(url, &out_b, 1, None), None).unwrap();
+    let started = std::time::Instant::now();
+    engine.cancel_download(&a).unwrap();
+    let done = wait_for(&engine, &b, is_terminal, 10).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "slot demorou a liberar após cancel no rate limit: {:?}",
+        started.elapsed()
+    );
+    assert_file_eq(&out_b, &data);
+    let snap_a = engine.get_download(&a).unwrap();
+    assert_eq!(snap_a.status, "CANCELLED");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_vs_resume_hammer_never_resurrects_or_writes_after() {
+    // Delete × resume/update_url concorrentes: enquanto o delete espera
+    // o ack, outra thread martela resume e update_url. Depois do Ok do
+    // delete, nada pode ressuscitar nem escrever no destino. No código
+    // antigo, resume gravava QUEUED incondicionalmente durante a espera
+    // e um worker novo nascia escrevendo após a remoção.
+    let data = pattern(3_000_000, 0);
+    let url = start_server(slow_state(data, true)).await;
+    for round in 0..3 {
+        let dir = test_dir(&format!("b2-delete-resume-{round}"));
+        let out = dir.join("file.bin");
+        let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+        let id = engine
+            .add_download(spec_speed(url.clone(), &out, 1, None, 200_000), None)
+            .unwrap();
+        let _ = wait_for(&engine, &id, |s| s.downloaded_bytes > 50_000, 15).await;
+
+        // Resume durante DOWNLOADING não reenfileira.
+        engine.resume_download(&id, None).unwrap();
+        let snap = engine.get_download(&id).unwrap();
+        assert_eq!(
+            snap.status, "DOWNLOADING",
+            "resume reenfileirou download em andamento: {snap:?}"
+        );
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hammer = {
+            let (engine, id, url, stop) = (engine.clone(), id.clone(), url.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = engine.resume_download(&id, None);
+                    let _ = engine.update_url(&id, &url, None);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        // Dá tempo de o martelo estar ativo antes e durante o delete.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        engine.delete_download(&id, false).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        hammer.join().unwrap();
+
+        assert!(engine.get_download(&id).is_none(), "registro ressuscitou");
+        assert!(
+            engine.resume_download(&id, None).is_err(),
+            "resume após delete deveria falhar"
+        );
+        let len_after = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let len_later = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            len_after, len_later,
+            "rodada {round}: escreveu após o delete ({len_after} -> {len_later})"
+        );
+        assert!(engine.get_download(&id).is_none(), "registro ressuscitou depois");
+        engine.shutdown();
+    }
+}

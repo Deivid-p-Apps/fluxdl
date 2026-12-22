@@ -127,6 +127,11 @@ impl Engine {
         self.core.update_url(&id, &new_url, fd).map_err(map_err)
     }
 
+    /// Bloqueia até o worker parar (ack, teto de 10 s no motor) antes de
+    /// remover registro/arquivo: ao retornar Ok, nenhum byte mais é
+    /// escrito e o Kotlin pode apagar o output com segurança. Chamar fora
+    /// da thread de UI (o repositório já chama em Dispatchers.IO). Em
+    /// timeout retorna erro sem apagar nada; repetir o delete depois.
     pub fn delete_download(&self, id: String, delete_file: bool) -> Result<(), EngineError> {
         self.core.delete_download(&id, delete_file).map_err(map_err)
     }

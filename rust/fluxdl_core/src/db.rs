@@ -187,6 +187,86 @@ impl Db {
         Ok(out)
     }
 
+    /// Claim atômico para o agendador: QUEUED (ou SCHEDULED vencido) vira
+    /// DOWNLOADING num único UPDATE condicional. Retorna true só se
+    /// exatamente 1 linha mudou — se pause/cancel/delete venceu a corrida
+    /// entre a listagem de candidatos e aqui, o claim falha e nada é
+    /// disparado (download pausado/cancelado nunca ressuscita pelo tick).
+    pub fn claim_runnable(&self, id: &str) -> Result<bool, String> {
+        let c = self.conn.lock().unwrap();
+        let changed = c
+            .execute(
+                "UPDATE downloads SET status='DOWNLOADING' WHERE id=?1 AND \
+                 (status='QUEUED' OR (status='SCHEDULED' AND scheduled_at_ms<=?2))",
+                params![id, now_ms()],
+            )
+            .map_err(|e| format!("SQLite claim: {e}"))?;
+        Ok(changed == 1)
+    }
+
+    /// Transição de status condicional: só grava `to` se o status atual
+    /// estiver em `from`. Retorna true se exatamente 1 linha mudou. É a
+    /// peça que torna pause/cancel/delete vs worker determinísticos:
+    /// quem grava primeiro vence, o outro não sobrescreve.
+    pub fn transition_status(&self, id: &str, from: &[&str], to: &str) -> Result<bool, String> {
+        if from.is_empty() {
+            return Ok(false);
+        }
+        let placeholders: Vec<String> = (0..from.len()).map(|i| format!("?{}", i + 3)).collect();
+        let sql = format!(
+            "UPDATE downloads SET status=?1 WHERE id=?2 AND status IN ({})",
+            placeholders.join(",")
+        );
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(to.to_string()), Box::new(id.to_string())];
+        for s in from {
+            values.push(Box::new(s.to_string()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
+        let c = self.conn.lock().unwrap();
+        let changed = c
+            .execute(&sql, rusqlite::params_from_iter(refs))
+            .map_err(|e| format!("SQLite transition: {e}"))?;
+        Ok(changed == 1)
+    }
+
+    /// Transição condicional + limpeza de erro (+ URL nova opcional) num
+    /// único UPDATE: resume/update_url nunca gravam QUEUED por cima de um
+    /// estado que venceu a corrida (DOWNLOADING em andamento, linha
+    /// removida pelo delete), e o tick nunca claima com a URL velha entre
+    /// a troca de status e a troca de URL. True se 1 linha mudou.
+    pub fn conditional_requeue(
+        &self,
+        id: &str,
+        from: &[&str],
+        to: &str,
+        url: Option<&str>,
+    ) -> Result<bool, String> {
+        if from.is_empty() {
+            return Ok(false);
+        }
+        let placeholders: Vec<String> = (0..from.len()).map(|i| format!("?{}", i + 4)).collect();
+        let sql = format!(
+            "UPDATE downloads SET status=?1, error=NULL, url=COALESCE(?2, url) \
+             WHERE id=?3 AND status IN ({})",
+            placeholders.join(",")
+        );
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(to.to_string()),
+            Box::new(url.map(|u| u.to_string())),
+            Box::new(id.to_string()),
+        ];
+        for s in from {
+            values.push(Box::new(s.to_string()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
+        let c = self.conn.lock().unwrap();
+        let changed = c
+            .execute(&sql, rusqlite::params_from_iter(refs))
+            .map_err(|e| format!("SQLite requeue: {e}"))?;
+        Ok(changed == 1)
+    }
+
     /// Atualização pontual de colunas escalares (a lista é fixa e interna).
     pub fn set_fields(
         &self,
@@ -394,5 +474,85 @@ pub fn row_to_snapshot(row: &DownloadRow, db: &Db) -> DownloadSnapshot {
         segments_total: row.segments_total,
         segments_done: db.segments_done(&row.id),
         log_text: db.recent_logs(&row.id, 30).join("\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, status: &str, scheduled_at_ms: i64) -> DownloadRow {
+        DownloadRow {
+            id: id.to_string(),
+            url: "http://127.0.0.1/file.bin".to_string(),
+            file_name: "file.bin".to_string(),
+            output_uri: None,
+            output_path: None,
+            status: status.to_string(),
+            total_bytes: -1,
+            downloaded_bytes: 0,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            connections: 1,
+            priority: 0,
+            per_item_speed_bps: 0,
+            expected_sha256: None,
+            actual_sha256: None,
+            headers_json: "{}".to_string(),
+            jar_json: "{}".to_string(),
+            proxy: None,
+            error: None,
+            message: None,
+            scheduled_at_ms,
+            created_at_ms: 0,
+            segments_total: 0,
+        }
+    }
+
+    fn temp_db(name: &str) -> Db {
+        let path = std::env::temp_dir().join(format!(
+            "fluxdl-db-test-{}-{name}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        Db::open(&path).unwrap()
+    }
+
+    #[test]
+    fn claim_is_atomic_and_never_resurrects() {
+        let db = temp_db("claim");
+        db.insert_download(&row("q", "QUEUED", 0)).unwrap();
+        assert!(db.claim_runnable("q").unwrap(), "primeiro claim vence");
+        assert!(!db.claim_runnable("q").unwrap(), "segundo claim perde");
+        assert_eq!(db.get("q").unwrap().unwrap().status, "DOWNLOADING");
+
+        // Pausado/cancelado/concluído: claim nunca ressuscita.
+        for status in ["PAUSED", "CANCELLED", "COMPLETED", "FAILED"] {
+            let id = format!("x-{status}");
+            db.insert_download(&row(&id, status, 0)).unwrap();
+            assert!(!db.claim_runnable(&id).unwrap(), "{status} não pode ser claimado");
+            assert_eq!(db.get(&id).unwrap().unwrap().status, status);
+        }
+
+        // Agendado: só depois de vencer.
+        db.insert_download(&row("s-future", "SCHEDULED", now_ms() + 60_000)).unwrap();
+        assert!(!db.claim_runnable("s-future").unwrap());
+        db.insert_download(&row("s-due", "SCHEDULED", now_ms() - 1)).unwrap();
+        assert!(db.claim_runnable("s-due").unwrap());
+
+        // Inexistente (delete venceu a corrida): claim falha sem erro.
+        assert!(!db.claim_runnable("sumiu").unwrap());
+    }
+
+    #[test]
+    fn transition_status_only_from_allowed() {
+        let db = temp_db("transition");
+        db.insert_download(&row("a", "DOWNLOADING", 0)).unwrap();
+        // Pause vence: COMPLETED tardio do worker não sobrescreve PAUSED.
+        assert!(db.transition_status("a", &["QUEUED", "DOWNLOADING"], "PAUSED").unwrap());
+        assert!(!db.transition_status("a", &["DOWNLOADING", "VERIFYING"], "COMPLETED").unwrap());
+        assert_eq!(db.get("a").unwrap().unwrap().status, "PAUSED");
+        assert!(!db.transition_status("sumiu", &["QUEUED"], "PAUSED").unwrap());
     }
 }
