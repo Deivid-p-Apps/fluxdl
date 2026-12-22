@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -20,7 +22,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -79,8 +82,8 @@ fun DetailsScreen(
         SectionCard(title = item.fileName) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CategoryBadge(item.category)
-                Spacer(Modifier.height(4.dp))
-                Column(Modifier.padding(start = 12.dp)) {
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
                     StatusChip(item.status)
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -214,46 +217,78 @@ fun DetailsScreen(
             )
         }
 
-        // Ações.
+        // Ações com hierarquia: uma primária, secundárias tonais, excluir
+        // em cor de erro (nada de sopa de botões com o mesmo peso).
+        when (item.status) {
+            "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
+                Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.Pause, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.pause))
+                }
+            }
+            "PAUSED", "FAILED" -> {
+                Button(onClick = { vm.resume(item.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.resume))
+                }
+            }
+            "COMPLETED" -> {
+                Button(onClick = { onOpenFile(item) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.OpenInNew, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.open_file))
+                }
+            }
+            else -> Unit
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            when (item.status) {
-                "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
-                    Button(onClick = { vm.pause(item.id) }, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Filled.Pause, null)
-                        Text(stringResource(R.string.pause), Modifier.padding(start = 6.dp))
-                    }
-                }
-                "PAUSED", "FAILED" -> {
-                    Button(onClick = { vm.resume(item.id) }, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Filled.PlayArrow, null)
-                        Text(stringResource(R.string.resume), Modifier.padding(start = 6.dp))
-                    }
-                }
-                else -> Unit
+            FilledTonalButton(onClick = { showUpdate = true }, modifier = Modifier.weight(1f)) {
+                Icon(
+                    Icons.Filled.Link,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.update_link))
             }
-            if (item.status == "COMPLETED") {
-                Button(onClick = { onOpenFile(item) }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Filled.OpenInNew, null)
-                    Text(stringResource(R.string.open_file), Modifier.padding(start = 6.dp))
-                }
-            }
-            OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.Cancel, null)
-                Text(stringResource(R.string.cancel), Modifier.padding(start = 6.dp))
+            FilledTonalButton(onClick = { vm.retry(item.id) }, modifier = Modifier.weight(1f)) {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.retry))
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { showUpdate = true }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.Link, null)
-                Text(stringResource(R.string.update_link), Modifier.padding(start = 6.dp))
+            if (item.status != "COMPLETED" && item.status != "CANCELLED") {
+                OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        Icons.Filled.Cancel,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.cancel))
+                }
             }
-            OutlinedButton(onClick = { vm.retry(item.id) }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.Refresh, null)
-                Text(stringResource(R.string.retry), Modifier.padding(start = 6.dp))
-            }
-            OutlinedButton(onClick = { showDelete = true }, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Filled.Delete, null)
-                Text(stringResource(R.string.delete), Modifier.padding(start = 6.dp))
+            OutlinedButton(
+                onClick = { showDelete = true },
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.delete))
             }
         }
         Spacer(Modifier.height(24.dp))
@@ -278,17 +313,20 @@ fun DetailsScreen(
                 Column {
                     Text(item.fileName)
                     Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = deleteFile, onCheckedChange = { deleteFile = it })
-                        Text(stringResource(R.string.delete_file_too))
-                    }
+                    DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    vm.delete(item.id, deleteFile)
-                    showDelete = false
-                }) { Text(stringResource(R.string.delete)) }
+                Button(
+                    onClick = {
+                        vm.delete(item.id, deleteFile)
+                        showDelete = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) { Text(stringResource(R.string.delete)) }
             },
             dismissButton = {
                 TextButton(onClick = { showDelete = false }) {

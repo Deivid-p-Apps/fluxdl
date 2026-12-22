@@ -4,7 +4,8 @@ import android.os.Environment
 import android.os.StatFs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +22,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SettingsEthernet
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -40,92 +50,278 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.maskProxyForDisplay
+import com.deividpapps.fluxdl.data.readableFolderName
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+/** Subcategorias de Configurações: cada uma abre sua própria tela. */
+enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
+    APPEARANCE(R.string.appearance, Icons.Filled.Palette),
+    DOWNLOADS(R.string.downloads_section, Icons.Filled.Download),
+    BROWSER(R.string.settings_browser, Icons.Filled.Language),
+    CONNECTIONS(R.string.connections_section, Icons.Filled.SettingsEthernet),
+    STORAGE(R.string.storage_section, Icons.Filled.Storage),
+    NOTIFICATIONS(R.string.notifications_section, Icons.Filled.Notifications),
+    ABOUT(R.string.settings_about, Icons.Filled.Info)
+}
+
 @Composable
 fun SettingsScreen(
     state: FluxUiState,
     vm: FluxViewModel,
-    onChooseFolder: () -> Unit
+    category: SettingsCategory?,
+    onOpenCategory: (SettingsCategory) -> Unit,
+    onChooseFolder: () -> Unit,
+    onFeedback: (String) -> Unit
 ) {
-    val settings = state.settings
-    var proxyText by remember(settings.proxy) { mutableStateOf(settings.proxy) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    val saveLabel = stringResource(R.string.save)
-    val clearedFmt = stringResource(R.string.clear_completed_done)
-    val freeSpace = remember {
-        try {
-            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
-        } catch (_: Exception) {
-            -1L
+    Crossfade(targetState = category, label = "settingsCategory") { current ->
+        when (current) {
+            null -> SettingsCategoryList(state, onOpenCategory)
+            SettingsCategory.APPEARANCE -> AppearanceSettings(state, vm)
+            SettingsCategory.DOWNLOADS -> DownloadsSettings(state, vm)
+            SettingsCategory.BROWSER -> BrowserSettings(state, vm, onFeedback)
+            SettingsCategory.CONNECTIONS -> ConnectionsSettings(state, vm, onFeedback)
+            SettingsCategory.STORAGE -> StorageSettings(state, vm, onChooseFolder, onFeedback)
+            SettingsCategory.NOTIFICATIONS -> NotificationsSettings(state, vm)
+            SettingsCategory.ABOUT -> AboutSettings()
         }
     }
+}
 
+@Composable
+private fun SettingsPage(content: @Composable () -> Unit) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SectionCard(title = stringResource(R.string.appearance)) {
-            Text(stringResource(R.string.theme_mode), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = settings.themeMode == "SYSTEM",
-                    onClick = { vm.updateSettings { it.copy(themeMode = "SYSTEM") } },
-                    label = { Text(stringResource(R.string.mode_system)) }
-                )
-                FilterChip(
-                    selected = settings.themeMode == "LIGHT",
-                    onClick = { vm.updateSettings { it.copy(themeMode = "LIGHT") } },
-                    label = { Text(stringResource(R.string.mode_light)) }
-                )
-                FilterChip(
-                    selected = settings.themeMode == "DARK",
-                    onClick = { vm.updateSettings { it.copy(themeMode = "DARK") } },
-                    label = { Text(stringResource(R.string.mode_dark)) }
-                )
+        content()
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** Lista limpa de categorias com resumo do valor atual de cada uma. */
+@Composable
+private fun SettingsCategoryList(
+    state: FluxUiState,
+    onOpenCategory: (SettingsCategory) -> Unit
+) {
+    val settings = state.settings
+    val themeLabel = stringResource(
+        when (settings.themeMode) {
+            "LIGHT" -> R.string.mode_light
+            "DARK" -> R.string.mode_dark
+            else -> R.string.mode_system
+        }
+    )
+    val accentLabel = stringResource(
+        when (settings.accent) {
+            "AZUL" -> R.string.accent_blue
+            "ROXO" -> R.string.accent_purple
+            "AMBAR" -> R.string.accent_amber
+            else -> R.string.accent_green
+        }
+    )
+    val summaries = mapOf(
+        SettingsCategory.APPEARANCE to "$themeLabel • $accentLabel",
+        SettingsCategory.DOWNLOADS to (
+            stringResource(
+                if (settings.wifiOnly) {
+                    R.string.settings_wifi_only_on
+                } else {
+                    R.string.settings_any_network
+                }
+            ) + " • " + stringResource(
+                R.string.settings_simultaneous, settings.maxConcurrent
+            )
+            ),
+        SettingsCategory.BROWSER to stringResource(
+            if (settings.browserDesktopMode) {
+                R.string.settings_desktop_on
+            } else {
+                R.string.settings_desktop_off
             }
-            Spacer(Modifier.height(14.dp))
-            Text(stringResource(R.string.accent_color), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                AccentSwatch("VERDE", Color(0xFF66BB8A), stringResource(R.string.accent_green),
-                    settings.accent == "VERDE") { vm.updateSettings { it.copy(accent = "VERDE") } }
-                AccentSwatch("AZUL", Color(0xFF7AA8FF), stringResource(R.string.accent_blue),
-                    settings.accent == "AZUL") { vm.updateSettings { it.copy(accent = "AZUL") } }
-                AccentSwatch("ROXO", Color(0xFFB18CFF), stringResource(R.string.accent_purple),
-                    settings.accent == "ROXO") { vm.updateSettings { it.copy(accent = "ROXO") } }
-                AccentSwatch("AMBAR", Color(0xFFFFC46B), stringResource(R.string.accent_amber),
-                    settings.accent == "AMBAR") { vm.updateSettings { it.copy(accent = "AMBAR") } }
+        ),
+        SettingsCategory.CONNECTIONS to maskProxyForDisplay(settings.proxy).ifBlank {
+            stringResource(R.string.settings_proxy_direct)
+        },
+        SettingsCategory.STORAGE to readableFolderName(
+            settings.safTreeUri, stringResource(R.string.folder_default)
+        ),
+        SettingsCategory.NOTIFICATIONS to stringResource(
+            if (settings.notifications) {
+                R.string.settings_notifications_on
+            } else {
+                R.string.settings_notifications_off
             }
-            Spacer(Modifier.height(14.dp))
-            Text(stringResource(R.string.language), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.language_pt), Modifier.weight(1f))
-                Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        ),
+        SettingsCategory.ABOUT to "FluxDL 0.1.0"
+    )
+    SettingsPage {
+        SectionCard(title = null) {
+            SettingsCategory.entries.forEachIndexed { index, category ->
+                if (index > 0) RowDivider()
+                SettingsRow(
+                    title = stringResource(category.titleRes),
+                    subtitle = summaries[category],
+                    icon = category.icon,
+                    showChevron = true,
+                    onClick = { onOpenCategory(category) }
+                )
             }
         }
+    }
+}
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
+    val settings = state.settings
+    SettingsPage {
+        SectionCard(title = stringResource(R.string.theme_mode)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "SYSTEM" to R.string.mode_system,
+                    "LIGHT" to R.string.mode_light,
+                    "DARK" to R.string.mode_dark
+                ).forEach { (mode, labelRes) ->
+                    FilterChip(
+                        selected = settings.themeMode == mode,
+                        onClick = { vm.updateSettings { it.copy(themeMode = mode) } },
+                        label = { Text(stringResource(labelRes)) }
+                    )
+                }
+            }
+        }
+        SectionCard(title = stringResource(R.string.accent_color)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                listOf(
+                    "VERDE" to R.string.accent_green,
+                    "AZUL" to R.string.accent_blue,
+                    "ROXO" to R.string.accent_purple,
+                    "AMBAR" to R.string.accent_amber
+                ).forEach { (accent, labelRes) ->
+                    AccentSwatch(
+                        color = accentColorFor(accent),
+                        label = stringResource(labelRes),
+                        selected = settings.accent == accent
+                    ) { vm.updateSettings { it.copy(accent = accent) } }
+                }
+            }
+        }
+        SectionCard(title = stringResource(R.string.language)) {
+            SettingsRow(
+                title = stringResource(R.string.language_pt),
+                trailing = {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccentSwatch(
+    color: Color,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            Modifier
+                .size(52.dp)
+                .clip(CircleShape)
+                .background(color)
+                .then(
+                    if (selected) {
+                        Modifier.border(
+                            3.dp, MaterialTheme.colorScheme.onSurface, CircleShape
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                // Sempre rotulada pro TalkBack (selecionada ou não), com
+                // papel de radio e estado selecionado anunciado.
+                .semantics(mergeDescendants = true) {
+                    contentDescription = label
+                }
+                .selectable(
+                    selected = selected,
+                    role = Role.RadioButton,
+                    onClick = onClick
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    tint = AccentSwatchCheckColor
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        // Rótulo visual só: quem anuncia pro TalkBack é o radio acima,
+        // senão o nome da cor é lido duas vezes.
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.clearAndSetSemantics { }
+        )
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
+    val settings = state.settings
+    SettingsPage {
         SectionCard(title = stringResource(R.string.downloads_section)) {
-            SwitchRow(
+            SettingsRow(
                 title = stringResource(R.string.wifi_only),
                 subtitle = stringResource(R.string.wifi_only_desc),
-                checked = settings.wifiOnly,
-                onCheckedChange = { v -> vm.updateSettings { it.copy(wifiOnly = v) } }
+                trailing = {
+                    Switch(
+                        checked = settings.wifiOnly,
+                        onCheckedChange = { v ->
+                            vm.updateSettings { it.copy(wifiOnly = v) }
+                        }
+                    )
+                }
             )
-            SwitchRow(
+            RowDivider()
+            SettingsRow(
                 title = stringResource(R.string.auto_resume),
                 subtitle = stringResource(R.string.auto_resume_desc),
-                checked = settings.autoResume,
-                onCheckedChange = { v -> vm.updateSettings { it.copy(autoResume = v) } }
+                trailing = {
+                    Switch(
+                        checked = settings.autoResume,
+                        onCheckedChange = { v ->
+                            vm.updateSettings { it.copy(autoResume = v) }
+                        }
+                    )
+                }
             )
-            Spacer(Modifier.height(8.dp))
+        }
+        SectionCard(title = stringResource(R.string.connections)) {
             Text(
                 "${stringResource(R.string.max_concurrent)}: ${settings.maxConcurrent}",
                 style = MaterialTheme.typography.labelLarge
@@ -138,21 +334,24 @@ fun SettingsScreen(
                 valueRange = 1f..8f,
                 steps = 6
             )
+            Spacer(Modifier.height(8.dp))
             Text(
-                "${stringResource(R.string.default_connections)}: ${settings.defaultConnections}",
+                "${stringResource(R.string.default_connections)}: " +
+                    settings.defaultConnections,
                 style = MaterialTheme.typography.labelLarge
             )
             Slider(
                 value = settings.defaultConnections.toFloat(),
                 onValueChange = { v ->
-                    vm.updateSettings { it.copy(defaultConnections = v.toInt().coerceIn(1, 32)) }
+                    vm.updateSettings {
+                        it.copy(defaultConnections = v.toInt().coerceIn(1, 32))
+                    }
                 },
                 valueRange = 1f..32f,
                 steps = 30
             )
-            Spacer(Modifier.height(6.dp))
-            Text(stringResource(R.string.global_speed_limit), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
+        }
+        SectionCard(title = stringResource(R.string.global_speed_limit)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val options = listOf(
                     0L to stringResource(R.string.unlimited),
@@ -170,131 +369,199 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+}
 
-        SectionCard(title = stringResource(R.string.connections_section)) {
+@Composable
+private fun BrowserSettings(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    onFeedback: (String) -> Unit
+) {
+    val settings = state.settings
+    val historyCount = remember(settings.browserHistory) {
+        decodeBrowserHistory(settings.browserHistory).size
+    }
+    val clearedMsg = stringResource(R.string.settings_history_cleared)
+    SettingsPage {
+        SectionCard(title = stringResource(R.string.settings_browser)) {
+            SettingsRow(
+                title = stringResource(R.string.browser_desktop_mode),
+                subtitle = stringResource(
+                    if (settings.browserDesktopMode) {
+                        R.string.settings_desktop_on
+                    } else {
+                        R.string.settings_desktop_off
+                    }
+                ),
+                icon = Icons.Filled.Language,
+                trailing = {
+                    Switch(
+                        checked = settings.browserDesktopMode,
+                        onCheckedChange = { vm.setBrowserDesktopMode(it) }
+                    )
+                }
+            )
+            RowDivider()
+            SettingsRow(
+                title = stringResource(R.string.browser_history),
+                subtitle = when (historyCount) {
+                    0 -> stringResource(R.string.browser_history_empty)
+                    1 -> stringResource(R.string.settings_history_count_one)
+                    else -> stringResource(
+                        R.string.settings_history_count_many, historyCount
+                    )
+                },
+                icon = Icons.Filled.History
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    vm.clearBrowserHistory()
+                    onFeedback(clearedMsg)
+                },
+                enabled = historyCount > 0,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Delete, contentDescription = null)
+                Spacer(Modifier.size(8.dp))
+                Text(stringResource(R.string.browser_clear_history))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionsSettings(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    onFeedback: (String) -> Unit
+) {
+    val settings = state.settings
+    var proxyText by remember(settings.proxy) { mutableStateOf(settings.proxy) }
+    val savedMsg = stringResource(R.string.settings_saved)
+    SettingsPage {
+        SectionCard(title = stringResource(R.string.proxy)) {
             OutlinedTextField(
                 value = proxyText,
                 onValueChange = { proxyText = it },
                 label = { Text(stringResource(R.string.proxy)) },
                 placeholder = { Text(stringResource(R.string.proxy_hint)) },
                 singleLine = true,
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
-            Button(onClick = {
-                vm.updateSettings { it.copy(proxy = proxyText.trim()) }
-                feedback = saveLabel
-            }) {
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    vm.updateSettings { it.copy(proxy = proxyText.trim()) }
+                    onFeedback(savedMsg)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(stringResource(R.string.save))
             }
-            Spacer(Modifier.height(12.dp))
+        }
+        SectionCard(title = stringResource(R.string.connections_section)) {
             InfoRow(stringResource(R.string.user_agent), "FluxDL/0.1 (Android; Rust)")
         }
+    }
+}
 
+@Composable
+private fun StorageSettings(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    onChooseFolder: () -> Unit,
+    onFeedback: (String) -> Unit
+) {
+    val settings = state.settings
+    val clearedFmt = stringResource(R.string.clear_completed_done)
+    val freeSpace = remember {
+        try {
+            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+    SettingsPage {
         SectionCard(title = stringResource(R.string.storage_section)) {
-            InfoRow(stringResource(R.string.free_space), formatBytes(freeSpace))
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.FolderOpen, contentDescription = null)
-                Column(Modifier.padding(start = 10.dp).weight(1f)) {
-                    Text(stringResource(R.string.folder), style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        settings.safTreeUri.ifBlank { stringResource(R.string.folder_default) },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                OutlinedButton(onClick = onChooseFolder) {
-                    Text(stringResource(R.string.folder))
-                }
-            }
-            Spacer(Modifier.height(12.dp))
+            SettingsRow(
+                title = stringResource(R.string.folder),
+                subtitle = readableFolderName(
+                    settings.safTreeUri, stringResource(R.string.folder_default)
+                ),
+                icon = Icons.Filled.FolderOpen,
+                showChevron = true,
+                onClick = onChooseFolder
+            )
+            RowDivider()
+            SettingsRow(
+                title = stringResource(R.string.free_space),
+                subtitle = formatBytes(freeSpace),
+                icon = Icons.Filled.Storage
+            )
+        }
+        SectionCard(title = stringResource(R.string.clear_completed)) {
             OutlinedButton(
                 onClick = {
                     vm.clearCompleted { removed ->
-                        feedback = clearedFmt.format(removed)
+                        onFeedback(clearedFmt.format(removed))
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
+                Icon(Icons.Filled.Delete, contentDescription = null)
+                Spacer(Modifier.size(8.dp))
                 Text(stringResource(R.string.clear_completed))
             }
         }
+    }
+}
 
+@Composable
+private fun NotificationsSettings(state: FluxUiState, vm: FluxViewModel) {
+    val settings = state.settings
+    SettingsPage {
         SectionCard(title = stringResource(R.string.notifications_section)) {
-            SwitchRow(
+            SettingsRow(
                 title = stringResource(R.string.notifications_enabled),
                 subtitle = stringResource(R.string.notifications_desc),
-                checked = settings.notifications,
-                onCheckedChange = { v -> vm.updateSettings { it.copy(notifications = v) } }
+                icon = Icons.Filled.Notifications,
+                trailing = {
+                    Switch(
+                        checked = settings.notifications,
+                        onCheckedChange = { v ->
+                            vm.updateSettings { it.copy(notifications = v) }
+                        }
+                    )
+                }
             )
         }
-
-        SectionCard(title = stringResource(R.string.advanced_section)) {
-            Text(stringResource(R.string.about_title), fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                stringResource(R.string.about_body),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        if (feedback != null) {
-            Text(feedback!!, color = MaterialTheme.colorScheme.primary)
-        }
-        Spacer(Modifier.height(24.dp))
     }
 }
 
 @Composable
-private fun SwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleSmall)
+private fun AboutSettings() {
+    SettingsPage {
+        SectionCard(title = stringResource(R.string.about_title)) {
             Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
+                text = "FluxDL",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(12.dp))
+            InfoRow(stringResource(R.string.settings_version), "0.1.0")
+            InfoRow(
+                stringResource(R.string.settings_engine),
+                stringResource(R.string.settings_engine_value)
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = stringResource(R.string.about_body),
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-@Composable
-private fun AccentSwatch(
-    key: String,
-    color: Color,
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .background(color)
-                .then(
-                    if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                    else Modifier
-                )
-                .clickable { onClick() },
-            contentAlignment = Alignment.Center
-        ) {
-            if (selected) {
-                Icon(Icons.Filled.Check, contentDescription = label, tint = Color(0xFF101410))
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall)
     }
 }

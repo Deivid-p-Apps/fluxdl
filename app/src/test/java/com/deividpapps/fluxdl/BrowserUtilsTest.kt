@@ -9,6 +9,7 @@ import com.deividpapps.fluxdl.data.BROWSER_SEARCH_URL_PREFIX
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.FALLBACK_DESKTOP_USER_AGENT
 import com.deividpapps.fluxdl.data.SniffedLink
+import com.deividpapps.fluxdl.data.BrowserSchemeKind
 import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.addSniffCandidate
 import com.deividpapps.fluxdl.data.addSniffCandidates
@@ -23,7 +24,9 @@ import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.headersAfterUrlChange
 import com.deividpapps.fluxdl.data.hostFromUrl
+import com.deividpapps.fluxdl.data.maskProxyForDisplay
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isAttachmentDisposition
 import com.deividpapps.fluxdl.data.isDownloadableContentType
@@ -44,6 +47,20 @@ import com.deividpapps.fluxdl.data.pathFromUrl
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
+import com.deividpapps.fluxdl.data.classifyBrowserScheme
+import com.deividpapps.fluxdl.data.formatAddressForDisplay
+import com.deividpapps.fluxdl.data.historySuggestions
+import com.deividpapps.fluxdl.data.hostMatchesDomain
+import com.deividpapps.fluxdl.data.isAdOrTrackerHost
+import com.deividpapps.fluxdl.data.isNeverBlockedHost
+import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
+import com.deividpapps.fluxdl.data.rawSchemeFromUrl
+import com.deividpapps.fluxdl.data.shouldBlockBrowserRequest
+import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
+import com.deividpapps.fluxdl.data.BrowserNavigationDecision
+import com.deividpapps.fluxdl.data.decideBrowserNavigation
+import com.deividpapps.fluxdl.data.isSameSiteHost
+import com.deividpapps.fluxdl.data.readableFolderName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -994,4 +1011,374 @@ class BrowserUtilsTest {
         assertTrue(editedCross.contains("Cookie: challenge=1; mgr=1"))
     }
 
+
+    @Test
+    fun adTrackerHost_matchSubdomainAndNoFalsePositives() {
+        assertTrue(isAdOrTrackerHost("https://pagead2.googlesyndication.com/pagead/js/ads.js"))
+        assertTrue(isAdOrTrackerHost("https://www.google-analytics.com/analytics.js"))
+        assertTrue(isAdOrTrackerHost("https://adservice.google.com/ads"))
+        assertTrue(isAdOrTrackerHost("https://x.popads.net/pop.js"))
+        assertTrue(isAdOrTrackerHost("https://connect.facebook.net/en_US/fbevents.js"))
+        // Sem falso positivo por substring.
+        assertFalse(isAdOrTrackerHost("https://notdoubleclick.net.evil.example/"))
+        assertFalse(isAdOrTrackerHost("https://example.com/doubleclick.net"))
+        assertFalse(isAdOrTrackerHost("https://mygooglesyndication.com/"))
+        // Hosts legítimos de download/CDN/desafio nunca bloqueiam.
+        assertFalse(isAdOrTrackerHost("https://vikingfile.com/f/abc"))
+        assertFalse(isAdOrTrackerHost("https://cdn.vikingfile.com/file.zip"))
+        assertFalse(isAdOrTrackerHost("https://challenges.cloudflare.com/turnstile"))
+        assertFalse(isAdOrTrackerHost("https://storage.ovh.net/file"))
+        assertFalse(isAdOrTrackerHost("https://rr1---sn.googlevideo.com/videoplayback"))
+        assertFalse(isAdOrTrackerHost("https://www.google.com/search?q=x"))
+        assertFalse(isAdOrTrackerHost("https://www.youtube.com/watch?v=x"))
+        assertTrue(isNeverBlockedHost("challenges.cloudflare.com"))
+        assertTrue(isNeverBlockedHost("www.google.com"))
+        assertFalse(isNeverBlockedHost("adservice.google.com"))
+        assertTrue(hostMatchesDomain("a.b.doubleclick.net", "doubleclick.net"))
+        assertFalse(hostMatchesDomain("doubleclick.net.evil.example", "doubleclick.net"))
+        assertFalse(hostMatchesDomain(null, "doubleclick.net"))
+    }
+
+    @Test
+    fun shouldBlockBrowserRequest_neverPageHostOrMainLegit() {
+        val page = "https://vikingfile.com/f/abc"
+        assertTrue(shouldBlockBrowserRequest("https://popads.net/x.js", page))
+        assertFalse(shouldBlockBrowserRequest("https://vikingfile.com/app.js", page))
+        assertFalse(shouldBlockBrowserRequest("https://cdn.vikingfile.com/file.zip", page))
+        assertFalse(shouldBlockBrowserRequest("https://challenges.cloudflare.com/x", page))
+        // Mesmo host da página nunca bloqueia, mesmo se estiver na lista.
+        assertFalse(
+            shouldBlockBrowserRequest(
+                "https://www.google-analytics.com/ga.js",
+                "https://www.google-analytics.com/"
+            )
+        )
+        assertFalse(shouldBlockBrowserRequest("blob:https://vikingfile.com/1", page))
+    }
+
+    @Test
+    fun classifyBrowserScheme_internalExternalBlocked() {
+        assertEquals(BrowserSchemeKind.INTERNAL, classifyBrowserScheme("https://example.com/"))
+        assertEquals(BrowserSchemeKind.INTERNAL, classifyBrowserScheme("http://example.com/"))
+        assertEquals(BrowserSchemeKind.INTERNAL, classifyBrowserScheme("about:blank"))
+        assertEquals(BrowserSchemeKind.INTERNAL, classifyBrowserScheme("blob:https://x/1"))
+        assertEquals(BrowserSchemeKind.EXTERNAL, classifyBrowserScheme("intent://scan#Intent;scheme=zxing;end"))
+        assertEquals(BrowserSchemeKind.EXTERNAL, classifyBrowserScheme("market://details?id=x"))
+        assertEquals(BrowserSchemeKind.EXTERNAL, classifyBrowserScheme("aliexpress://product/1"))
+        assertEquals(BrowserSchemeKind.EXTERNAL, classifyBrowserScheme("tel:+5511999999999"))
+        assertEquals(BrowserSchemeKind.EXTERNAL, classifyBrowserScheme("mailto:a@b.com"))
+        assertEquals(BrowserSchemeKind.BLOCKED, classifyBrowserScheme("javascript:alert(1)"))
+        assertEquals(BrowserSchemeKind.BLOCKED, classifyBrowserScheme("file:///etc/passwd"))
+        assertEquals(BrowserSchemeKind.BLOCKED, classifyBrowserScheme("content://media/1"))
+        assertEquals("intent", rawSchemeFromUrl("Intent://x"))
+        assertNull(rawSchemeFromUrl("/caminho/relativo"))
+    }
+
+    @Test
+    fun formatAddressForDisplay_shortHostPathNoQuery() {
+        assertEquals("vikingfile.com", formatAddressForDisplay("https://vikingfile.com/"))
+        assertEquals(
+            "vikingfile.com/f/eUKk81er8b",
+            formatAddressForDisplay("https://www.vikingfile.com/f/eUKk81er8b?token=abc#x")
+        )
+        assertEquals(
+            "example.com/arquivo.zip",
+            formatAddressForDisplay("https://cdn.example.com/arquivo.zip?assinatura=longa")
+                .replace("cdn.", "")
+        )
+        val long = formatAddressForDisplay(
+            "https://example.com/" + "a".repeat(60) + "?x=1"
+        )
+        assertTrue(long.endsWith("…"))
+        assertFalse(long.contains("?"))
+        assertEquals("", formatAddressForDisplay("  "))
+    }
+
+    @Test
+    fun historySuggestions_filterRankAndLimit() {
+        val entries = listOf(
+            BrowserHistoryEntry("https://vikingfile.com/f/1", "VikingFile", 3L),
+            BrowserHistoryEntry("https://youtube.com/watch?v=1", "Vídeo legal", 2L),
+            BrowserHistoryEntry("https://example.com/viking", "Outro", 1L),
+            BrowserHistoryEntry("https://vikingfile.com/f/1", "Duplicado", 0L)
+        )
+        assertEquals(3, historySuggestions(entries, "").size)
+        val viking = historySuggestions(entries, "viking")
+        assertEquals("https://vikingfile.com/f/1", viking.first().url)
+        assertEquals(2, viking.size)
+        assertEquals(
+            listOf("https://youtube.com/watch?v=1"),
+            historySuggestions(entries, "vídeo").map { it.url }
+        )
+        assertTrue(historySuggestions(entries, "nada-aqui").isEmpty())
+        assertEquals(1, historySuggestions(entries, "", limit = 1).size)
+        assertTrue(historySuggestions(entries, "viking", limit = 0).isEmpty())
+    }
+
+    @Test
+    fun probeName_slugReplacedByFinalUrlAndManualPreserved() {
+        val headers = "User-Agent: UA"
+        // Slug inicial (VikingFile) trocado pelo nome real da URL final.
+        val slug = resolveProbeOutcome(
+            initialUrl = "https://vikingfile.com/f/eUKk81er8b",
+            currentFileName = "eUKk81er8b",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.vikingfile.com/files/Meu%20Arquivo.zip?token=1",
+            contentDisposition = null,
+            cookieForFinalHost = null
+        )
+        assertEquals("Meu Arquivo.zip", slug.fileName)
+
+        // Content-Disposition vence a URL final.
+        val disposition = resolveProbeOutcome(
+            initialUrl = "https://vikingfile.com/f/eUKk81er8b",
+            currentFileName = "eUKk81er8b",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.vikingfile.com/files/outro.zip",
+            contentDisposition = "attachment; filename=\"Nome Real.mkv\"",
+            cookieForFinalHost = null
+        )
+        assertEquals("Nome Real.mkv", disposition.fileName)
+
+        // Nome manual nunca é sobrescrito.
+        val manual = resolveProbeOutcome(
+            initialUrl = "https://vikingfile.com/f/eUKk81er8b",
+            currentFileName = "meu nome.mp4",
+            userEditedName = true,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.vikingfile.com/files/real.mp4",
+            contentDisposition = "attachment; filename=\"disposition.mp4\"",
+            cookieForFinalHost = null
+        )
+        assertEquals("meu nome.mp4", manual.fileName)
+
+        // Nome de disposition do listener preservado sem disposition do probe.
+        val listener = resolveProbeOutcome(
+            initialUrl = "https://example.com/get?id=1",
+            currentFileName = "Do Listener.pdf",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example.com/arquivo.pdf",
+            contentDisposition = null,
+            cookieForFinalHost = null,
+            nameFromDisposition = true
+        )
+        assertEquals("Do Listener.pdf", listener.fileName)
+
+        // URL mudou durante o probe: resultado não se aplica.
+        assertFalse(shouldApplyProbeResult("https://a.example/novo", "https://a.example/velho"))
+        assertTrue(shouldApplyProbeResult("https://a.example/x", " https://a.example/x "))
+    }
+
+    @Test
+    fun decideBrowserNavigation_gestureRedirectPopupIframe() {
+        val viking = "https://vikingfile.com/f/eUKk81er8b"
+        fun decide(
+            target: String,
+            main: Boolean = true,
+            gesture: Boolean = false,
+            redirect: Boolean = false,
+            popup: Boolean = false,
+            chain: Boolean = false,
+            current: String = viking
+        ) = decideBrowserNavigation(current, target, main, gesture, redirect, popup, chain)
+
+        // Redirect tardio sem gesto sequestrando a página: confirma.
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("https://www.aliexpress.com/item/1.html", redirect = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("https://loja-desconhecida.example/oferta")
+        )
+        // Clique do usuário em link/resultado de busca/login: navega.
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://www.aliexpress.com/item/1.html", gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide(
+                "https://accounts.google.com/login",
+                gesture = true,
+                current = "https://www.google.com/search?q=x"
+            )
+        )
+        // Redirect dentro da cadeia iniciada pelo usuário (file host -> CDN).
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://storage.ovh.net/arquivo.zip", redirect = true, chain = true)
+        )
+        // Mesmo site sempre passa, mesmo sem gesto (Cloudflare, subdomínio).
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://cdn.vikingfile.com/files/a.zip", redirect = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://vikingfile.com/f/outro", redirect = true)
+        )
+        // Popup: cross-host confirma mesmo com gesto; sem gesto barra;
+        // same-host com gesto navega.
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("https://ads-desconhecido.example/pop", gesture = true, popup = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("https://vikingfile.com/f/outro", popup = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://vikingfile.com/f/outro", gesture = true, popup = true)
+        )
+        // Host de anúncio conhecido barra até com gesto.
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("https://x.popads.net/pop", gesture = true)
+        )
+        // App externo no frame principal confirma; em iframe ignora calado.
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_EXTERNAL,
+            decide("aliexpress://product/1", gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.IGNORE,
+            decide("aliexpress://product/1", main = false, gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.IGNORE,
+            decide("javascript:alert(1)", main = false)
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("javascript:alert(1)", gesture = true)
+        )
+        // Iframe http comum carrega; iframe de anúncio barra.
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://challenges.cloudflare.com/turnstile", main = false)
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("https://pagead2.googlesyndication.com/ads", main = false)
+        )
+        // Primeira carga / endereço digitado (sem página atual) carrega.
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("https://example.com/", current = "")
+        )
+    }
+
+    @Test
+    fun isSameSiteHost_cases() {
+        assertTrue(isSameSiteHost("www.google.com", "accounts.google.com"))
+        assertTrue(isSameSiteHost("cdn.vikingfile.com", "vikingfile.com"))
+        assertTrue(isSameSiteHost("a.loja.com.br", "loja.com.br"))
+        assertFalse(isSameSiteHost("vikingfile.com", "aliexpress.com"))
+        assertFalse(isSameSiteHost("a.exemplo.co.uk", "b.outro.co.uk"))
+        assertFalse(isSameSiteHost("example.com.evil.example", "example.com"))
+        assertFalse(isSameSiteHost(null, "example.com"))
+    }
+
+    @Test
+    fun readableFolderName_cases() {
+        val fallback = "Downloads/FluxDL"
+        assertEquals(fallback, readableFolderName("", fallback))
+        assertEquals(
+            "Download/FluxDL",
+            readableFolderName(
+                "content://com.android.externalstorage.documents/tree/" +
+                    "primary%3ADownload%2FFluxDL",
+                fallback
+            )
+        )
+        assertEquals(
+            "Download",
+            readableFolderName(
+                "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+                fallback
+            )
+        )
+        assertEquals(fallback, readableFolderName("content://x/tree/primary%3A", fallback))
+        assertEquals(fallback, readableFolderName("lixo", fallback))
+    }
+
+    @Test
+    fun isProbablyCompleteHttpUrl_cases() {
+        assertTrue(isProbablyCompleteHttpUrl("https://vikingfile.com/f/abc"))
+        assertTrue(isProbablyCompleteHttpUrl("http://localhost:8080/file.zip"))
+        assertFalse(isProbablyCompleteHttpUrl("https://viking"))
+        assertFalse(isProbablyCompleteHttpUrl("vikingfile.com/f/abc"))
+        assertFalse(isProbablyCompleteHttpUrl("https://exa mple.com/file"))
+        assertFalse(isProbablyCompleteHttpUrl(""))
+        assertFalse(isProbablyCompleteHttpUrl("ftp://example.com/file"))
+    }
+
+    @Test
+    fun maskProxyForDisplay_masksUserinfo() {
+        assertEquals("", maskProxyForDisplay(""))
+        assertEquals("http://proxy.exemplo.com:8080",
+            maskProxyForDisplay("http://proxy.exemplo.com:8080"))
+        assertEquals("http://•••@proxy.exemplo.com:8080",
+            maskProxyForDisplay("http://usuario:senha@proxy.exemplo.com:8080"))
+        assertEquals("socks5://•••@10.0.0.1:1080",
+            maskProxyForDisplay("socks5://usuario@10.0.0.1:1080"))
+        // @ no caminho não é userinfo.
+        assertEquals("http://proxy.exemplo.com:8080/caminho@x",
+            maskProxyForDisplay("http://proxy.exemplo.com:8080/caminho@x"))
+    }
+
+    @Test
+    fun headersAfterUrlChange_clearsInheritedOnHostChange() {
+        val inherited = "Cookie: sessao=abc\nReferer: https://site-a.com/"
+        // Mesmo host: mantém.
+        assertEquals(inherited, headersAfterUrlChange(
+            inherited, false, "site-a.com",
+            "https://site-a.com/f/1", inherited, "https://site-a.com/f/2"
+        ).headersText)
+        // Outro host: limpa cookie/referer do site anterior.
+        val cleared = headersAfterUrlChange(
+            inherited, false, "site-a.com",
+            "https://site-a.com/f/1", inherited, "https://site-b.com/f/9"
+        )
+        assertEquals("", cleared.headersText)
+        assertNull(cleared.originHost)
+        // Editado manualmente: nunca apaga.
+        assertEquals("X-Custom: 1", headersAfterUrlChange(
+            "X-Custom: 1", true, "site-a.com",
+            "https://site-a.com/f/1", inherited, "https://site-b.com/f/9"
+        ).headersText)
+        // URL incompleta digitando: não destrói.
+        assertEquals(inherited, headersAfterUrlChange(
+            inherited, false, "site-a.com",
+            "https://site-a.com/f/1", inherited, "https://"
+        ).headersText)
+        // Voltou pro host inicial com campo vazio: restaura herdados.
+        assertEquals(inherited, headersAfterUrlChange(
+            "", false, null,
+            "https://site-a.com/f/1", inherited, "https://site-a.com/f/3"
+        ).headersText)
+        // Cookies mesclados pelo probe (origem = host final) também limpam.
+        assertEquals("", headersAfterUrlChange(
+            "Cookie: cdn=1", false, "cdn.site-a.com",
+            "https://site-a.com/f/1", inherited, "https://site-b.com/f/9"
+        ).headersText)
+    }
+
+    @Test
+    fun shouldBlockBrowserSubRequest_cachedPageHost() {
+        assertTrue(shouldBlockBrowserSubRequest(
+            "https://ads.doubleclick.net/x.js", "vikingfile.com"))
+        // Recurso do próprio host da página nunca bloqueia.
+        assertFalse(shouldBlockBrowserSubRequest(
+            "https://vikingfile.com/app.js", "vikingfile.com"))
+        assertFalse(shouldBlockBrowserSubRequest(
+            "https://cdn.vikingfile.com/file.zip", "vikingfile.com"))
+        assertFalse(shouldBlockBrowserSubRequest(
+            "https://example.com/app.js", null))
+    }
 }

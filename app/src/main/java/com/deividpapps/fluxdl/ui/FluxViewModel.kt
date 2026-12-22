@@ -19,6 +19,7 @@ import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.toUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -94,6 +95,8 @@ class FluxViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 block()
+            } catch (t: CancellationException) {
+                throw t
             } catch (t: Throwable) {
                 _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
             }
@@ -233,6 +236,10 @@ class FluxViewModel(
                     repo.probeOutcome(url, headers, store.current.proxy.ifBlank { null })
                 }
             )
+        } catch (t: CancellationException) {
+            // Cancelamento não é falha do servidor: relança pra quem chamou
+            // não marcar a URL nova como "sondada e falhou" sem conectar nela.
+            throw t
         } catch (t: Throwable) {
             Result.failure<ProbeOutcome>(t)
         }
@@ -283,6 +290,8 @@ class FluxViewModel(
                     )
                 }
             )
+        } catch (t: CancellationException) {
+            throw t
         } catch (t: Throwable) {
             Result.failure<String>(t)
         }

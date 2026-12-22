@@ -3,6 +3,7 @@ package com.deividpapps.fluxdl.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,12 +19,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +50,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.core.ProbeResult
@@ -52,14 +60,22 @@ import com.deividpapps.fluxdl.data.buildRetryAfterProbeRedirect
 import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.headersAfterUrlChange
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
 import com.deividpapps.fluxdl.data.mergeProbeJarCookies
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
+import com.deividpapps.fluxdl.data.readableFolderName
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
@@ -79,8 +95,7 @@ fun NewDownloadSheet(
     initialFileName: String? = null,
     initialHeaders: Map<String, String> = emptyMap(),
     initialNameFromDisposition: Boolean = false,
-    cookieProvider: (String) -> String? = { null },
-    autoProbe: Boolean = false
+    cookieProvider: (String) -> String? = { null }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -92,8 +107,11 @@ fun NewDownloadSheet(
             initialFileName?.takeIf { it.isNotBlank() } ?: fileNameFromUrl(initialUrl)
         )
     }
+    // true quando o nome já veio de Content-Disposition ou do probe: a
+    // derivação automática a partir do slug da URL não pode sobrescrever.
+    // Nome inicial derivado de slug NÃO trava a troca pelo nome real.
     var nameEdited by remember(initialUrl, initialFileName) {
-        mutableStateOf(!initialFileName.isNullOrBlank())
+        mutableStateOf(initialNameFromDisposition && !initialFileName.isNullOrBlank())
     }
     // true apenas quando o usuário digitou/colou um nome manualmente.
     var userEditedName by remember(initialUrl, initialFileName) {
@@ -103,31 +121,57 @@ fun NewDownloadSheet(
     var priority by remember { mutableIntStateOf(0) }
     var schedule by remember { mutableStateOf(ScheduleOption.NOW) }
     var sha by remember { mutableStateOf("") }
-    var headersText by remember(initialUrl, initialFileName, initialHeaders) {
-        mutableStateOf(headersToText(initialHeaders))
+    val inheritedHeadersText = remember(initialUrl, initialFileName, initialHeaders) {
+        headersToText(initialHeaders)
     }
+    var headersText by remember(initialUrl, initialFileName, initialHeaders) {
+        mutableStateOf(inheritedHeadersText)
+    }
+    // Headers herdados (Cookie/Referer do site de origem) só valem pro host
+    // de onde vieram; editados manualmente pelo usuário nunca são apagados.
+    var userEditedHeaders by remember(initialUrl, initialFileName) {
+        mutableStateOf(false)
+    }
+    var headersOriginHost by remember(initialUrl, initialFileName, initialHeaders) {
+        mutableStateOf(
+            if (initialHeaders.isEmpty()) null else hostFromUrl(initialUrl)
+        )
+    }
+    // Job do probe automático num escopo próprio: trocar a URL não pode
+    // cancelar a sondagem que precisa justamente tratar a troca.
+    var autoProbeJob by remember { mutableStateOf<Job?>(null) }
     var probing by remember { mutableStateOf(false) }
     var probeInfo by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
-    // Em autoProbe=true o botão Adicionar aguarda o probe terminar (ou falhar).
-    var probeResolved by remember(initialUrl, autoProbe) {
-        mutableStateOf(!autoProbe || initialUrl.isBlank())
+    var showOptions by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    // URL já sondada (sucesso ou falha): evita re-sondar e permite ao botão
+    // Adicionar saber se ainda precisa conectar pra obter o nome real.
+    var probedUrl by remember(initialUrl, initialFileName) { mutableStateOf("") }
+    var lastProbeFailedUrl by remember(initialUrl, initialFileName) {
+        mutableStateOf<String?>(null)
     }
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
     val probeDetailsFmt = stringResource(R.string.probe_details)
     val invalidUrlMsg = stringResource(R.string.invalid_url)
-    val searchingMsg = stringResource(R.string.searching)
-    val probeFailedFmt = stringResource(R.string.probe_failed)
+    val probeFailedFmt = stringResource(R.string.probe_failed_can_add)
+    val fetchingRealNameMsg = stringResource(R.string.fetching_real_name)
+    val probeChangedMsg = stringResource(R.string.probe_url_changed)
     val addFailedFmt = stringResource(R.string.add_failed)
     val invalidHeaderFmt = stringResource(R.string.invalid_header)
     val isManifest = extensionFromUrl(url) == "m3u8" || extensionFromUrl(url) == "mpd"
 
+    // Nome provisório derivado da URL enquanto o probe não resolve o real.
     LaunchedEffect(url) {
-        if (!nameEdited && url.isNotBlank()) {
-            fileName = fileNameFromUrl(url)
+        if (!nameEdited && !userEditedName && url.isNotBlank() &&
+            url.trim() != probedUrl
+        ) {
+            val keepInitial = url.trim() == initialUrl.trim() &&
+                !initialFileName.isNullOrBlank()
+            if (!keepInitial) fileName = fileNameFromUrl(url)
         }
     }
 
@@ -148,12 +192,13 @@ fun NewDownloadSheet(
     fun applyProbeSuccess(
         info: ProbeResult,
         cookiesJson: String,
-        probedUrl: String,
+        probedInputUrl: String,
         headersStart: String,
         carryCookiesJson: String = ""
-    ) {
-        if (!shouldApplyProbeResult(url, probedUrl)) return
-        val finalUrl = info.finalUrl.trim().takeIf { it.isNotEmpty() } ?: probedUrl
+    ): Boolean {
+        // URL mudou durante o probe: descarta o resultado velho.
+        if (!shouldApplyProbeResult(url, probedInputUrl)) return false
+        val finalUrl = info.finalUrl.trim().takeIf { it.isNotEmpty() } ?: probedInputUrl
         val nowSecs = System.currentTimeMillis() / 1000
         // Jar da 1ª fase (carry) + 2ª fase, ambos filtrados pela URL final;
         // precedência: jar 2º probe > jar 1º probe > CookieManager > existente.
@@ -167,7 +212,7 @@ fun NewDownloadSheet(
         // sobre os headers atuais (mescla cookies e mantém a edição).
         val headersBase = if (headersText == headersStart) headersStart else headersText
         val resolution = resolveProbeOutcome(
-            initialUrl = probedUrl,
+            initialUrl = probedInputUrl,
             currentFileName = fileName,
             userEditedName = userEditedName,
             currentHeadersText = headersBase,
@@ -175,10 +220,18 @@ fun NewDownloadSheet(
             contentDisposition = info.contentDisposition,
             cookieForFinalHost = safeCookieFor(finalUrl),
             probeCookies = mergedProbeCookies,
-            nameFromDisposition = initialNameFromDisposition
+            // Nome de Content-Disposition herdado só vale pra URL inicial:
+            // colar outro link não pode manter o nome do arquivo anterior.
+            nameFromDisposition = initialNameFromDisposition &&
+                probedInputUrl.trim() == initialUrl.trim()
         )
         url = resolution.url
+        probedUrl = resolution.url
+        lastProbeFailedUrl = null
         headersText = resolution.headersText
+        if (!userEditedHeaders) {
+            headersOriginHost = hostFromUrl(resolution.url)
+        }
         if (!userEditedName) {
             fileName = resolution.fileName
             // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
@@ -195,108 +248,152 @@ fun NewDownloadSheet(
         } else {
             sizeDetectedFmt.format(size, ranges)
         }
+        return true
     }
 
-    fun runProbe() {
-        if (probing) return
-        val trimmed = url.trim()
+    fun reportProbeFailure(trimmed: String, message: String) {
+        // Marca como tentado: o usuário vê o erro e pode adicionar com o
+        // nome atual (fallback), sem ficar preso nem adicionar no escuro.
+        if (shouldApplyProbeResult(url, trimmed)) {
+            probedUrl = trimmed
+            lastProbeFailedUrl = trimmed
+            reportError(probeFailedFmt.format(message))
+        }
+    }
+
+    /** Uma sondagem de [trimmed]; quem chama gerencia o estado [probing]. */
+    suspend fun probeOnce(trimmed: String): Boolean {
         if (!isHttpUrl(trimmed)) {
-            probeResolved = true
             reportError(invalidUrlMsg)
-            return
+            return false
         }
         val badHeader = invalidHeaderLine(headersText)
         if (badHeader != null) {
-            probeResolved = true
             reportError(invalidHeaderFmt.format(badHeader))
-            return
+            return false
         }
         localError = null
         probeInfo = null
-        probing = true
         val headersAtStart = headersText
-        // Captura o mapa antes da coroutine (evita corrida com edição).
         val headersMap = parseHeadersText(headersAtStart)
-        scope.launch {
-            try {
-                val first = vm.probeOutcome(trimmed, headersMap)
-                val firstOutcome = first.getOrNull()
-                if (firstOutcome == null) {
-                    reportError(
-                        probeFailedFmt.format(
-                            first.exceptionOrNull()?.message ?: "Falha ao sondar o servidor"
-                        )
-                    )
-                } else {
-                    val firstProbe = firstOutcome.probe
-                    if (firstProbe != null) {
-                        applyProbeSuccess(
-                            firstProbe,
-                            firstOutcome.cookiesJson,
-                            trimmed,
-                            headersAtStart
-                        )
-                    } else {
-                        val failureFinalUrl = firstOutcome.finalUrl.trim()
-                        val firstError = firstOutcome.error ?: "Falha ao sondar o servidor"
-                        if (failureFinalUrl.isNotEmpty() &&
-                            failureFinalUrl != trimmed &&
-                            shouldApplyProbeResult(url, trimmed)
-                        ) {
-                            // Segunda fase: refaz o probe direto no host final
-                            // com CookieManager + jar do redirect.
-                            val nowSecs = System.currentTimeMillis() / 1000
-                            val retry = buildRetryAfterProbeRedirect(
-                                currentUrl = trimmed,
-                                currentHeadersText = headersAtStart,
-                                finalUrl = failureFinalUrl,
-                                cookieForFinalHost = safeCookieFor(failureFinalUrl),
-                                probeCookies = parseProbeCookiesForUrl(
-                                    firstOutcome.cookiesJson,
-                                    failureFinalUrl,
-                                    nowSecs
-                                )
-                            )
-                            val second = vm.probeOutcome(retry.url, retry.headers)
-                            val secondOutcome = second.getOrNull()
-                            if (secondOutcome == null) {
-                                reportError(
-                                    probeFailedFmt.format(
-                                        second.exceptionOrNull()?.message ?: firstError
-                                    )
-                                )
-                            } else {
-                                val secondProbe = secondOutcome.probe
-                                if (secondProbe != null) {
-                                    applyProbeSuccess(
-                                        info = secondProbe,
-                                        cookiesJson = secondOutcome.cookiesJson,
-                                        probedUrl = trimmed,
-                                        headersStart = headersAtStart,
-                                        carryCookiesJson = firstOutcome.cookiesJson
-                                    )
-                                } else {
-                                    reportError(
-                                        probeFailedFmt.format(secondOutcome.error ?: firstError)
-                                    )
-                                }
-                            }
-                        } else {
-                            reportError(probeFailedFmt.format(firstError))
-                        }
-                    }
-                }
-            } finally {
-                probing = false
-                probeResolved = true
+        val first = vm.probeOutcome(trimmed, headersMap)
+        val firstOutcome = first.getOrNull()
+        if (firstOutcome == null) {
+            reportProbeFailure(
+                trimmed,
+                first.exceptionOrNull()?.message ?: "Falha ao sondar o servidor"
+            )
+            return false
+        }
+        val firstProbe = firstOutcome.probe
+        if (firstProbe != null) {
+            return applyProbeSuccess(
+                firstProbe, firstOutcome.cookiesJson, trimmed, headersAtStart
+            )
+        }
+        val failureFinalUrl = firstOutcome.finalUrl.trim()
+        val firstError = firstOutcome.error ?: "Falha ao sondar o servidor"
+        if (failureFinalUrl.isEmpty() || failureFinalUrl == trimmed ||
+            !shouldApplyProbeResult(url, trimmed)
+        ) {
+            reportProbeFailure(trimmed, firstError)
+            return false
+        }
+        // Segunda fase: probe direto no host final com CookieManager +
+        // jar do redirect (precedência de cookies preservada).
+        val nowSecs = System.currentTimeMillis() / 1000
+        val retry = buildRetryAfterProbeRedirect(
+            currentUrl = trimmed,
+            currentHeadersText = headersAtStart,
+            finalUrl = failureFinalUrl,
+            cookieForFinalHost = safeCookieFor(failureFinalUrl),
+            probeCookies = parseProbeCookiesForUrl(
+                firstOutcome.cookiesJson, failureFinalUrl, nowSecs
+            )
+        )
+        val second = vm.probeOutcome(retry.url, retry.headers)
+        val secondOutcome = second.getOrNull()
+        if (secondOutcome == null) {
+            reportProbeFailure(
+                trimmed,
+                second.exceptionOrNull()?.message ?: firstError
+            )
+            return false
+        }
+        val secondProbe = secondOutcome.probe
+        if (secondProbe == null) {
+            reportProbeFailure(trimmed, secondOutcome.error ?: firstError)
+            return false
+        }
+        return applyProbeSuccess(
+            info = secondProbe,
+            cookiesJson = secondOutcome.cookiesJson,
+            probedInputUrl = trimmed,
+            headersStart = headersAtStart,
+            carryCookiesJson = firstOutcome.cookiesJson
+        )
+    }
+
+    /**
+     * Sonda o servidor (HEAD/GET Range no motor Rust, com 2ª fase cross-host)
+     * pra obter nome real, tamanho e tipo. True se aplicou o resultado.
+     *
+     * Sem race: se já há probe em andamento, espera ele terminar (em vez de
+     * desistir e deixar a URL nova sem sondar); se a URL mudou durante a
+     * sondagem, sonda a URL atual em seguida, até estabilizar.
+     */
+    suspend fun probeNow(force: Boolean = false): Boolean {
+        currentCoroutineContext().ensureActive()
+        while (probing) delay(100)
+        var trimmed = url.trim()
+        if (!force && trimmed == probedUrl) return lastProbeFailedUrl != trimmed
+        probing = true
+        try {
+            var result = probeOnce(trimmed)
+            while (true) {
+                // Cancelamento nunca vira "falha" nem marca probedUrl.
+                currentCoroutineContext().ensureActive()
+                val current = url.trim()
+                if (current == trimmed || current == probedUrl) break
+                if (!isProbablyCompleteHttpUrl(current)) break
+                trimmed = current
+                result = probeOnce(trimmed)
             }
+            return result
+        } finally {
+            probing = false
         }
     }
 
-    LaunchedEffect(initialUrl, autoProbe) {
-        if (autoProbe && initialUrl.isNotBlank()) {
-            runProbe()
-        }
+    // Probe automático em QUALQUER fluxo: ao abrir com URL, ao colar e ao
+    // digitar uma URL completa (debounce curto; URL incompleta não dispara).
+    // O LaunchedEffect só agenda (debounce); a sondagem roda no escopo da
+    // folha, então trocar a URL no meio NÃO cancela o probe — o loop do
+    // probeNow percebe a troca e sonda a URL nova de verdade.
+    LaunchedEffect(url) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed == probedUrl) return@LaunchedEffect
+        if (!isProbablyCompleteHttpUrl(trimmed)) return@LaunchedEffect
+        if (trimmed != initialUrl.trim()) delay(600)
+        if (url.trim() != trimmed || trimmed == probedUrl) return@LaunchedEffect
+        // Lança sempre: probeNow espera um probe em andamento e desiste se a
+        // URL já foi sondada — nunca deixa a URL nova sem conectar.
+        autoProbeJob = scope.launch { probeNow() }
+    }
+
+    // Ajusta headers herdados quando o link muda de host (ver
+    // headersAfterUrlChange): cookie do site anterior não vaza pro novo.
+    fun onUrlChanged(newValue: String) {
+        val adjusted = headersAfterUrlChange(
+            currentHeadersText = headersText,
+            userEditedHeaders = userEditedHeaders,
+            originHost = headersOriginHost,
+            initialUrl = initialUrl,
+            inheritedHeadersText = inheritedHeadersText,
+            newUrl = newValue
+        )
+        headersText = adjusted.headersText
+        headersOriginHost = adjusted.originHost
     }
 
     fun pasteFromClipboard() {
@@ -306,8 +403,14 @@ fun NewDownloadSheet(
             val text = clip?.getItemAt(0)?.coerceToText(context)?.toString()
             if (!text.isNullOrBlank()) {
                 url = text.trim()
+                onUrlChanged(url)
+                fileName = fileNameFromUrl(url)
                 nameEdited = false
                 userEditedName = false
+                probedUrl = ""
+                lastProbeFailedUrl = null
+                localError = null
+                probeInfo = null
             }
         } catch (_: Exception) {
         }
@@ -326,26 +429,43 @@ fun NewDownloadSheet(
         ) {
             Text(
                 stringResource(R.string.new_download),
-                style = MaterialTheme.typography.titleLarge
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(16.dp))
 
+            // Link + nome real em destaque (o resto fica recolhido).
             OutlinedTextField(
                 value = url,
-                onValueChange = { url = it; localError = null; probeInfo = null },
+                onValueChange = { newValue ->
+                    val pasted = kotlin.math.abs(newValue.length - url.length) > 1
+                    url = newValue
+                    onUrlChanged(newValue)
+                    localError = null
+                    probeInfo = null
+                    nameEdited = false
+                    if (pasted) {
+                        userEditedName = false
+                        fileName = fileNameFromUrl(newValue)
+                    }
+                },
                 label = { Text(stringResource(R.string.link_url)) },
                 placeholder = { Text(stringResource(R.string.link_hint)) },
                 trailingIcon = {
                     IconButton(onClick = { pasteFromClipboard() }) {
-                        Icon(Icons.Filled.ContentPaste, contentDescription = stringResource(R.string.paste))
+                        Icon(
+                            Icons.Filled.ContentPaste,
+                            contentDescription = stringResource(R.string.paste)
+                        )
                     }
                 },
                 singleLine = false,
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
 
             if (isManifest) {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = stringResource(R.string.hls_manifest_warning),
                     style = MaterialTheme.typography.bodySmall,
@@ -353,40 +473,51 @@ fun NewDownloadSheet(
                 )
             }
 
-            if (localError != null) {
-                Spacer(Modifier.height(6.dp))
-                Text(localError!!, color = MaterialTheme.colorScheme.error)
-            }
-            if (probeInfo != null) {
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Filled.Info, contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            // Estado do probe: buscando / sucesso (tamanho+tipo) / erro claro.
+            when {
+                probing -> {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            fetchingRealNameMsg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                localError != null -> {
+                    Spacer(Modifier.height(12.dp))
                     Text(
-                        probeInfo!!,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 8.dp)
+                        localError!!,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
                     )
+                }
+                probeInfo != null -> {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            probeInfo!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-            TextButton(
-                enabled = !probing && url.isNotBlank(),
-                onClick = { runProbe() }
-            ) {
-                if (probing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text(if (probing) searchingMsg else stringResource(R.string.fetch_info))
-            }
-
+            Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = fileName,
                 onValueChange = {
@@ -396,95 +527,142 @@ fun NewDownloadSheet(
                 },
                 label = { Text(stringResource(R.string.file_name)) },
                 singleLine = true,
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
-
-            Spacer(Modifier.height(10.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.FolderOpen, contentDescription = null)
-                Column(Modifier.padding(start = 10.dp)) {
-                    Text(stringResource(R.string.folder), style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        if (settings.safTreeUri.isNotBlank()) settings.safTreeUri
-                        else stringResource(R.string.folder_default),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            TextButton(
+                enabled = !probing && url.isNotBlank(),
+                onClick = { scope.launch { probeNow(force = true) } }
+            ) {
+                Text(stringResource(R.string.fetch_info))
             }
 
-            Spacer(Modifier.height(14.dp))
-            Text(
-                "${stringResource(R.string.connections)}: ${connections.toInt()}",
-                style = MaterialTheme.typography.labelLarge
-            )
-            Slider(
-                value = connections,
-                onValueChange = { connections = it },
-                valueRange = 1f..32f,
-                steps = 30
-            )
-
-            Text(stringResource(R.string.priority), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = priority == -1,
-                    onClick = { priority = -1 },
-                    label = { Text(stringResource(R.string.priority_low)) }
-                )
-                FilterChip(
-                    selected = priority == 0,
-                    onClick = { priority = 0 },
-                    label = { Text(stringResource(R.string.priority_normal)) }
-                )
-                FilterChip(
-                    selected = priority == 1,
-                    onClick = { priority = 1 },
-                    label = { Text(stringResource(R.string.priority_high)) }
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text(stringResource(R.string.schedule), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScheduleOption.entries.forEach { option ->
-                    FilterChip(
-                        selected = schedule == option,
-                        onClick = { schedule = option },
-                        label = { Text(stringResource(option.labelRes)) }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-            Text(stringResource(R.string.advanced), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(6.dp))
-            OutlinedTextField(
-                value = sha,
-                onValueChange = { sha = it },
-                label = { Text(stringResource(R.string.optional_sha256)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = headersText,
-                onValueChange = { headersText = it },
-                label = { Text(stringResource(R.string.custom_headers)) },
-                placeholder = { Text(stringResource(R.string.custom_headers_hint)) },
-                modifier = Modifier.fillMaxWidth(),
-                minLines = 2
-            )
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.FolderOpen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        stringResource(R.string.folder),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        readableFolderName(
+                            settings.safTreeUri,
+                            stringResource(R.string.folder_default)
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
+            }
 
-            Spacer(Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            ExpandableHeader(
+                title = stringResource(R.string.options_section),
+                expanded = showOptions,
+                onToggle = { showOptions = !showOptions }
+            )
+            if (showOptions) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${stringResource(R.string.connections)}: ${connections.toInt()}",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Slider(
+                    value = connections,
+                    onValueChange = { connections = it },
+                    valueRange = 1f..32f,
+                    steps = 30
+                )
+                Text(
+                    stringResource(R.string.priority),
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = priority == -1,
+                        onClick = { priority = -1 },
+                        label = { Text(stringResource(R.string.priority_low)) }
+                    )
+                    FilterChip(
+                        selected = priority == 0,
+                        onClick = { priority = 0 },
+                        label = { Text(stringResource(R.string.priority_normal)) }
+                    )
+                    FilterChip(
+                        selected = priority == 1,
+                        onClick = { priority = 1 },
+                        label = { Text(stringResource(R.string.priority_high)) }
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    stringResource(R.string.schedule),
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ScheduleOption.entries.forEach { option ->
+                        FilterChip(
+                            selected = schedule == option,
+                            onClick = { schedule = option },
+                            label = { Text(stringResource(option.labelRes)) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            ExpandableHeader(
+                title = stringResource(R.string.advanced),
+                expanded = showAdvanced,
+                onToggle = { showAdvanced = !showAdvanced }
+            )
+            if (showAdvanced) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = sha,
+                    onValueChange = { sha = it },
+                    label = { Text(stringResource(R.string.optional_sha256)) },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = headersText,
+                    onValueChange = {
+                        headersText = it
+                        userEditedHeaders = true
+                    },
+                    label = { Text(stringResource(R.string.custom_headers)) },
+                    placeholder = { Text(stringResource(R.string.custom_headers_hint)) },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
-                    enabled = !adding && (probeResolved || !autoProbe),
+                    enabled = !adding && !probing,
                     onClick = {
                         val trimmed = url.trim()
                         if (!isHttpUrl(trimmed)) {
@@ -499,14 +677,34 @@ fun NewDownloadSheet(
                         localError = null
                         adding = true
                         scope.launch {
+                            // Ainda não sondou esta URL: conecta primeiro pra
+                            // obter o nome real. Se falhar, avisa e NÃO adiciona
+                            // no escuro — o próximo toque adiciona com fallback.
+                            if (probedUrl != trimmed) {
+                                val ok = probeNow()
+                                if (!ok) {
+                                    adding = false
+                                    // Falha de verdade já mostrou o erro; se o
+                                    // resultado foi descartado porque o link
+                                    // mudou no meio, avisa em vez de só
+                                    // reabilitar o botão calado.
+                                    if (lastProbeFailedUrl != url.trim()) {
+                                        reportError(probeChangedMsg)
+                                    }
+                                    return@launch
+                                }
+                            }
+                            val finalUrl = url.trim()
                             val scheduledAt = if (schedule.delayMs > 0) {
                                 System.currentTimeMillis() + schedule.delayMs
                             } else {
                                 0L
                             }
                             val result = vm.addDownloadResult(
-                                url = trimmed,
-                                fileName = fileName.ifBlank { fileNameFromUrl(trimmed) },
+                                url = finalUrl,
+                                fileName = fileName.ifBlank {
+                                    fileNameFromUrl(finalUrl)
+                                },
                                 connections = connections.toInt().coerceIn(1, 32),
                                 priority = priority,
                                 perItemSpeedBps = 0L,
@@ -517,19 +715,54 @@ fun NewDownloadSheet(
                             )
                             adding = false
                             result.onSuccess { onDismiss() }.onFailure { t ->
-                                reportError(addFailedFmt.format(t.message ?: t.javaClass.simpleName))
+                                reportError(
+                                    addFailedFmt.format(
+                                        t.message ?: t.javaClass.simpleName
+                                    )
+                                )
                             }
                         }
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(
-                        if (autoProbe && !probeResolved) searchingMsg
-                        else stringResource(R.string.add)
-                    )
+                    Text(stringResource(R.string.add))
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun ExpandableHeader(title: String, expanded: Boolean, onToggle: () -> Unit) {
+    val expandedLabel = stringResource(
+        if (expanded) R.string.expanded else R.string.collapsed
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                stateDescription = expandedLabel
+            }
+            .heightIn(min = 52.dp)
+            .clickable(role = Role.Button, onClick = onToggle)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+            modifier = Modifier.weight(1f)
+        )
+        Icon(
+            imageVector = if (expanded) {
+                Icons.Filled.ExpandLess
+            } else {
+                Icons.Filled.ExpandMore
+            },
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

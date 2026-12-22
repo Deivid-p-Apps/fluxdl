@@ -19,8 +19,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
@@ -93,12 +94,15 @@ fun HomeScreen(
     }
     var updateLinkTarget by remember { mutableStateOf<UiDownload?>(null) }
     var deleteTarget by remember { mutableStateOf<UiDownload?>(null) }
+    var deleteSelection by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         // Painel superior: gráfico de velocidade + números.
         Card(
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            ),
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp)
         ) {
             Column(Modifier.padding(16.dp)) {
@@ -162,8 +166,14 @@ fun HomeScreen(
                 value = state.query,
                 onValueChange = { vm.setQuery(it) },
                 placeholder = { Text(stringResource(R.string.search_hint)) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Filled.Search,
+                        contentDescription = null
+                    )
+                },
                 singleLine = true,
+                shape = MaterialTheme.shapes.extraLarge,
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
@@ -230,7 +240,10 @@ fun HomeScreen(
                 TextButton(onClick = { vm.resumeSelected() }) {
                     Text(stringResource(R.string.resume))
                 }
-                TextButton(onClick = { state.selectedIds.firstOrNull()?.let { deleteTarget = state.downloads.find { d -> d.id == it } } }) {
+                TextButton(
+                    onClick = { deleteSelection = true },
+                    enabled = state.selectedIds.isNotEmpty()
+                ) {
                     Text(stringResource(R.string.delete))
                 }
                 IconButton(onClick = { vm.exitSelection() }) {
@@ -268,7 +281,7 @@ fun HomeScreen(
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(list, key = { it.id }) { item ->
                     DownloadRowCard(
@@ -307,6 +320,37 @@ fun HomeScreen(
         )
     }
 
+    if (deleteSelection) {
+        var deleteFiles by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { deleteSelection = false },
+            title = { Text(stringResource(R.string.delete_selected_title)) },
+            text = {
+                Column {
+                    Text(
+                        stringResource(
+                            R.string.delete_selected_message,
+                            state.selectedIds.size
+                        )
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    DeleteFileCheckboxRow(deleteFiles) { deleteFiles = it }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.deleteSelected(deleteFiles)
+                    deleteSelection = false
+                }) { Text(stringResource(R.string.delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteSelection = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
     deleteTarget?.let { target ->
         var deleteFile by remember(target.id) { mutableStateOf(false) }
         AlertDialog(
@@ -316,13 +360,7 @@ fun HomeScreen(
                 Column {
                     Text(target.fileName)
                     Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.Checkbox(
-                            checked = deleteFile,
-                            onCheckedChange = { deleteFile = it }
-                        )
-                        Text(stringResource(R.string.delete_file_too))
-                    }
+                    DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
             },
             confirmButton = {
@@ -377,20 +415,20 @@ private fun DownloadRowCard(
 ) {
     var menu by remember(item.id) { mutableStateOf(false) }
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
             containerColor = if (selected) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                MaterialTheme.colorScheme.primaryContainer
             } else {
-                MaterialTheme.colorScheme.surfaceVariant
+                MaterialTheme.colorScheme.surfaceContainerHigh
             }
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(MaterialTheme.shapes.large)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CategoryBadge(item.category)
                 Spacer(Modifier.width(12.dp))
@@ -483,10 +521,20 @@ private fun DownloadRowCard(
                     modifier = Modifier.weight(1f)
                 )
                 if (selectionMode) {
-                    Text(
-                        text = if (selected) "◉" else "◎",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary
+                    Icon(
+                        imageVector = if (selected) {
+                            Icons.Filled.CheckCircle
+                        } else {
+                            Icons.Filled.RadioButtonUnchecked
+                        },
+                        contentDescription = stringResource(
+                            if (selected) {
+                                R.string.selected_item
+                            } else {
+                                R.string.not_selected_item
+                            }
+                        ),
+                        tint = MaterialTheme.colorScheme.primary
                     )
                 }
             }

@@ -15,7 +15,6 @@ import java.util.Locale
  * - Qualquer outra coisa (com espaço ou palavra solta) vira busca web no Google.
  */
 
-const val BROWSER_HOME_URL = "https://www.google.com/"
 const val BROWSER_SEARCH_URL_PREFIX = "https://www.google.com/search?q="
 const val BROWSER_MAX_HISTORY = 50
 const val BROWSER_MAX_SNIFFED = 100
@@ -757,18 +756,28 @@ fun resolveProbeOutcome(
     )
 
     val fileName = if (userEditedName) {
+        // Nome digitado manualmente pelo usuário nunca é sobrescrito.
         currentFileName
     } else {
         val disp = fileNameFromContentDisposition(contentDisposition)
+        val fromFinalUrl = sanitizeFileName(fileNameFromUrl(resolvedUrl))
         val fromStartUrl = fileNameFromUrl(start)
+        // Nome "genérico" inclui o slug derivado da URL inicial (ex.:
+        // "eUKk81er8b" do VikingFile): ele NÃO pode bloquear a troca pelo
+        // nome real da URL final após os redirects.
         val generic = currentFileName.isBlank() ||
             currentFileName == "download" ||
-            currentFileName == fromStartUrl
+            currentFileName == fromStartUrl ||
+            !currentFileName.contains('.')
         when {
             disp != null && disp.isNotBlank() -> disp
             nameFromDisposition && currentFileName.isNotBlank() -> currentFileName
-            generic -> sanitizeFileName(fileNameFromUrl(resolvedUrl))
-            else -> currentFileName
+            // URL final com nome de arquivo de verdade (com extensão) vence
+            // qualquer nome derivado/slug; sem extensão, só vence genérico.
+            fromFinalUrl != "download" &&
+                (fromFinalUrl.contains('.') || generic) -> fromFinalUrl
+            currentFileName.isNotBlank() -> currentFileName
+            else -> fromFinalUrl
         }
     }
     return ProbeResolution(url = resolvedUrl, fileName = fileName, headersText = headers)
@@ -1013,4 +1022,408 @@ fun addSniffCandidates(
         }
     }
     return if (out.size > BROWSER_MAX_SNIFFED) out.takeLast(BROWSER_MAX_SNIFFED) else out
+}
+
+// Protecao do navegador (anuncios/trackers/esquemas/endereco) abaixo.
+
+/** Domínios de anúncio/tracker: casa o host exato e qualquer subdomínio. */
+val BROWSER_AD_TRACKER_DOMAINS: Set<String> = setOf(
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "google-analytics.com", "googletagmanager.com", "googletagservices.com",
+    "adservice.google.com", "analytics.google.com",
+    "adnxs.com", "adsrvr.org", "amazon-adsystem.com", "criteo.com",
+    "criteo.net", "taboola.com", "outbrain.com", "mgid.com", "revcontent.com",
+    "casalemedia.com", "rubiconproject.com", "pubmatic.com", "openx.net",
+    "smartadserver.com", "teads.tv", "sharethrough.com", "indexww.com",
+    "33across.com", "gumgum.com", "triplelift.com", "sovrn.com", "lijit.com",
+    "bidswitch.net", "adform.net", "yieldmo.com", "media.net", "infolinks.com",
+    "zedo.com", "districtm.io", "adskeeper.com", "a-ads.com", "coinzilla.com"
+)
+
+/** Redes popunder/redirect/push e trackers (segunda parte da lista). */
+val BROWSER_POPUNDER_TRACKER_DOMAINS: Set<String> = setOf(
+    "popads.net", "popcash.net", "propellerads.com", "adsterra.com",
+    "exoclick.com", "juicyads.com", "trafficjunky.net", "onclickads.net",
+    "evadav.com", "richpush.co", "plugrush.com", "adcash.com",
+    "hilltopads.com", "clickadu.com", "galaksion.com", "ad-maven.com",
+    "monetag.com", "trafficstars.com", "bitmedia.io", "pushwhy.com",
+    "popmyads.com", "clickaine.com", "adspyglass.com",
+    "scorecardresearch.com", "quantserve.com", "hotjar.com", "fullstory.com",
+    "mixpanel.com", "segment.io", "amplitude.com", "mc.yandex.ru",
+    "bat.bing.com", "clarity.ms", "analytics.twitter.com", "ads.twitter.com",
+    "static.ads-twitter.com", "ads.linkedin.com", "snap.licdn.com",
+    "cloudflareinsights.com", "connect.facebook.net",
+    "analytics.tiktok.com", "ads.tiktok.com"
+)
+
+/**
+ * Hosts nunca bloqueados (download legítimo, CDN, desafio anti-bot, vídeo):
+ * host exato e subdomínios, com precedência sobre a lista de anúncios.
+ * Subdomínios de anúncio do Google ficam fora: Google entra por host exato.
+ */
+val BROWSER_NEVER_BLOCK_DOMAINS: Set<String> = setOf(
+    "vikingfile.com", "cloudflare.com", "ovh.net", "ovhcloud.com",
+    "googlevideo.com", "ytimg.com", "gstatic.com", "googleapis.com",
+    "youtube.com", "youtu.be", "github.com", "githubusercontent.com",
+    "archive.org", "sourceforge.net", "pixeldrain.com",
+    "gofile.io", "rapidgator.net", "nitroflare.com"
+)
+
+/** Hosts exatos nunca bloqueados (sem liberar subdomínios de anúncio). */
+val BROWSER_NEVER_BLOCK_EXACT_HOSTS: Set<String> = setOf(
+    "google.com", "www.google.com", "accounts.google.com",
+    "drive.google.com", "docs.google.com", "mail.google.com",
+    "vikingfile.com", "www.vikingfile.com"
+)
+
+/** Host normalizado uma única vez (trim, minúsculas, sem ponto final). */
+private fun normalizedHost(host: String?): String? =
+    host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')?.takeIf { it.isNotEmpty() }
+
+/**
+ * True se [host] (já normalizado) é um domínio do conjunto ou subdomínio de
+ * um deles. Sobe os rótulos do host consultando o Set pré-compilado:
+ * O(níveis do host), sem varrer a lista nem alocar por comparação — este é
+ * o caminho quente de shouldInterceptRequest, chamado por sub-requisição.
+ * Os conjuntos acima já estão em minúsculas, sem ponto final.
+ */
+private fun hostInDomainSet(host: String, domains: Set<String>): Boolean {
+    var candidate = host
+    while (true) {
+        if (candidate in domains) return true
+        val dot = candidate.indexOf('.')
+        if (dot < 0) return false
+        candidate = candidate.substring(dot + 1)
+        if (candidate.isEmpty()) return false
+    }
+}
+
+/** True se [host] é [domain] ou subdomínio dele (nunca casa por substring). */
+fun hostMatchesDomain(host: String?, domain: String): Boolean {
+    val h = normalizedHost(host) ?: return false
+    val d = normalizedHost(domain) ?: return false
+    return h == d || h.endsWith(".$d")
+}
+
+/** True se o host nunca deve ser bloqueado (download/CDN/desafio legítimo). */
+fun isNeverBlockedHost(host: String?): Boolean {
+    val h = normalizedHost(host) ?: return false
+    if (h in BROWSER_NEVER_BLOCK_EXACT_HOSTS) return true
+    return hostInDomainSet(h, BROWSER_NEVER_BLOCK_DOMAINS)
+}
+
+/** Versão por nome de host (sem reparsear a URL) de [isAdOrTrackerHost]. */
+private fun isAdOrTrackerHostName(host: String): Boolean {
+    if (isNeverBlockedHost(host)) return false
+    return hostInDomainSet(host, BROWSER_AD_TRACKER_DOMAINS) ||
+        hostInDomainSet(host, BROWSER_POPUNDER_TRACKER_DOMAINS)
+}
+
+/**
+ * True se a URL é de rede de anúncio/tracker conhecida. Hosts legítimos de
+ * download/CDN têm precedência e retornam false.
+ */
+fun isAdOrTrackerHost(url: String): Boolean {
+    val host = hostFromUrl(url) ?: return false
+    return isAdOrTrackerHostName(host)
+}
+
+/**
+ * Decide bloquear uma sub-requisição: nunca o host da página atual (o site
+ * pode servir os próprios recursos), nunca host legítimo, só anúncio/tracker.
+ * A requisição do frame principal nunca deve ser bloqueada por aqui.
+ */
+fun shouldBlockBrowserRequest(requestUrl: String, pageUrl: String): Boolean =
+    shouldBlockBrowserSubRequest(requestUrl, hostFromUrl(pageUrl))
+
+/** Classificação de esquema de navegação do navegador interno. */
+enum class BrowserSchemeKind {
+    /** Carrega na própria WebView (http/https e páginas internas). */
+    INTERNAL,
+
+    /** App externo: só abre com confirmação do usuário, nunca sozinho. */
+    EXTERNAL,
+
+    /** Nunca executar/abrir (script, arquivo local, content provider). */
+    BLOCKED
+}
+
+private val SCHEME_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
+
+/** Esquema em minúsculas de qualquer URL, ou null se não houver. */
+fun rawSchemeFromUrl(url: String): String? =
+    SCHEME_PREFIX_REGEX.find(url.trim())?.groupValues?.get(1)?.lowercase(Locale.ROOT)
+
+/**
+ * Classifica o esquema: http/https/about/data/blob carregam dentro;
+ * javascript/file/content/view-source são bloqueados; qualquer outro
+ * esquema é app externo e exige confirmação (nunca abre sozinho).
+ */
+fun classifyBrowserScheme(url: String): BrowserSchemeKind {
+    val scheme = rawSchemeFromUrl(url) ?: return BrowserSchemeKind.INTERNAL
+    return when (scheme) {
+        "http", "https", "about", "data", "blob" -> BrowserSchemeKind.INTERNAL
+        "javascript", "file", "content", "view-source", "filesystem" ->
+            BrowserSchemeKind.BLOCKED
+        else -> BrowserSchemeKind.EXTERNAL
+    }
+}
+
+/** Sufixos de segundo nível comuns (aproximação de PSL sem lista gigante). */
+private val SECOND_LEVEL_SUFFIXES: Set<String> = setOf(
+    "co.uk", "org.uk", "com.br", "net.br", "org.br", "com.au", "net.au",
+    "co.jp", "co.kr", "com.mx", "com.ar", "co.in", "com.tr", "com.cn"
+)
+
+/** Domínio registrável aproximado: últimos 2 rótulos (3 com sufixo composto). */
+private fun registrableDomain(host: String): String {
+    val labels = host.split('.')
+    if (labels.size <= 2) return host
+    val lastTwo = labels.takeLast(2).joinToString(".")
+    return if (lastTwo in SECOND_LEVEL_SUFFIXES) {
+        labels.takeLast(3).joinToString(".")
+    } else {
+        lastTwo
+    }
+}
+
+/**
+ * True se os hosts são do mesmo site: iguais, um subdomínio do outro ou
+ * mesmo domínio registrável (www.exemplo.com -> exemplo.com,
+ * accounts.google.com -> google.com, cdn.vikingfile.com -> vikingfile.com).
+ */
+fun isSameSiteHost(firstHost: String?, secondHost: String?): Boolean {
+    val a = normalizedHost(firstHost) ?: return false
+    val b = normalizedHost(secondHost) ?: return false
+    if (a == b) return true
+    if (a.endsWith(".$b") || b.endsWith(".$a")) return true
+    return registrableDomain(a) == registrableDomain(b)
+}
+
+/** O que fazer com uma navegação pedida pela página. */
+enum class BrowserNavigationDecision {
+    /** Carrega na WebView. */
+    ALLOW,
+
+    /** Barra silenciosamente e conta como bloqueado. */
+    BLOCK,
+
+    /** Pergunta antes de abrir outro aplicativo. */
+    CONFIRM_EXTERNAL,
+
+    /** Pergunta antes de trocar de site (redirect/popup sem clique claro). */
+    CONFIRM_CROSS_HOST,
+
+    /** Ignora sem diálogo nem contador (iframe pra esquema externo). */
+    IGNORE
+}
+
+/**
+ * Decisão pura de navegação do navegador interno.
+ *
+ * - Iframe: http(s) carrega (anúncio conhecido barra); esquema externo é
+ *   ignorado em silêncio — iframe nunca dispara diálogo de confirmação.
+ * - Frame principal: esquema bloqueado barra; app externo confirma; host de
+ *   anúncio conhecido barra mesmo com gesto (popunder listado).
+ * - Mesmo site sempre carrega. Troca de site com gesto do usuário (clique em
+ *   link/resultado de busca/login) carrega; redirect que faz parte da cadeia
+ *   iniciada pelo usuário ([userInitiatedChain], ex.: file host -> CDN logo
+ *   após o clique, SSO) também. Troca de site SEM gesto — o redirect tardio
+ *   que sequestra a página (VikingFile -> AliExpress) — confirma com o host
+ *   visível. Popup pra outro site confirma mesmo com gesto: o toque em
+ *   "Download" é o gesto que o popunder usa pra sequestrar a página.
+ * - Popup sem gesto barra sempre. Sem página atual (primeira carga) carrega.
+ */
+fun decideBrowserNavigation(
+    currentPageUrl: String,
+    targetUrl: String,
+    isForMainFrame: Boolean,
+    hasGesture: Boolean,
+    isRedirect: Boolean,
+    isPopup: Boolean = false,
+    userInitiatedChain: Boolean = false
+): BrowserNavigationDecision {
+    val kind = classifyBrowserScheme(targetUrl)
+    if (!isForMainFrame) {
+        return when (kind) {
+            BrowserSchemeKind.INTERNAL ->
+                if (isHttpUrl(targetUrl) && isAdOrTrackerHost(targetUrl)) {
+                    BrowserNavigationDecision.BLOCK
+                } else {
+                    BrowserNavigationDecision.ALLOW
+                }
+            BrowserSchemeKind.EXTERNAL, BrowserSchemeKind.BLOCKED ->
+                BrowserNavigationDecision.IGNORE
+        }
+    }
+    if (isPopup && !hasGesture) return BrowserNavigationDecision.BLOCK
+    return when (kind) {
+        BrowserSchemeKind.BLOCKED -> BrowserNavigationDecision.BLOCK
+        BrowserSchemeKind.EXTERNAL -> BrowserNavigationDecision.CONFIRM_EXTERNAL
+        BrowserSchemeKind.INTERNAL -> {
+            if (!isHttpUrl(targetUrl)) return BrowserNavigationDecision.ALLOW
+            val targetHost = hostFromUrl(targetUrl)
+                ?: return BrowserNavigationDecision.BLOCK
+            val currentHost = hostFromUrl(currentPageUrl)
+            if (isAdOrTrackerHostName(targetHost) &&
+                !isSameSiteHost(targetHost, currentHost)
+            ) {
+                return BrowserNavigationDecision.BLOCK
+            }
+            if (currentHost == null || isSameSiteHost(targetHost, currentHost)) {
+                return BrowserNavigationDecision.ALLOW
+            }
+            when {
+                isPopup -> BrowserNavigationDecision.CONFIRM_CROSS_HOST
+                hasGesture && !isRedirect -> BrowserNavigationDecision.ALLOW
+                isRedirect && userInitiatedChain -> BrowserNavigationDecision.ALLOW
+                else -> BrowserNavigationDecision.CONFIRM_CROSS_HOST
+            }
+        }
+    }
+}
+
+/**
+ * Nome legível da pasta SAF salva (nunca a URI crua na tela):
+ * content://.../tree/primary%3ADownload%2FFluxDL -> "Download/FluxDL".
+ * Sem pasta escolhida ou URI irreconhecível, devolve [fallback].
+ */
+fun readableFolderName(safTreeUri: String, fallback: String): String {
+    val raw = safTreeUri.trim()
+    if (raw.isEmpty()) return fallback
+    val decoded = percentDecodeUtf8(raw)
+    // O id do documento vem depois de /tree/ ou /document/; o volume
+    // (primary:, XXXX-XXXX:) não interessa pra exibição.
+    val docId = decoded.substringAfter("/tree/", "")
+        .ifBlank { decoded.substringAfter("/document/", "") }
+        .substringBefore('?')
+        .substringBefore('#')
+    val path = docId.substringAfter(':', docId).trim().trim('/')
+    return path.ifBlank { fallback }
+}
+
+/**
+ * Endereço curto pra barra (sem foco): host sem "www." + caminho, sem query
+ * nem fragmento (URL assinada gigante não polui a barra). Caminho longo é
+ * cortado com reticências. URL não-http volta como está.
+ */
+fun formatAddressForDisplay(url: String, maxPathChars: Int = 28): String {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return ""
+    val host = hostFromUrl(trimmed) ?: return trimmed
+    val shownHost = host.removePrefix("www.")
+    val path = pathFromUrl(trimmed)
+    if (path.isEmpty() || path == "/") return shownHost
+    val shownPath = if (path.length > maxPathChars) {
+        path.take(maxPathChars.coerceAtLeast(1)) + "…"
+    } else {
+        path
+    }
+    return shownHost + shownPath
+}
+
+/**
+ * Sugestões do histórico pra barra de endereço: consulta em branco devolve
+ * os mais recentes; senão filtra por título/URL (sem diferenciar caixa),
+ * com quem começa pela consulta na frente. Sem duplicar URL.
+ */
+fun historySuggestions(
+    entries: List<BrowserHistoryEntry>,
+    query: String,
+    limit: Int = 6
+): List<BrowserHistoryEntry> {
+    if (limit <= 0) return emptyList()
+    val q = query.trim().lowercase(Locale.ROOT)
+    val deduped = entries.distinctBy { it.url }
+    if (q.isEmpty()) return deduped.take(limit)
+    val (starts, contains) = deduped.partition { entry ->
+        entry.title.lowercase(Locale.ROOT).startsWith(q) ||
+            entry.url.lowercase(Locale.ROOT).contains("://" + q) ||
+            (hostFromUrl(entry.url)?.startsWith(q) == true)
+    }
+    return (starts + contains.filter { entry ->
+        entry.title.lowercase(Locale.ROOT).contains(q) ||
+            entry.url.lowercase(Locale.ROOT).contains(q)
+    }).take(limit)
+}
+
+/**
+ * True quando o texto já é URL http(s) completa o bastante pra sondar
+ * (probe) sem disparar a cada tecla em URL incompleta: host com ponto
+ * (ou localhost), sem espaços.
+ */
+fun isProbablyCompleteHttpUrl(raw: String): Boolean {
+    val url = raw.trim()
+    if (!isHttpUrl(url) || url.any { it.isWhitespace() }) return false
+    val host = hostFromUrl(url) ?: return false
+    return host == "localhost" || host.contains('.')
+}
+
+/**
+ * Proxy pra exibição (resumo de categoria etc.): mascara userinfo
+ * (usuário:senha@) pra credencial nunca aparecer na lista. Sem userinfo,
+ * devolve como está; vazio continua vazio.
+ */
+fun maskProxyForDisplay(proxy: String): String {
+    val trimmed = proxy.trim()
+    if (trimmed.isEmpty()) return trimmed
+    val schemeEnd = trimmed.indexOf("://")
+    val authorityStart = if (schemeEnd >= 0) schemeEnd + 3 else 0
+    val authorityEnd = trimmed.indexOfAny(charArrayOf('/', '?', '#'), authorityStart)
+        .let { if (it < 0) trimmed.length else it }
+    val authority = trimmed.substring(authorityStart, authorityEnd)
+    val at = authority.lastIndexOf('@')
+    if (at < 0) return trimmed
+    return trimmed.substring(0, authorityStart) + "•••@" +
+        trimmed.substring(authorityStart + at + 1)
+}
+
+/** Resultado de ajustar headers herdados quando o link da folha muda. */
+data class HeadersAfterUrlChange(val headersText: String, val originHost: String?)
+
+/**
+ * Headers herdados (Cookie/Referer do site de origem ou cookies mesclados
+ * pelo probe) só valem pro host de onde vieram: ao trocar o link pra outro
+ * host, limpa — senão o cookie do site anterior vazaria pro novo host no
+ * probe e no download. Header editado manualmente pelo usuário nunca é
+ * apagado. Voltar pro host inicial com o campo vazio restaura os herdados.
+ * URL ainda incompleta (sem host) não destrói nada enquanto digita.
+ */
+fun headersAfterUrlChange(
+    currentHeadersText: String,
+    userEditedHeaders: Boolean,
+    originHost: String?,
+    initialUrl: String,
+    inheritedHeadersText: String,
+    newUrl: String
+): HeadersAfterUrlChange {
+    if (userEditedHeaders) return HeadersAfterUrlChange(currentHeadersText, originHost)
+    val newHost = hostFromUrl(newUrl) ?: return HeadersAfterUrlChange(
+        currentHeadersText, originHost
+    )
+    if (currentHeadersText.isBlank()) {
+        val initialHost = hostFromUrl(initialUrl)
+        return if (inheritedHeadersText.isNotBlank() && newHost == initialHost) {
+            HeadersAfterUrlChange(inheritedHeadersText, initialHost)
+        } else {
+            HeadersAfterUrlChange(currentHeadersText, originHost)
+        }
+    }
+    return if (originHost != null && newHost != originHost) {
+        HeadersAfterUrlChange("", null)
+    } else {
+        HeadersAfterUrlChange(currentHeadersText, originHost)
+    }
+}
+
+/**
+ * Igual a [shouldBlockBrowserRequest], mas recebendo o host da página já
+ * parseado/cacheado: shouldInterceptRequest roda por sub-requisição e não
+ * pode reparsear a URL da página centenas de vezes.
+ */
+fun shouldBlockBrowserSubRequest(requestUrl: String, pageHost: String?): Boolean {
+    if (!isHttpUrl(requestUrl)) return false
+    val requestHost = hostFromUrl(requestUrl) ?: return false
+    if (pageHost != null && requestHost == pageHost) return false
+    return isAdOrTrackerHostName(requestHost)
 }

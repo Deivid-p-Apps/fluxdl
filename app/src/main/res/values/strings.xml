@@ -17,7 +17,6 @@
     <string name="speed_total">Velocidade total</string>
     <string name="active_now">Baixando agora</string>
     <string name="free_space">Espaço livre</string>
-    <string name="in_queue_count">%1$d na fila</string>
 
     <string name="new_download">Novo download</string>
     <string name="link_url">Link (URL)</string>
@@ -48,9 +47,7 @@
     <string name="hls_manifest_warning">Este link é uma playlist HLS/DASH; o arquivo baixado será o manifesto.</string>
     <string name="ranges_yes">aceita retomada (Range)</string>
     <string name="ranges_no">sem retomada (1 conexão)</string>
-    <string name="probe_failed">Não foi possível sondar o servidor: %1$s</string>
     <string name="invalid_url">Cole um link http:// ou https:// válido</string>
-    <string name="searching">Buscando…</string>
     <string name="add_failed">Não foi possível adicionar: %1$s</string>
     <string name="invalid_header">Cabeçalho inválido: %1$s</string>
 
@@ -95,7 +92,6 @@
     <string name="home">Início</string>
     <string name="settings">Configurações</string>
     <string name="all_categories">Todas as categorias</string>
-    <string name="no_pinned">Toque em ••• → Fixar em um item.</string>
 
     <string name="empty_title">Nenhum download ainda</string>
     <string name="empty_desc">Cole um link ou compartilhe um arquivo da web para baixar aqui — com retomada, vários segmentos e sem anúncios.</string>
@@ -141,8 +137,6 @@
     <string name="notifications_section">Notificações</string>
     <string name="notifications_enabled">Mostrar progresso</string>
     <string name="notifications_desc">Velocidade e botões pausar/retomar/cancelar</string>
-
-    <string name="advanced_section">Avançado</string>
     <string name="about_title">Sobre o FluxDL</string>
     <string name="about_body">Versão 0.1.0 — motor de download em Rust (tokio + reqwest/rustls) com SQLite, ponte UniFFI para Kotlin/Compose. Sem anúncios.</string>
 
@@ -157,7 +151,6 @@
 
     <string name="engine_unavailable">Motor Rust indisponível</string>
     <string name="engine_unavailable_desc">A biblioteca nativa (libfluxdl_core.so) não carregou neste aparelho. Reinstale o APK gerado pelo GitHub Actions (universal) e tente novamente.</string>
-    <string name="retry_downloads">Baixar arquivo</string>
 
     <string name="browser">Navegador</string>
     <string name="browser_address_hint">Digite um endereço ou uma busca</string>
@@ -165,7 +158,8 @@
     <string name="browser_forward">Avançar</string>
     <string name="browser_reload">Recarregar</string>
     <string name="browser_menu">Menu do navegador</string>
-    <string name="browser_download_page">Baixar esta página ou arquivo</string>
+    <string name="browser_menu_short">Menu</string>
+    <string name="browser_address_label">Endereço ou busca</string>
     <string name="browser_found_links">Links encontrados</string>
     <string name="browser_found_count">%1$d link(s) encontrado(s)</string>
     <string name="browser_no_links">Nenhum link de mídia ou arquivo detectado nesta página ainda. Navegue um pouco e tente de novo.</string>
@@ -182,4 +176,60 @@
     <string name="browser_renderer_gone">O processo de renderização da página foi encerrado. Recarregue para continuar.</string>
     <string name="browser_download_current">Baixar URL atual</string>
     <string name="browser_clear_links">Limpar</string>
+    <string name="browser_stop">Parar</string>
+    <string name="browser_home">Página inicial</string>
+    <string name="browser_links_short">Links</string>
+    <string name="browser_clear_address">Limpar endereço</string>
+    <string name="browser_paste_address">Colar endereço</string>
+    <string name="browser_secure">Conexão segura</string>
+    <string name="browser_not_secure">Conexão não segura</string>
+    <string name="browser_home_subtitle">Busque ou cole um link para baixar sem anúncios.</string>
+    <string name="browser_shortcuts">Atalhos</string>
+    <string name="browser_recent">Recentes</string>
+    <string name="browser_no_recent">Nenhuma página recente. Use a busca ou um atalho acima.</string>
+    <string name="browser_copy_link">Copiar link</string>
+    <string name="browser_link_copied">Link copiado</string>
+    <string name="browser_share_link">Compartilhar link</string>
+    <string name="browser_open_external">Abrir no navegador externo</string>
+    <string name="browser_menu_page">Página</string>
+    <string name="browser_menu_navigation">Navegação</string>
+    <string name="browser_menu_options">Opções</string>
+    <string name="browser_blocked_count">Anúncios e redirects bloqueados: %1$d</string>
+    <string name="browser_external_title">Abrir em outro app?</string>
+    <string name="browser_external_message">Esta página quer abrir outro aplicativo (%1$s). Só continue se você reconhece o destino.</string>
+    <string name="browser_external_open">Abrir</string>
+    <string name="browser_external_failed">Nenhum aplicativo encontrado para abrir esse link.</string>
+    <string name="browser_error_title">Não foi possível carregar</string>
+    <string name="browser_retry">Tentar de novo</string>
+    <string name="browser_see_page">Ver página mesmo assim</string>
+    <string name="browser_links_empty_title">Nenhum link ainda</string>
+    <string name="options_section">Opções</string>
+    <string name="settings_browser">Navegador</string>
+    <string name="settings_about">Sobre</string>
+    <string name="settings_saved">Salvo</string>
+    <string name="settings_proxy_direct">Direto (sem proxy)</string>
+    <string name="settings_notifications_on">Ativadas</string>
+    <string name="settings_notifications_off">Desativadas</string>
+    <string name="settings_wifi_only_on">Somente Wi-Fi</string>
+    <string name="settings_any_network">Qualquer rede</string>
+    <string name="settings_simultaneous">%1$d simultâneos</string>
+    <string name="settings_desktop_on">Modo desktop ativado</string>
+    <string name="settings_desktop_off">Modo móvel</string>
+    <string name="settings_history_cleared">Histórico limpo</string>
+    <string name="settings_version">Versão</string>
+    <string name="settings_engine">Motor de download</string>
+    <string name="settings_engine_value">Rust (tokio + reqwest/rustls) via UniFFI</string>
+    <string name="fetching_real_name">Buscando nome real…</string>
+    <string name="probe_failed_can_add">Não foi possível buscar o nome real: %1$s. Você ainda pode adicionar com o nome atual.</string>
+    <string name="probe_url_changed">O link mudou durante a busca do nome real. Confira o link e toque em Adicionar de novo.</string>
+    <string name="browser_cross_host_title">Abrir página de outro site?</string>
+    <string name="browser_cross_host_message">Esta página quer te levar para %1$s sem você ter tocado em um link para lá. Só continue se você reconhece o destino.</string>
+    <string name="settings_history_count_one">1 página visitada</string>
+    <string name="settings_history_count_many">%1$d páginas visitadas</string>
+    <string name="delete_selected_title">Excluir selecionados</string>
+    <string name="delete_selected_message">%1$d download(s) serão excluídos.</string>
+    <string name="selected_item">Selecionado</string>
+    <string name="not_selected_item">Não selecionado</string>
+    <string name="expanded">Expandido</string>
+    <string name="collapsed">Recolhido</string>
 </resources>

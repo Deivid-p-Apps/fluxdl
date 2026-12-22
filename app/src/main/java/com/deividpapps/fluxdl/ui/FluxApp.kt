@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -45,16 +44,16 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -75,6 +74,26 @@ sealed interface Screen {
     data object Settings : Screen
     data class Details(val id: String) : Screen
 }
+
+/** Tela atual sobrevive à rotação/recriação (serializada como texto). */
+private val ScreenSaver = Saver<Screen, String>(
+    save = { screen ->
+        when (screen) {
+            Screen.Home -> "home"
+            Screen.Browser -> "browser"
+            Screen.Settings -> "settings"
+            is Screen.Details -> "details:" + screen.id
+        }
+    },
+    restore = { raw ->
+        when {
+            raw == "browser" -> Screen.Browser
+            raw == "settings" -> Screen.Settings
+            raw.startsWith("details:") -> Screen.Details(raw.removePrefix("details:"))
+            else -> Screen.Home
+        }
+    }
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,10 +139,13 @@ fun FluxAppRoute(
             return@FluxTheme
         }
 
-        var screen by remember { mutableStateOf<Screen>(Screen.Home) }
-        var browserTitle by remember { mutableStateOf("") }
-        var browserCanGoBack by remember { mutableStateOf(false) }
-        var browserBackRequest by remember { mutableIntStateOf(0) }
+        var screen by rememberSaveable(stateSaver = ScreenSaver) {
+            mutableStateOf<Screen>(Screen.Home)
+        }
+        var settingsCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
+        val settingsCategory = settingsCategoryName?.let { name ->
+            SettingsCategory.entries.firstOrNull { it.name == name }
+        }
         var showNew by remember { mutableStateOf(false) }
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -171,9 +193,15 @@ fun FluxAppRoute(
             }
         }
 
-        BackHandler(enabled = screen !is Screen.Home) {
-            browserCanGoBack = false
-            screen = Screen.Home
+        // No navegador quem decide o voltar é o BrowserScreen (sheet -> edição
+        // -> página -> página inicial interna -> Home do app), sem conflito.
+        // Em Configurações: categoria -> lista de categorias -> início.
+        BackHandler(enabled = screen !is Screen.Home && screen !is Screen.Browser) {
+            if (screen is Screen.Settings && settingsCategory != null) {
+                settingsCategoryName = null
+            } else {
+                screen = Screen.Home
+            }
         }
 
         ModalNavigationDrawer(
@@ -182,6 +210,7 @@ fun FluxAppRoute(
                 ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
                     DrawerContent(
                         state = state,
+                        currentScreen = screen,
                         onHome = {
                             vm.setCategory(null)
                             screen = Screen.Home
@@ -193,9 +222,6 @@ fun FluxAppRoute(
                             scope.launch { drawerState.close() }
                         },
                         onBrowser = {
-                            browserTitle = ""
-                            browserCanGoBack = false
-                            browserBackRequest = 0
                             screen = Screen.Browser
                             scope.launch { drawerState.close() }
                         },
@@ -204,6 +230,7 @@ fun FluxAppRoute(
                             scope.launch { drawerState.close() }
                         },
                         onSettings = {
+                            settingsCategoryName = null
                             screen = Screen.Settings
                             scope.launch { drawerState.close() }
                         }
@@ -224,62 +251,50 @@ fun FluxAppRoute(
                             },
                             actions = {
                                 IconButton(
-                                    onClick = {
-                                        browserTitle = ""
-                                        browserCanGoBack = false
-                                        browserBackRequest = 0
-                                        screen = Screen.Browser
-                                    }
+                                    onClick = { screen = Screen.Browser }
                                 ) {
                                     Icon(
                                         Icons.Filled.Language,
                                         contentDescription = stringResource(R.string.browser)
                                     )
                                 }
-                                IconButton(onClick = { screen = Screen.Settings }) {
+                                IconButton(onClick = {
+                                    settingsCategoryName = null
+                                    screen = Screen.Settings
+                                }) {
                                     Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings))
                                 }
                             }
                         )
-                        is Screen.Browser -> TopAppBar(
+                        // Navegador tem chrome próprio (barra pill + inferior):
+                        // sem TopAppBar aqui, nada de barra dupla.
+                        is Screen.Browser -> Unit
+                        is Screen.Settings -> TopAppBar(
                             title = {
-                                val shown = if (browserTitle.isBlank()) {
-                                    stringResource(R.string.browser)
-                                } else {
-                                    browserTitle
-                                }
                                 Text(
-                                    text = shown,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    stringResource(
+                                        settingsCategory?.titleRes ?: R.string.settings
+                                    )
                                 )
                             },
                             navigationIcon = {
-                                IconButton(
-                                    onClick = {
-                                        if (browserCanGoBack) {
-                                            browserBackRequest++
-                                        } else {
-                                            screen = Screen.Home
-                                        }
+                                IconButton(onClick = {
+                                    if (settingsCategory != null) {
+                                        settingsCategoryName = null
+                                    } else {
+                                        screen = Screen.Home
                                     }
-                                ) {
+                                }) {
                                     Icon(
                                         Icons.Filled.ArrowBack,
-                                        contentDescription = if (browserCanGoBack) {
-                                            stringResource(R.string.browser_back)
-                                        } else {
-                                            stringResource(R.string.home)
-                                        }
+                                        contentDescription = stringResource(
+                                            if (settingsCategory != null) {
+                                                R.string.settings
+                                            } else {
+                                                R.string.home
+                                            }
+                                        )
                                     )
-                                }
-                            }
-                        )
-                        is Screen.Settings -> TopAppBar(
-                            title = { Text(stringResource(R.string.settings)) },
-                            navigationIcon = {
-                                IconButton(onClick = { screen = Screen.Home }) {
-                                    Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.home))
                                 }
                             }
                         )
@@ -298,7 +313,7 @@ fun FluxAppRoute(
                         FloatingActionButton(
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,
-                            shape = RoundedCornerShape(18.dp)
+                            shape = MaterialTheme.shapes.large
                         ) {
                             Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.new_download))
                         }
@@ -317,14 +332,17 @@ fun FluxAppRoute(
                         is Screen.Browser -> BrowserScreen(
                             vm = vm,
                             settings = state.settings,
-                            backRequest = browserBackRequest,
-                            onCanGoBackChange = { browserCanGoBack = it },
-                            onPageTitleChange = { browserTitle = it }
+                            onExitToHome = { screen = Screen.Home }
                         )
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,
-                            onChooseFolder = { folderLauncher.launch(null) }
+                            category = settingsCategory,
+                            onOpenCategory = { settingsCategoryName = it.name },
+                            onChooseFolder = { folderLauncher.launch(null) },
+                            onFeedback = { message ->
+                                scope.launch { snackbarHost.showSnackbar(message) }
+                            }
                         )
                         is Screen.Details -> DetailsScreen(
                             state = state,
@@ -361,6 +379,7 @@ fun FluxAppRoute(
 @Composable
 private fun DrawerContent(
     state: FluxUiState,
+    currentScreen: Screen,
     onHome: () -> Unit,
     onBrowser: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
@@ -386,19 +405,19 @@ private fun DrawerContent(
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.home)) },
             icon = { Icon(Icons.Filled.Home, null) },
-            selected = state.category == null,
+            selected = currentScreen is Screen.Home && state.category == null,
             onClick = onHome
         )
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.browser)) },
             icon = { Icon(Icons.Filled.Language, null) },
-            selected = false,
+            selected = currentScreen is Screen.Browser,
             onClick = onBrowser
         )
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.settings)) },
             icon = { Icon(Icons.Filled.Settings, null) },
-            selected = false,
+            selected = currentScreen is Screen.Settings,
             onClick = onSettings
         )
 
@@ -420,32 +439,30 @@ private fun DrawerContent(
                         tint = MaterialTheme.colorScheme.primary
                     )
                 },
-                selected = state.category == category,
+                selected = currentScreen is Screen.Home && state.category == category,
                 onClick = { onCategory(category) }
             )
         }
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(12.dp))
-        Text(
-            stringResource(R.string.pinned),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold
-        )
-        Spacer(Modifier.height(8.dp))
         val pinned = state.downloads.filter { it.id in state.settings.pinnedIds }
-        if (pinned.isEmpty()) {
+        if (pinned.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
             Text(
-                stringResource(R.string.no_pinned),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                stringResource(R.string.pinned),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
             )
-        } else {
+            Spacer(Modifier.height(8.dp))
             pinned.forEach { download ->
                 NavigationDrawerItem(
                     label = {
-                        Text(download.fileName, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        Text(
+                            download.fileName,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
                     },
                     selected = false,
                     onClick = { onOpenDetails(download.id) }
@@ -453,23 +470,30 @@ private fun DrawerContent(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(12.dp))
-        Text(
-            stringResource(R.string.recent),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold
-        )
-        Spacer(Modifier.height(8.dp))
-        state.downloads.sortedByDescending { it.createdAtMs }.take(6).forEach { download ->
-            NavigationDrawerItem(
-                label = {
-                    Text(download.fileName, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                },
-                selected = false,
-                onClick = { onOpenDetails(download.id) }
+        val recent = state.downloads.sortedByDescending { it.createdAtMs }.take(6)
+        if (recent.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+            Text(
+                stringResource(R.string.recent),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
             )
+            Spacer(Modifier.height(8.dp))
+            recent.forEach { download ->
+                NavigationDrawerItem(
+                    label = {
+                        Text(
+                            download.fileName,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                    },
+                    selected = false,
+                    onClick = { onOpenDetails(download.id) }
+                )
+            }
         }
         Spacer(Modifier.height(24.dp))
     }

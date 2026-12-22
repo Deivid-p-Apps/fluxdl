@@ -1,6 +1,8 @@
 package com.deividpapps.fluxdl.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,19 +11,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -29,16 +36,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -58,14 +65,16 @@ fun statusResId(status: String): Int = when (status) {
     else -> R.string.status_queued
 }
 
+/** Chip de status theme-aware (containers do tema, funciona claro/escuro). */
 @Composable
 fun StatusChip(status: String) {
+    val scheme = MaterialTheme.colorScheme
     val (bg, fg) = when (status) {
-        "DOWNLOADING", "VERIFYING" -> Color(0xFF1D4D33) to Color(0xFF9BE3B4)
-        "COMPLETED" -> Color(0xFF1F3A5F) to Color(0xFFA8CFFF)
-        "FAILED" -> Color(0xFF5F1F1F) to Color(0xFFFFB4A8)
-        "PAUSED" -> Color(0xFF5F4A1F) to Color(0xFFFFD98A)
-        else -> Color(0xFF3A3A3A) to Color(0xFFCCCCCC)
+        "DOWNLOADING", "VERIFYING" -> scheme.primaryContainer to scheme.onPrimaryContainer
+        "COMPLETED" -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        "FAILED" -> scheme.errorContainer to scheme.onErrorContainer
+        "PAUSED" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        else -> scheme.surfaceVariant to scheme.onSurfaceVariant
     }
     Surface(color = bg, shape = RoundedCornerShape(50)) {
         Text(
@@ -96,27 +105,39 @@ fun categoryLabelRes(category: DownloadCategory): Int = when (category) {
     DownloadCategory.OTHER -> R.string.cat_others
 }
 
+/** Ícone em quadrado arredondado tingido (categorias, configurações). */
+@Composable
+fun IconTile(
+    icon: ImageVector,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 44.dp
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.size(size)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(size * 0.55f)
+            )
+        }
+    }
+}
+
 /** Ícone em caixinha arredondada, por categoria/tipo de arquivo. */
 @Composable
 fun CategoryBadge(category: DownloadCategory, modifier: Modifier = Modifier, size: Dp = 44.dp) {
-    Box(
-        modifier = modifier
-            .size(size)
-            .clip(RoundedCornerShape(14.dp)),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.size(size)
-        ) {}
-        Icon(
-            imageVector = categoryIcon(category),
-            contentDescription = stringResource(categoryLabelRes(category)),
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(size * 0.55f)
-        )
-    }
+    IconTile(
+        icon = categoryIcon(category),
+        contentDescription = stringResource(categoryLabelRes(category)),
+        modifier = modifier,
+        size = size
+    )
 }
 
 /** Barra de progresso com marcas dos segmentos do Rust. */
@@ -233,23 +254,27 @@ fun SpeedLineGraph(
 
 @Composable
 fun SectionCard(
-    title: String,
+    title: String?,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        shape = RoundedCornerShape(20.dp)
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        shape = MaterialTheme.shapes.large
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(10.dp))
+            if (!title.isNullOrBlank()) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+            }
             content()
         }
     }
@@ -288,14 +313,22 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(56.dp)
-        )
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.size(72.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(36.dp)
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
-        Text(text = title, style = MaterialTheme.typography.titleMedium)
+        Text(text = title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
         Text(
             text = description,
@@ -309,5 +342,113 @@ fun EmptyState(
                 Text(actionLabel)
             }
         }
+    }
+}
+
+/** Cabeçalho de seção reutilizado em todas as telas. */
+@Composable
+fun SectionHeader(title: String, modifier: Modifier = Modifier) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.padding(top = 8.dp, bottom = 4.dp)
+    )
+}
+
+/**
+ * Linha padrão de configuração/lista: ícone opcional em tile, título,
+ * subtítulo resumindo o valor atual e controle/chevron à direita.
+ * Alvo de toque >= 56dp.
+ */
+@Composable
+fun SettingsRow(
+    title: String,
+    subtitle: String? = null,
+    icon: ImageVector? = null,
+    showChevron: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                when {
+                    // Linha clicável: um nó só pro TalkBack, com papel de botão
+                    // (título+subtítulo são o rótulo; ícone/chevron decorativos).
+                    onClick != null -> Modifier.clickable(
+                        role = Role.Button, onClick = onClick
+                    )
+                    // Linha com controle (switch): funde rótulo e controle num
+                    // nó só, pro TalkBack anunciar o que o switch liga/desliga.
+                    trailing != null -> Modifier.semantics(mergeDescendants = true) {}
+                    else -> Modifier
+                }
+            )
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (icon != null) {
+            IconTile(icon = icon, contentDescription = null)
+            Spacer(Modifier.width(16.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(12.dp))
+            trailing()
+        }
+        if (showChevron) {
+            Icon(
+                Icons.Filled.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/** Divisor padrão entre linhas de uma seção. */
+@Composable
+fun RowDivider() {
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+/**
+ * Linha de checkbox dos diálogos de exclusão: texto clicável junto da caixa,
+ * semântica fundida num nó só (role Checkbox + estado), alvo >= 48dp.
+ */
+@Composable
+fun DeleteFileCheckboxRow(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = stringResource(R.string.delete_file_too),
+            style = MaterialTheme.typography.bodyMedium
+        )
     }
 }
