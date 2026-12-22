@@ -177,13 +177,21 @@ jobs:
           find app/build/outputs -name '*.apk' -exec ls -la {} \; || true
           if ! ls app/build/outputs/apk/debug/*.apk > /dev/null 2>&1; then
             echo "::error::assembleDebug terminou sem APK em app/build/outputs/apk/debug/"
-            RESUMO=$( { echo "PWD=$(pwd)"; ls app/build 2>&1 | head -n 5
-              find . -name '*.apk' -not -path './rust/*' 2>/dev/null | head -n 5
-              wc -l gradle-assemble.log 2>&1; tail -n 15 gradle-assemble.log 2>&1
-            } | tr '\n' '|' | cut -c1-900 )
-            echo "::error::DIAG ${RESUMO//%/%25}"
+            echo "::error::DIAG1 build=$(ls app/build 2>/dev/null | tr '\n' ',')"
+            echo "::error::DIAG2 apks=$(find . -name '*.apk' -not -path './rust/*' 2>/dev/null | head -n 3 | tr '\n' ',')"
+            grep -E 'BUILD|Task :app:package|Exception|Caused by|FAILED' gradle-assemble.log \
+              | head -n 12 | cut -c1-180 \
+              | while IFS= read -r linha; do echo "::error::DIAG3 ${linha//%/%25}"; done
             exit 1
           fi
+
+      - name: Publicar log da compilacao
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-assemble-log
+          path: gradle-assemble.log
+          if-no-files-found: ignore
 
       - name: Publicar APK como artefato
         uses: actions/upload-artifact@v4
