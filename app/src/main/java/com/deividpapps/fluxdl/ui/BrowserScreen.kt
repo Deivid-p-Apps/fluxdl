@@ -490,15 +490,6 @@ fun BrowserScreen(
                             }
                         }
 
-                        override fun onReceivedTitle(view: WebView?, title: String?) {
-                            super.onReceivedTitle(view, title)
-                            val newTitle = title?.trim().orEmpty()
-                            if (newTitle.isNotBlank()) {
-                                pageTitleState.value = newTitle
-                                currentOnTitle(newTitle)
-                            }
-                        }
-
                         override fun onReceivedSslError(
                             view: WebView?,
                             handler: SslErrorHandler?,
@@ -528,12 +519,10 @@ fun BrowserScreen(
                         ) {
                             super.onReceivedHttpError(view, request, errorResponse)
                             val reqUrl = request?.url?.toString().orEmpty()
-                            val headers = errorResponse?.headers
-                            val disposition = headers?.entries
-                                ?.firstOrNull { it.key.equals("Content-Disposition", ignoreCase = true) }
-                                ?.value
+                            // WebResourceResponse não expõe cabeçalhos publicamente:
+                            // usamos só o MIME para decidir se o link parece baixável.
                             if (reqUrl.isNotBlank() &&
-                                isLikelyDownload(reqUrl, disposition, errorResponse?.mimeType)
+                                isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
                             ) {
                                 mainHandler.post {
                                     sniffedState.value =
@@ -566,6 +555,15 @@ fun BrowserScreen(
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
                             super.onProgressChanged(view, newProgress)
                             progressState.value = newProgress
+                        }
+
+                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                            super.onReceivedTitle(view, title)
+                            val newTitle = title?.trim().orEmpty()
+                            if (newTitle.isNotBlank()) {
+                                pageTitleState.value = newTitle
+                                currentOnTitle(newTitle)
+                            }
                         }
 
                         override fun onShowFileChooser(
