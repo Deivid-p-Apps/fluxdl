@@ -3866,3 +3866,449 @@ async fn shared_client_does_not_leak_cookie_or_headers_between_downloads() {
     }
     engine.shutdown();
 }
+
+// ---------- C3: probe não confia no HEAD ----------
+
+/// Servidor síncrono com modos por caminho para o probe: HEAD mentiroso,
+/// HEAD 405, 206 malformado, GET recusado com HEAD ok, recurso sumido.
+fn start_probe_mode_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut parts = req.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let is_range_get = method == "GET"
+                    && req.to_lowercase().contains("range: bytes=0-0");
+                let (code, headers, body): (&str, String, Vec<u8>) = match (path.as_str(), method.as_str()) {
+                    ("/lying-head", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 999999\r\nAccept-Ranges: bytes\r\nETag: \"head\"\r\nContent-Type: video/mp4\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/lying-head", "GET") if is_range_get => (
+                        "206 Partial Content",
+                        "Content-Length: 1\r\nContent-Range: bytes 0-0/5000\r\nETag: \"get\"\r\nContent-Type: video/mp4\r\n".into(),
+                        vec![7],
+                    ),
+                    ("/lying-ranges", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/lying-ranges", "GET") => (
+                        "200 OK",
+                        "Content-Length: 15\r\nContent-Type: text/html\r\n".into(),
+                        b"<html>oi</html>".to_vec(),
+                    ),
+                    ("/head-405", "HEAD") => ("405 Method Not Allowed", "Content-Length: 0\r\n".into(), Vec::new()),
+                    ("/head-405", "GET") if is_range_get => (
+                        "206 Partial Content",
+                        "Content-Length: 1\r\nContent-Range: bytes 0-0/777\r\n".into(),
+                        vec![1],
+                    ),
+                    ("/bad-206", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/bad-206", "GET") => (
+                        "206 Partial Content",
+                        "Content-Length: 1\r\nContent-Range: bytes 5-5/5000\r\n".into(),
+                        vec![1],
+                    ),
+                    ("/get-403", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 4321\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/get-403", "GET") => ("403 Forbidden", "Content-Length: 0\r\n".into(), Vec::new()),
+                    ("/gone", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/gone", "GET") => ("404 Not Found", "Content-Length: 0\r\n".into(), Vec::new()),
+                    ("/empty-416", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 0\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/empty-416", "GET") => (
+                        "416 Range Not Satisfiable",
+                        "Content-Length: 0\r\nContent-Range: bytes */0\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/bad-416", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/bad-416", "GET") => (
+                        "416 Range Not Satisfiable",
+                        "Content-Length: 0\r\nContent-Range: bytes */abc\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/missing-416", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/missing-416", "GET") => (
+                        "416 Range Not Satisfiable",
+                        "Content-Length: 0\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/total-416", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/total-416", "GET") => (
+                        "416 Range Not Satisfiable",
+                        "Content-Length: 0\r\nContent-Range: bytes */5000\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/huge", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 5000\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/huge", "GET") => (
+                        "200 OK",
+                        "Content-Length: 18446744073709551615\r\n".into(),
+                        Vec::new(),
+                    ),
+                    _ => ("404 Not Found", "Content-Length: 0\r\n".into(), Vec::new()),
+                };
+                // Content-Length do corpo HTML é o real; nos outros já
+                // veio declarado no header do modo.
+                let head = format!("HTTP/1.1 {code}\r\n{headers}Connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                if method != "HEAD" {
+                    let _ = stream.write_all(&body);
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[test]
+fn probe_does_not_trust_lying_head() {
+    let base = start_probe_mode_server();
+    let dir = test_dir("probe-lying");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+
+    // HEAD promete 999999 + ETag própria; GET Range prova 5000.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/lying-head"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 5000, "total do HEAD mentiroso venceu");
+    assert!(p.supports_ranges);
+    assert_eq!(p.etag.as_deref(), Some("\"get\""));
+
+    // HEAD promete ranges/vídeo; GET devolve HTML 200 sem ranges.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/lying-ranges"), &out, 2, None))
+        .unwrap();
+    assert!(!p.supports_ranges, "ranges do HEAD sem prova no GET");
+    assert_eq!(p.total_bytes, 15, "total é o do GET, não o do HEAD");
+    assert_eq!(p.content_type.as_deref(), Some("text/html"));
+
+    // HEAD 405: GET Range decide sozinho.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/head-405"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 777);
+    assert!(p.supports_ranges);
+
+    // 206 com faixa errada: nunca segmenta no escuro.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/bad-206"), &out, 2, None))
+        .unwrap();
+    assert!(!p.supports_ranges);
+    assert_eq!(p.total_bytes, -1);
+
+    // GET recusado (403) com HEAD ok: fallback single sem ranges.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/get-403"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 4321);
+    assert!(!p.supports_ranges);
+
+    // Recurso sumiu no GET: HEAD velho não ressuscita.
+    let err = engine.probe_spec(&spec(format!("{base}/gone"), &out, 2, None));
+    assert!(err.is_err(), "404 no GET deveria vencer HEAD 200: {err:?}");
+
+    // 416: só bytes */0 prova vazio; malformado/ausente é desconhecido
+    // sem ranges (nunca 0, que truncaria na retomada); */N declara o
+    // total sem provar ranges.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/empty-416"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 0);
+    assert!(p.supports_ranges);
+    for path in ["/bad-416", "/missing-416"] {
+        let p = engine
+            .probe_spec(&spec(format!("{base}{path}"), &out, 2, None))
+            .unwrap();
+        assert_eq!(p.total_bytes, -1, "{path} malformado virou vazio");
+        assert!(!p.supports_ranges, "{path}");
+    }
+    let p = engine
+        .probe_spec(&spec(format!("{base}/total-416"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 5000);
+    assert!(!p.supports_ranges);
+
+    // Content-Length u64 gigante não dá wrap para negativo: -1.
+    let p = engine
+        .probe_spec(&spec(format!("{base}/huge"), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, -1, "overflow vazou: {}", p.total_bytes);
+    engine.shutdown();
+}
+
+/// Decisão declarada do probe (link de uso único): exatamente duas
+/// requisições, HEAD depois GET Range 0-0 — nem mais, nem menos.
+#[test]
+fn probe_makes_exactly_head_then_range_get() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let seen = seen_srv.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let method = req.split_whitespace().next().unwrap_or("").to_string();
+                let is_range = req.to_lowercase().contains("range: bytes=0-0");
+                seen.lock()
+                    .unwrap()
+                    .push(if is_range { format!("{method} range") } else { method.clone() });
+                let (code, headers, body): (&str, &str, &[u8]) = if method == "HEAD" {
+                    ("200 OK", "Content-Length: 100\r\nAccept-Ranges: bytes\r\n", b"")
+                } else {
+                    (
+                        "206 Partial Content",
+                        "Content-Length: 1\r\nContent-Range: bytes 0-0/100\r\n",
+                        b"x",
+                    )
+                };
+                let head = format!("HTTP/1.1 {code}\r\n{headers}Connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                if method != "HEAD" {
+                    let _ = stream.write_all(body);
+                }
+            });
+        }
+    });
+    let dir = test_dir("probe-count");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let p = engine
+        .probe_spec(&spec(format!("http://127.0.0.1:{}/file", addr.port()), &out, 2, None))
+        .unwrap();
+    assert_eq!(p.total_bytes, 100);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["HEAD".to_string(), "GET range".to_string()],
+        "probe deve ser HEAD + GET Range, sem terceira requisição"
+    );
+    engine.shutdown();
+}
+
+/// Servidor com modo mutável para retomada: 0 normal (Range ok),
+/// 1 derruba o GET Range de confirmação (fecha sem responder) com
+/// HEAD ok, 2 recusa o GET Range com 403 e HEAD ok.
+fn start_resume_mode_server(data: Vec<u8>, mode: Arc<AtomicUsize>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let data = data.clone();
+            let mode = mode.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = req.starts_with("head ");
+                let range = parse_range(&req);
+                let total = data.len();
+                let m = mode.load(Ordering::Relaxed);
+                if !is_head && range == Some((0, 0)) && m == 1 {
+                    // Queda de rede só no GET de confirmação.
+                    return;
+                }
+                if !is_head && range == Some((0, 0)) && m == 2 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
+                let (code, extra, body): (&str, String, Vec<u8>) = if is_head {
+                    (
+                        "200 OK",
+                        format!("Content-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n"),
+                        Vec::new(),
+                    )
+                } else if let Some((start, end)) = range {
+                    let end = end.min(total - 1);
+                    (
+                        "206 Partial Content",
+                        format!(
+                            "Content-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"v1\"\r\n",
+                            end - start + 1
+                        ),
+                        data[start..=end].to_vec(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!("Content-Length: {total}\r\nETag: \"v1\"\r\n"),
+                        data.clone(),
+                    )
+                };
+                let head = format!("HTTP/1.1 {code}\r\n{extra}Connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                if !is_head {
+                    let _ = stream.write_all(&body);
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{}/file.bin", addr.port())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_probe_drop_preserves_progress_and_grid() {
+    let data = pattern(2_000_000, 0);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let url = start_resume_mode_server(data.clone(), mode.clone());
+    let dir = test_dir("resume-drop");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = wait_for(
+        &engine,
+        &id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 100_000,
+        15,
+    )
+    .await;
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    assert!(paused.downloaded_bytes > 0);
+    assert!(paused.segments_total > 0, "grade deveria existir");
+    let file_len_before = std::fs::metadata(&out).unwrap().len();
+    assert!(file_len_before > 0);
+
+    // GET Range de confirmação cai na rede, HEAD continua ok: o probe
+    // NÃO pode virar fallback single apagando progresso/grade — é
+    // retry e, estourando o orçamento, falha preservando tudo.
+    mode.store(1, Ordering::Relaxed);
+    engine.resume_download(&id, None).unwrap();
+    let failed = wait_for(&engine, &id, is_terminal, 60).await;
+    assert_eq!(failed.status, "FAILED", "erro: {:?}", failed.error);
+    assert!(
+        failed.downloaded_bytes >= paused.downloaded_bytes,
+        "progresso apagado: {} -> {}",
+        paused.downloaded_bytes,
+        failed.downloaded_bytes
+    );
+    assert_eq!(failed.segments_total, paused.segments_total, "grade apagada");
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().len(),
+        file_len_before,
+        "arquivo truncado pelo fallback"
+    );
+
+    // Servidor volta: retomada completa a partir do progresso preservado.
+    mode.store(0, Ordering::Relaxed);
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tick_pages_past_more_blocked_than_window() {
+    // >slots*4 itens bloqueados (sem destino após reinício) na frente
+    // da fila não escondem o item elegível atrás deles (B5).
+    let data = pattern(200_000, 0);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data.clone(),
+        etag: "\"v1\"".to_string(),
+        no_range: false,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }));
+    let url = start_server(state).await;
+    let dir = test_dir("tick-blocked");
+    let db_path = dir.join("fluxdl.db");
+    let scheduled = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 1_500;
+    {
+        let engine = CoreEngine::new(db_path.to_str().unwrap(), None).unwrap();
+        // 6 bloqueados futuros, prioridade alta, destino só via fd
+        // (output_path None): após reinício o fd some e eles ficam
+        // sem destino possível na frente da fila.
+        for i in 0..6 {
+            let f = std::fs::File::create(dir.join(format!("blocked-{i}.bin"))).unwrap();
+            use std::os::unix::io::IntoRawFd;
+            let mut s = spec(url.clone(), &dir.join("unused.bin"), 1, None);
+            s.output_path = None;
+            s.priority = 1;
+            s.scheduled_at_ms = scheduled;
+            engine.add_download(s, Some(f.into_raw_fd())).unwrap();
+        }
+        engine.shutdown();
+    }
+    // Vencem os agendados já sem destino.
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    let engine = CoreEngine::new(db_path.to_str().unwrap(), None).unwrap();
+    engine.set_limits(1, 0, None);
+    let out = dir.join("eligible.bin");
+    let mut s = spec(url, &out, 1, None);
+    s.priority = -1;
+    let id = engine.add_download(s, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(
+        done.status, "COMPLETED",
+        "elegível escondido atrás dos bloqueados: {:?}",
+        done.error
+    );
+    assert_file_eq(&out, &data);
+    engine.shutdown();
+}

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Notify;
 
-use crate::db::{row_to_snapshot, Db, DownloadRow};
+use crate::db::{row_to_snapshot, Db, DownloadRow, RunnableCursor};
 use crate::ffi::CookieProvider;
 use crate::model::{
     now_ms, redact_secrets, sanitize_file_name, status as st, ChunkInfo,
@@ -95,6 +95,17 @@ const TAIL_SPLIT_MAX_CHUNKS: usize = 2048;
 /// pool/TLS reusados entre downloads e probes. Teto pequeno com
 /// despejo do menos recente: proxy trocado não acumula pool para sempre.
 const CLIENT_CACHE_MAX: usize = 4;
+/// Teto declarado de downloads simultâneos (alinhado à UI 1..=8):
+/// simultâneos × conexões por item é o total de sockets do motor.
+/// Slots livres nunca passam daqui, então a página do tick
+/// (slots*4) tem no máximo 32 candidatos.
+const MAX_CONCURRENT: i32 = 8;
+/// Teto de candidatos examinados num tick (B5): a elegibilidade já
+/// filtra sem-destino/excluindo no SQL, então isto só limita o dano
+/// de uma fila gigante de itens que falham no claim/abertura — o
+/// próximo tick continua (cursor é por tick, nada fica escondido
+/// para sempre atrás de uma janela fixa).
+const TICK_MAX_EXAMINED: i32 = 512;
 
 /// Política de retry (B4). Falhas consecutivas sem progresso real têm
 /// teto curto; progresso real (retido no arquivo) zera o contador
@@ -975,90 +986,148 @@ impl CoreEngine {
             Some(h) => h,
             None => return,
         };
-        let candidates = match self.db.next_runnable(slots.saturating_mul(4).max(4)) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        for row in candidates {
+        // Pagina a fila por cursor (B5): uma janela fixa slots*4 cheia
+        // de itens sem destino/excluindo escondia o resto da fila para
+        // sempre. Elegibilidade (destino/excluindo) é filtrada no SQL
+        // com snapshots fixos deste tick; o cursor avança página a
+        // página sem NOT IN crescente; teto de examinados por tick
+        // limita o dano de fila gigante. Erro de DB não é silencioso.
+        let batch = slots.saturating_mul(4).max(4);
+        let tick_now = now_ms();
+        let pending_ids: Vec<String> = self
+            .pending_targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| !t.is_stale_path())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let deleting_ids: Vec<String> =
+            self.deleting.lock().unwrap().iter().cloned().collect();
+        let mut cursor: Option<RunnableCursor> = None;
+        let mut examined: i32 = 0;
+        loop {
             if slots <= 0 {
                 break;
             }
-            // Exclusão em andamento: nunca claimar, mesmo que um resume
-            // anterior ao tombstone tenha deixado QUEUED na linha (o
-            // delete transiciona para CANCELLED e o claim condicional
-            // também barraria; isto é a primeira das duas portas).
-            if self.deleting.lock().unwrap().contains(&row.id) {
-                continue;
+            if examined >= TICK_MAX_EXAMINED {
+                eprintln!(
+                    "tick: teto de {TICK_MAX_EXAMINED} candidatos examinados \
+                     atingido com {slots} slot(s) livre(s); próximo tick continua"
+                );
+                break;
             }
-            // Sem destino possível (aguardando o Kotlin re-fornecer o fd de
-            // um download antigo): não claimar, continua na fila. Só checa
-            // a possibilidade aqui; abrir o caminho vem depois do claim,
-            // para um candidato obsoleto (delete venceu) não recriar arquivo.
-            let has_target = self
-                .pending_targets
-                .lock()
-                .unwrap()
-                .get(&row.id)
-                .is_some_and(|t| !t.is_stale_path())
-                || row.output_path.is_some();
-            if !has_target {
-                continue;
-            }
-            let ctl = self.ctl_for(&row.id, row.downloaded_bytes);
-            // Reserva o slot no ctl antes do claim: quem pausa/cancela/
-            // deleta a partir daqui enxerga running=true e o delete aguarda
-            // o ack mesmo se o worker ainda nem nasceu.
-            if ctl
-                .running
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                continue;
-            }
-            // Claim atômico no DB (B1): só dispara se QUEUED/SCHEDULED
-            // vencido virou DOWNLOADING nesta transação. Se pause/cancel/
-            // delete gravou primeiro, o claim falha e nada ressuscita —
-            // e o cancel de quem não foi claimado não é limpo.
-            match self.db.claim_runnable(&row.id) {
-                Ok(true) => {}
-                _ => {
-                    ctl.mark_stopped();
-                    continue;
-                }
-            }
-            // Claimado: agora sim limpa um cancel antigo (pausa anterior já
-            // retomada). Se pause/cancel/delete entrar depois daqui, ele
-            // grava o status definitivo + liga o cancel, e o run_inner
-            // confere status/cancel antes de escrever qualquer byte.
-            ctl.clear_cancel();
-            let target = match self.target_for_row(&row.id, &row) {
-                Some(t) => t,
-                None => {
-                    // Destino sumiu entre a checagem e a abertura: devolve
-                    // para a fila só se ainda for nosso claim (DOWNLOADING);
-                    // se pause/cancel/delete venceu, o status dele fica.
-                    let _ = self.db.transition_status(&row.id, &[st::DOWNLOADING], st::QUEUED);
-                    ctl.mark_stopped();
-                    continue;
-                }
-            };
-            *ctl.target.lock().unwrap() = Some(target);
-            let me = match self.me() {
-                Some(m) => m,
-                None => {
-                    ctl.mark_stopped();
+            let page_limit = batch.min(TICK_MAX_EXAMINED - examined);
+            let candidates = match self.db.next_runnable_page(
+                page_limit,
+                tick_now,
+                cursor.as_ref(),
+                true,
+                &pending_ids,
+                &deleting_ids,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("tick: falha ao paginar a fila: {e}");
                     return;
                 }
             };
-            if self.stopped.load(Ordering::Relaxed) {
-                ctl.mark_stopped();
-                return;
+            if candidates.is_empty() {
+                break;
             }
-            let id = row.id.clone();
-            handle.spawn(async move {
-                me.run_download(id).await;
-            });
-            slots -= 1;
+            let batch_len = candidates.len() as i32;
+            examined += batch_len;
+            if let Some((last, eff)) = candidates.last() {
+                cursor = Some(RunnableCursor {
+                    effective_priority: *eff,
+                    created_at_ms: last.created_at_ms,
+                    id: last.id.clone(),
+                });
+            }
+            for (row, _eff) in candidates {
+                if slots <= 0 {
+                    break;
+                }
+                // Exclusão em andamento: nunca claimar, mesmo que um resume
+                // anterior ao tombstone tenha deixado QUEUED na linha (o
+                // delete transiciona para CANCELLED e o claim condicional
+                // também barraria; isto é a primeira das duas portas).
+                if self.deleting.lock().unwrap().contains(&row.id) {
+                    continue;
+                }
+                // Sem destino possível (aguardando o Kotlin re-fornecer o fd de
+                // um download antigo): não claimar, continua na fila. Só checa
+                // a possibilidade aqui; abrir o caminho vem depois do claim,
+                // para um candidato obsoleto (delete venceu) não recriar arquivo.
+                let has_target = self
+                    .pending_targets
+                    .lock()
+                    .unwrap()
+                    .get(&row.id)
+                    .is_some_and(|t| !t.is_stale_path())
+                    || row.output_path.is_some();
+                if !has_target {
+                    continue;
+                }
+                let ctl = self.ctl_for(&row.id, row.downloaded_bytes);
+                // Reserva o slot no ctl antes do claim: quem pausa/cancela/
+                // deleta a partir daqui enxerga running=true e o delete aguarda
+                // o ack mesmo se o worker ainda nem nasceu.
+                if ctl
+                    .running
+                    .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+                {
+                    continue;
+                }
+                // Claim atômico no DB (B1): só dispara se QUEUED/SCHEDULED
+                // vencido virou DOWNLOADING nesta transação. Se pause/cancel/
+                // delete gravou primeiro, o claim falha e nada ressuscita —
+                // e o cancel de quem não foi claimado não é limpo.
+                match self.db.claim_runnable(&row.id) {
+                    Ok(true) => {}
+                    _ => {
+                        ctl.mark_stopped();
+                        continue;
+                    }
+                }
+                // Claimado: agora sim limpa um cancel antigo (pausa anterior já
+                // retomada). Se pause/cancel/delete entrar depois daqui, ele
+                // grava o status definitivo + liga o cancel, e o run_inner
+                // confere status/cancel antes de escrever qualquer byte.
+                ctl.clear_cancel();
+                let target = match self.target_for_row(&row.id, &row) {
+                    Some(t) => t,
+                    None => {
+                        // Destino sumiu entre a checagem e a abertura: devolve
+                        // para a fila só se ainda for nosso claim (DOWNLOADING);
+                        // se pause/cancel/delete venceu, o status dele fica.
+                        let _ = self.db.transition_status(&row.id, &[st::DOWNLOADING], st::QUEUED);
+                        ctl.mark_stopped();
+                        continue;
+                    }
+                };
+                *ctl.target.lock().unwrap() = Some(target);
+                let me = match self.me() {
+                    Some(m) => m,
+                    None => {
+                        ctl.mark_stopped();
+                        return;
+                    }
+                };
+                if self.stopped.load(Ordering::Relaxed) {
+                    ctl.mark_stopped();
+                    return;
+                }
+                let id = row.id.clone();
+                handle.spawn(async move {
+                    me.run_download(id).await;
+                });
+                slots -= 1;
+            }
+            if batch_len < page_limit {
+                break;
+            }
         }
     }
 
@@ -1107,7 +1176,7 @@ impl CoreEngine {
             let mut l = self.limits.lock().unwrap();
             // Teto alinhado à UI (1..=8): simultâneos × conexões por item é o
             // total de sockets do motor; 32×32=1024 era o C7 da auditoria.
-            l.max_concurrent = max_concurrent.clamp(1, 8);
+            l.max_concurrent = max_concurrent.clamp(1, MAX_CONCURRENT);
             l.global_bps = global_speed_bps.max(0);
             l.proxy = proxy;
         }
@@ -1571,10 +1640,10 @@ impl CoreEngine {
             let (result, final_url) =
                 probe_remote_core(&client, &url, &headers, &mut jar, provider).await;
             match result {
-                Ok(probe) => ProbeOutcome {
-                    final_url: probe.final_url.clone(),
-                    cookies_json: probe.cookies_json.clone(),
-                    probe: Some(probe),
+                Ok(internal) => ProbeOutcome {
+                    final_url: internal.probe.final_url.clone(),
+                    cookies_json: internal.probe.cookies_json.clone(),
+                    probe: Some(internal.probe),
                     error: None,
                 },
                 Err(err) => ProbeOutcome {
@@ -1810,6 +1879,12 @@ impl CoreEngine {
         // permanente (404/403) falha sem repetir. Pause/cancel/delete
         // não esperam o timeout do probe (até 30 s) nem a espera de
         // retry para o worker parar e liberar o slot/ack.
+        // Progresso prévio (retomada): probe NÃO confirmado nunca pode
+        // apagá-lo. Com progresso, fallback vira falha retryable —
+        // retenta com backoff e, estourando o orçamento, falha com
+        // arquivo/grade/downloaded intactos para retomada manual.
+        let had_prior_progress = row.downloaded_bytes > 0
+            || !self.db.load_chunks(id).unwrap_or_default().is_empty();
         let mut probe_retry = RetryState::default();
         let probe = loop {
             if !self.wait_retry_cooldown(id, ctl).await {
@@ -1825,10 +1900,34 @@ impl CoreEngine {
                         "parada fatal de outro worker durante o probe".to_string(),
                     )
                 }
-                probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe,
+                probe = probe_remote_internal_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe,
             };
             match result {
-                Ok(probe) => break probe,
+                Ok(internal) if internal.confirmed || !had_prior_progress => {
+                    break internal.probe
+                }
+                Ok(internal) => {
+                    let reason = internal
+                        .unconfirmed_reason
+                        .unwrap_or_else(|| "probe não confirmado".to_string());
+                    let message = format!(
+                        "{reason}: retomada preservada sem apagar progresso"
+                    );
+                    if !self
+                        .retry_after_failure(
+                            id,
+                            ctl,
+                            &mut probe_retry,
+                            &message,
+                            None,
+                            false,
+                            0,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
                 Err(AttemptError::Fatal(message)) => return Err(message),
                 Err(AttemptError::Sentinel(message)) => return Err(message),
                 Err(AttemptError::Retryable {
@@ -4339,8 +4438,11 @@ async fn send_following_with_jar(
     if_range: Option<&str>,
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
-    request_timeout: Option<Duration>,
+    chain_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
+    // Timeout é da CADEIA inteira (todos os hops de redirect), não por
+    // requisição (C3): 10 hops lentos não seguram o probe por minutos.
+    let deadline = chain_timeout.map(|d| Instant::now() + d);
     let mut current = reqwest::Url::parse(url)
         .map_err(|e| redact_secrets(&format!("URL inválida: {e}")))?;
     let original_scheme = current.scheme().to_ascii_lowercase();
@@ -4414,10 +4516,14 @@ async fn send_following_with_jar(
         let mut req = client
             .request(method.clone(), current.clone())
             .headers(hop_headers);
-        if let Some(timeout) = request_timeout {
-            // Timeout total por requisição (probe): o cliente é
-            // compartilhado com o download, que não tem timeout total.
-            req = req.timeout(timeout);
+        if let Some(deadline) = deadline {
+            // Sobra do orçamento da cadeia; o cliente é compartilhado
+            // com o download, que não tem timeout total (None).
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("tempo esgotado aguardando o servidor (cadeia de redirects)".to_string());
+            }
+            req = req.timeout(remaining);
         }
         if let Some(range) = range {
             req = req.header(RANGE, range);
@@ -4519,21 +4625,77 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string())
 }
 
+/// Orçamento total do probe (HEAD + GET de confirmação + redirects).
+const PROBE_BUDGET: Duration = Duration::from_secs(45);
+
+/// Resultado interno do probe: além do `ProbeResult` público, diz se o
+/// GET Range de confirmação PROVOU total/ranges (`confirmed`) ou se é
+/// fallback não confirmado (HEAD como dica, 206/416 malformado).
+/// Probe não confirmado NUNCA apaga progresso/grade de uma retomada
+/// nem mascara retry/fatal/deadline: erro de rede/deadline no GET é
+/// erro classificado, sem fallback; fallback só existe para recusa
+/// explícita do GET (403/405/501) e, com progresso existente, o
+/// run_inner o trata como falha retryable preservando tudo.
+struct ProbeInternal {
+    probe: ProbeResult,
+    confirmed: bool,
+    unconfirmed_reason: Option<String>,
+}
+
+impl ProbeInternal {
+    fn confirmed(probe: ProbeResult) -> Self {
+        Self { probe, confirmed: true, unconfirmed_reason: None }
+    }
+    fn unconfirmed(probe: ProbeResult, reason: String) -> Self {
+        Self { probe, confirmed: false, unconfirmed_reason: Some(reason) }
+    }
+}
+
+/// Total negativo (header mentiroso) normaliza para -1 (desconhecido);
+/// nenhum outro negativo vaza para DB/snapshot/contas.
+fn normalize_total(total: i64) -> i64 {
+    if total < 0 { -1 } else { total }
+}
+
+/// Content-Length u64 que não cabe em i64 vira desconhecido (-1),
+/// nunca wrap para negativo.
+fn normalize_content_length(len: Option<u64>) -> i64 {
+    len.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1)
+}
+
 async fn probe_remote_core(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
-) -> (Result<ProbeResult, AttemptError>, String) {
+) -> (Result<ProbeInternal, AttemptError>, String) {
     let header_map = match build_headers(headers) {
         Ok(h) => h,
         Err(e) => return (Err(AttemptError::Fatal(e)), url.to_string()),
     };
+    let deadline = Instant::now() + PROBE_BUDGET;
+    let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
     let mut last_final = url.to_string();
-    // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
-    // para um GET com Range de 1 byte. Se o HEAD declarar tamanho mas não
-    // declarar Accept-Ranges, confirmamos com GET Range (não confiamos só no HEAD).
+
+    // HEAD é só uma DICA (C3): servidor/CDN mente em Content-Length,
+    // Accept-Ranges e ETag, e página de erro HTML responde 200. Quem
+    // decide total/ranges/validadores é o GET Range 0-0 de confirmação
+    // (1 byte; corpo nunca é lido inteiro). O HEAD ainda serve para:
+    // nome/tipo quando o GET omite, e fallback NÃO CONFIRMADO sem
+    // ranges quando o GET de confirmação é explicitamente recusado
+    // (403/405/501) mas o recurso existe — aí, sem progresso prévio, o
+    // download single tenta o GET cheio e a integridade continua
+    // conferida no tamanho final. Erro de rede/deadline no GET NÃO
+    // vira fallback: é retry/fatal classificado, sem mascarar.
+    //
+    // DECISÃO declarada (link de uso único): o probe faz DUAS
+    // requisições (HEAD + GET Range 0-0) antes do download. Link que
+    // se consome num único GET pode morrer no probe — é o preço de
+    // não confiar no HEAD (C3); o fallback não adiciona terceira
+    // requisição. Quem tem link de uso único deve colar e baixar sem
+    // sondar antes (a UI só sonda ao abrir a folha de novo download).
+    let mut head_hint: Option<ProbeResult> = None;
     if let Ok(resp) = send_following_with_jar(
         client,
         Method::HEAD,
@@ -4543,34 +4705,28 @@ async fn probe_remote_core(
         None,
         &mut *jar,
         provider,
-        Some(Duration::from_secs(30)),
+        Some(remaining(deadline)),
     )
     .await
     {
         last_final = resp.url().to_string();
         if resp.status().is_success() {
-            // Em respostas HEAD o corpo é vazio por definição: o tamanho vem do
-            // cabeçalho Content-Length, não do size-hint do corpo.
-            let total = header_str(resp.headers(), "content-length")
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(-1);
-            let ranges = header_str(resp.headers(), ACCEPT_RANGES.as_str())
-                .map(|v| v.to_lowercase().contains("bytes"))
-                .unwrap_or(false);
-            if total > 0 && ranges {
-                let probe = ProbeResult {
-                    total_bytes: total,
-                    supports_ranges: true,
-                    etag: header_str(resp.headers(), ETAG.as_str()),
-                    last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
-                    final_url: last_final.clone(),
-                    content_type: header_str(resp.headers(), "content-type"),
-                    content_disposition: header_str(resp.headers(), "content-disposition"),
-                    cookies_json: serialize_jar(&*jar),
-                };
-                return (Ok(probe), last_final);
-            }
-            // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
+            head_hint = Some(ProbeResult {
+                total_bytes: normalize_total(
+                    header_str(resp.headers(), "content-length")
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .unwrap_or(-1),
+                ),
+                supports_ranges: header_str(resp.headers(), ACCEPT_RANGES.as_str())
+                    .map(|v| v.to_lowercase().contains("bytes"))
+                    .unwrap_or(false),
+                etag: header_str(resp.headers(), ETAG.as_str()),
+                last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
+                final_url: last_final.clone(),
+                content_type: header_str(resp.headers(), "content-type"),
+                content_disposition: header_str(resp.headers(), "content-disposition"),
+                cookies_json: String::new(),
+            });
         } else if matches!(resp.status().as_u16(), 408 | 429 | 502 | 503 | 504) {
             // Servidor limitando/sobrecarregado já no HEAD: não cair
             // para o GET martelando — devolve o erro classificado
@@ -4581,7 +4737,16 @@ async fn probe_remote_core(
             );
         }
         // Outro erro no HEAD (403/405 de CDN que rejeita HEAD):
-        // confirma com GET Range 0-0, como antes.
+        // o GET de confirmação decide, como antes.
+    }
+
+    if remaining(deadline).is_zero() {
+        return (
+            Err(AttemptError::retryable(
+                "tempo esgotado sondando o servidor".to_string(),
+            )),
+            last_final,
+        );
     }
     let resp = match send_following_with_jar(
         client,
@@ -4592,61 +4757,111 @@ async fn probe_remote_core(
         None,
         &mut *jar,
         provider,
-        Some(Duration::from_secs(30)),
+        Some(remaining(deadline)),
     )
     .await
     {
         Ok(r) => r,
-        Err(e) => return (Err(classify_send_error(e)), last_final),
+        Err(e) => {
+            // GET de confirmação caiu na rede (ou estourou o deadline
+            // da cadeia): erro classificado para o laço de retry,
+            // NUNCA fallback pelo HEAD — mascarar queda/deadline com
+            // dica velha apagaria progresso na retomada e esconderia
+            // a falha transitória do orçamento de retry.
+            return (Err(classify_send_error(e)), last_final);
+        }
     };
     let status = resp.status();
     let headers_resp = resp.headers().clone();
     let final_url = resp.url().to_string();
+    // Campos de apresentação: GET manda; HEAD só completa o que o GET
+    // omitiu no MESMO destino final (redirect divergente não mistura).
+    let hint_same_dest = head_hint
+        .as_ref()
+        .filter(|h| h.final_url == final_url);
+    let content_type = header_str(&headers_resp, "content-type")
+        .or_else(|| hint_same_dest.and_then(|h| h.content_type.clone()));
+    let content_disposition = header_str(&headers_resp, "content-disposition")
+        .or_else(|| hint_same_dest.and_then(|h| h.content_disposition.clone()));
+    // Validadores: GET manda; HEAD só completa omissão no mesmo destino
+    // (perder o ETag enfraqueceria a validação de retomada à toa).
+    let etag = header_str(&headers_resp, ETAG.as_str())
+        .or_else(|| hint_same_dest.and_then(|h| h.etag.clone()));
+    let last_modified = header_str(&headers_resp, LAST_MODIFIED.as_str())
+        .or_else(|| hint_same_dest.and_then(|h| h.last_modified.clone()));
+    let mk = |total_bytes: i64, supports_ranges: bool, jar: &CookieJar| ProbeResult {
+        total_bytes: normalize_total(total_bytes),
+        supports_ranges,
+        etag: etag.clone(),
+        last_modified: last_modified.clone(),
+        final_url: final_url.clone(),
+        content_type: content_type.clone(),
+        content_disposition: content_disposition.clone(),
+        cookies_json: serialize_jar(jar),
+    };
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
-            .and_then(|v| { v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok())
-            })
-            .unwrap_or(-1);
-        let probe = ProbeResult {
-            total_bytes: total,
-            supports_ranges: true,
-            etag: header_str(&headers_resp, ETAG.as_str()),
-            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url: final_url.clone(),
-            content_type: header_str(&headers_resp, "content-type"),
-            content_disposition: header_str(&headers_resp, "content-disposition"),
-            cookies_json: serialize_jar(&*jar),
+        // 206 só prova ranges se o Content-Range é exatamente o byte
+        // pedido com total coerente. 206 mentiroso/malformado vira
+        // single com total desconhecido — nunca segmenta no escuro.
+        let parsed = header_str(&headers_resp, CONTENT_RANGE.as_str())
+            .and_then(|v| parse_content_range(&v));
+        let probe = match parsed {
+            Some((0, 0, Some(total))) => ProbeInternal::confirmed(mk(total, true, jar)),
+            Some((0, 0, None)) => ProbeInternal::confirmed(mk(-1, true, jar)),
+            _ => ProbeInternal::unconfirmed(
+                mk(-1, false, jar),
+                "206 com Content-Range inválido".to_string(),
+            ),
         };
         (Ok(probe), final_url)
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        // Recurso vazio: Content-Range: bytes */0
-        let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
-            .and_then(|v| { v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok())
-            })
-            .unwrap_or(0);
-        let probe = ProbeResult {
-            total_bytes: total,
-            supports_ranges: true,
-            etag: header_str(&headers_resp, ETAG.as_str()),
-            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url: final_url.clone(),
-            content_type: header_str(&headers_resp, "content-type"),
-            content_disposition: header_str(&headers_resp, "content-disposition"),
-            cookies_json: serialize_jar(&*jar),
+        // Só `bytes */0` prova recurso vazio. `bytes */N` (N>0) é
+        // inconsistência (0-0 deveria caber): total declarado, ranges
+        // não provados. Malformado/ausente: total DESCONHECIDO sem
+        // ranges — nunca vazio (truncaria o arquivo na retomada).
+        let parsed = header_str(&headers_resp, CONTENT_RANGE.as_str())
+            .and_then(|v| parse_unsatisfiable_total(&v));
+        let probe = match parsed {
+            Some(0) => ProbeInternal::confirmed(mk(0, true, jar)),
+            Some(total) => ProbeInternal::unconfirmed(
+                mk(total, false, jar),
+                format!("416 com total {total} para Range 0-0"),
+            ),
+            None => ProbeInternal::unconfirmed(
+                mk(-1, false, jar),
+                "416 sem Content-Range válido".to_string(),
+            ),
         };
         (Ok(probe), final_url)
     } else if status.is_success() {
-        let probe = ProbeResult {
-            total_bytes: resp.content_length().map(|v| v as i64).unwrap_or(-1),
-            supports_ranges: false,
-            etag: header_str(&headers_resp, ETAG.as_str()),
-            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
-            final_url: final_url.clone(),
-            content_type: header_str(&headers_resp, "content-type"),
-            content_disposition: header_str(&headers_resp, "content-disposition"),
-            cookies_json: serialize_jar(&*jar),
-        };
-        (Ok(probe), final_url)
+        // 200 ao Range: sem ranges, e o total é o do GET — se o HEAD
+        // prometeu outro tamanho/tipo (ex.: HTML de erro), o GET vence.
+        // Corpo não é lido: drop da resposta fecha sem baixar o arquivo.
+        let total = normalize_content_length(resp.content_length());
+        (Ok(ProbeInternal::confirmed(mk(total, false, jar))), final_url)
+    } else if matches!(status.as_u16(), 403 | 405 | 501) {
+        // GET explicitamente recusado mas HEAD viu o recurso:
+        // fallback NÃO CONFIRMADO sem ranges (single tenta o GET
+        // cheio; com progresso prévio, o run_inner preserva e
+        // retenta em vez de apagar). 404/410 e limitadores NÃO caem
+        // aqui: recurso sumiu ou servidor pedindo espera vence o
+        // HEAD velho, e o erro fatal/retry não é mascarado.
+        match head_hint {
+            Some(mut hint) => {
+                hint.supports_ranges = false;
+                hint.total_bytes = normalize_total(hint.total_bytes);
+                hint.cookies_json = serialize_jar(&*jar);
+                let final_url = hint.final_url.clone();
+                (
+                    Ok(ProbeInternal::unconfirmed(
+                        hint,
+                        format!("GET Range recusado com HTTP {}", status.as_u16()),
+                    )),
+                    final_url,
+                )
+            }
+            None => (Err(AttemptError::http(status, &headers_resp)), final_url),
+        }
     } else {
         (Err(AttemptError::http(status, &headers_resp)), final_url)
     }
@@ -4658,6 +4873,21 @@ async fn probe_remote_with_jar(
     headers: &HashMap<String, String>,
     jar: &mut CookieJar,
 ) -> Result<ProbeResult, AttemptError> {
+    Ok(probe_remote_core(client, url, headers, jar, None)
+        .await
+        .0?
+        .probe)
+}
+
+/// Como `probe_remote_with_jar`, mas expõe se o probe foi confirmado
+/// pelo GET Range — o run_inner usa para nunca apagar progresso com
+/// fallback não confirmado.
+async fn probe_remote_internal_with_jar(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    jar: &mut CookieJar,
+) -> Result<ProbeInternal, AttemptError> {
     probe_remote_core(client, url, headers, jar, None).await.0
 }
 
@@ -5371,5 +5601,22 @@ mod cookie_tests {
         assert!(!etag_diverges(Some("\"v1\""), None));
         assert!(!etag_diverges(None, Some("\"v2\"")));
         assert!(!etag_same_opaque(Some("\"v1\""), None));
+    }
+
+    #[test]
+    fn probe_total_normalization() {
+        // Negativo de header mentiroso vira desconhecido (-1), nunca
+        // outro negativo; u64 que não cabe em i64 não dá wrap.
+        assert_eq!(normalize_total(-5), -1);
+        assert_eq!(normalize_total(-1), -1);
+        assert_eq!(normalize_total(0), 0);
+        assert_eq!(normalize_total(5000), 5000);
+        assert_eq!(normalize_content_length(None), -1);
+        assert_eq!(normalize_content_length(Some(5000)), 5000);
+        assert_eq!(normalize_content_length(Some(u64::MAX)), -1);
+        assert_eq!(
+            normalize_content_length(Some(i64::MAX as u64)),
+            i64::MAX
+        );
     }
 }

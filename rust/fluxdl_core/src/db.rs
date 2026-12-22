@@ -13,6 +13,15 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+/// Cursor de paginação da fila: posição do último item examinado na
+/// ordem (prioridade efetiva DESC, created_at_ms ASC, id ASC).
+#[derive(Clone, Debug)]
+pub struct RunnableCursor {
+    pub effective_priority: i64,
+    pub created_at_ms: i64,
+    pub id: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadRow {
     pub id: String,
@@ -216,19 +225,113 @@ impl Db {
     }
 
     /// Próximos itens elegíveis para ocupar um slot do limite de simultâneos:
-    /// fila (QUEUED) e agendados já vencidos, maior prioridade primeiro.
+    /// fila (QUEUED) e agendados já vencidos, maior prioridade primeiro —
+    /// com AGING (B5): quem espera ganha +1 de prioridade efetiva a cada
+    /// 10 min inteiros de espera, teto +3 (fórmula discreta abaixo, igual
+    /// a este comentário). Prioridade é -1..=1, então um item antigo de
+    /// prioridade baixa (-1+3=2) eventualmente passa na frente de itens
+    /// novos de prioridade alta (1): chegada contínua de prioridade alta
+    /// não deixa o antigo parado para sempre. Para SCHEDULED, a espera
+    /// conta do vencimento, não da criação (agendar pra daqui a 1h não
+    /// é "esperar na fila"); `scheduled_at_ms` NULL em banco legado conta
+    /// como vencido na criação (COALESCE). Empate de prioridade efetiva:
+    /// mais antigo primeiro, id como desempate final estável (cursor).
     pub fn next_runnable(&self, limit: i32) -> Result<Vec<DownloadRow>, String> {
+        Ok(self
+            .next_runnable_page(limit, now_ms(), None, false, &[], &[])?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    /// Uma página da fila elegível, com cursor (B5). Sem isto, uma
+    /// janela fixa de candidatos (slots*4) cheia de itens sem
+    /// destino/excluindo escondia todo o resto da fila para sempre.
+    ///
+    /// - Cursor: (prioridade efetiva, created_at_ms, id) do último item
+    ///   da página anterior; a próxima página é estritamente depois dele
+    ///   na ordem (efetiva DESC, created ASC, id ASC). `now` é fixo por
+    ///   tick para a prioridade efetiva não mudar entre páginas. Sem
+    ///   `NOT IN` crescente de ids já vistos.
+    /// - Elegibilidade no SQL quando `require_target`: só entra quem tem
+    ///   `output_path` ou id em `pending_ids` (fd SAF em memória, snapshot
+    ///   do tick) e não está em `deleting_ids` (snapshot fixo do tick,
+    ///   não cresce por página). Item sem destino não consome a janela.
+    /// - Retorna também a prioridade efetiva de cada linha (o cursor da
+    ///   próxima página sai dela, sem recalcular no Rust).
+    pub fn next_runnable_page(
+        &self,
+        limit: i32,
+        now: i64,
+        cursor: Option<&RunnableCursor>,
+        require_target: bool,
+        pending_ids: &[String],
+        deleting_ids: &[String],
+    ) -> Result<Vec<(DownloadRow, i64)>, String> {
         let c = self.conn.lock().unwrap();
-        let now = now_ms();
+        // Prioridade efetiva discreta: +1 a cada 10 min inteiros, teto +3.
+        let eff = "(priority + MIN(3, MAX(0, (?1 - CASE WHEN status='SCHEDULED' \
+                    THEN COALESCE(scheduled_at_ms, created_at_ms) \
+                    ELSE created_at_ms END) / 600000)))";
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
+        let mut next_param = 2usize;
+        let mut eligibility = String::new();
+        if require_target {
+            if pending_ids.is_empty() {
+                eligibility.push_str(" AND output_path IS NOT NULL");
+            } else {
+                let placeholders: Vec<String> = (0..pending_ids.len())
+                    .map(|i| format!("?{}", next_param + i))
+                    .collect();
+                next_param += pending_ids.len();
+                eligibility.push_str(&format!(
+                    " AND (output_path IS NOT NULL OR id IN ({}))",
+                    placeholders.join(",")
+                ));
+                for id in pending_ids {
+                    values.push(Box::new(id.clone()));
+                }
+            }
+            if !deleting_ids.is_empty() {
+                let placeholders: Vec<String> = (0..deleting_ids.len())
+                    .map(|i| format!("?{}", next_param + i))
+                    .collect();
+                next_param += deleting_ids.len();
+                eligibility.push_str(&format!(" AND id NOT IN ({})", placeholders.join(",")));
+                for id in deleting_ids {
+                    values.push(Box::new(id.clone()));
+                }
+            }
+        }
+        let mut cursor_sql = String::new();
+        if let Some(cur) = cursor {
+            let (p_eff, p_created, p_id) = (next_param, next_param + 1, next_param + 2);
+            next_param += 3;
+            cursor_sql = format!(
+                " AND ({eff} < ?{p_eff} \
+                   OR ({eff} = ?{p_eff} AND created_at_ms > ?{p_created}) \
+                   OR ({eff} = ?{p_eff} AND created_at_ms = ?{p_created} AND id > ?{p_id}))"
+            );
+            values.push(Box::new(cur.effective_priority));
+            values.push(Box::new(cur.created_at_ms));
+            values.push(Box::new(cur.id.clone()));
+        }
+        let limit_param = next_param;
+        values.push(Box::new(limit));
         let mut stmt = c
             .prepare(&format!(
-                "SELECT {COLS} FROM downloads \
-                 WHERE status='QUEUED' OR (status='SCHEDULED' AND scheduled_at_ms<=?1) \
-                 ORDER BY priority DESC, created_at_ms ASC LIMIT ?2"
+                "SELECT {COLS}, {eff} AS eff_priority FROM downloads \
+                 WHERE (status='QUEUED' OR (status='SCHEDULED' \
+                   AND COALESCE(scheduled_at_ms, created_at_ms) <= ?1))\
+                 {eligibility}{cursor_sql} \
+                 ORDER BY eff_priority DESC, created_at_ms ASC, id ASC LIMIT ?{limit_param}"
             ))
             .map_err(|e| format!("SQLite next: {e}"))?;
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
         let rows = stmt
-            .query_map(params![now, limit], row_map)
+            .query_map(rusqlite::params_from_iter(refs), |r| {
+                Ok((row_map(r)?, r.get::<_, i64>("eff_priority")?))
+            })
             .map_err(|e| format!("SQLite next: {e}"))?;
         let mut out = Vec::new();
         for r in rows {
@@ -247,7 +350,7 @@ impl Db {
         let changed = c
             .execute(
                 "UPDATE downloads SET status='DOWNLOADING' WHERE id=?1 AND \
-                 (status='QUEUED' OR (status='SCHEDULED' AND scheduled_at_ms<=?2))",
+                 (status='QUEUED' OR (status='SCHEDULED' AND COALESCE(scheduled_at_ms, created_at_ms)<=?2))",
                 params![id, now_ms()],
             )
             .map_err(|e| format!("SQLite claim: {e}"))?;
@@ -651,6 +754,103 @@ mod tests {
 
         // Inexistente (delete venceu a corrida): claim falha sem erro.
         assert!(!db.claim_runnable("sumiu").unwrap());
+    }
+
+    #[test]
+    fn queue_aging_prevents_starvation_and_pages() {
+        let db = temp_db("aging");
+        let now = now_ms();
+        let mut mk = |id: &str, priority: i32, created_at_ms: i64| {
+            let mut r = row(id, "QUEUED", 0);
+            r.priority = priority;
+            r.created_at_ms = created_at_ms;
+            db.insert_download(&r).unwrap();
+        };
+        // Antigo de prioridade baixa esperando 40 min: aging +3 (teto)
+        // põe ele na frente de prioridade alta recém-chegada.
+        mk("old-low", -1, now - 40 * 60_000);
+        mk("new-high", 1, now);
+        mk("new-mid", 0, now);
+        // Jovem de prioridade baixa continua atrás da alta.
+        mk("young-low", -1, now);
+        let ids: Vec<String> = db
+            .next_runnable(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids[0], "old-low", "aging não furou a fila: {ids:?}");
+        assert_eq!(ids[1], "new-high", "{ids:?}");
+        assert!(
+            ids.iter().position(|i| i == "young-low")
+                > ids.iter().position(|i| i == "new-high"),
+            "jovem de prioridade baixa furou sem esperar: {ids:?}"
+        );
+        // Paginação por cursor: página 2 continua depois da página 1,
+        // sem repetir nem pular, com o mesmo `now` fixo do tick.
+        let page1 = db.next_runnable_page(2, now, None, false, &[], &[]).unwrap();
+        assert_eq!(
+            page1.iter().map(|(r, _)| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["old-low", "new-high"]
+        );
+        let (last, eff) = page1.last().unwrap();
+        let cursor = RunnableCursor {
+            effective_priority: *eff,
+            created_at_ms: last.created_at_ms,
+            id: last.id.clone(),
+        };
+        let page2: Vec<String> = db
+            .next_runnable_page(2, now, Some(&cursor), false, &[], &[])
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r.id)
+            .collect();
+        assert_eq!(page2, vec!["new-mid".to_string(), "young-low".to_string()]);
+        // Elegibilidade no SQL: sem output_path e fora de pending, nada
+        // entra; com o id em pending (fd SAF), só ele entra.
+        let none = db.next_runnable_page(10, now, None, true, &[], &[]).unwrap();
+        assert!(none.is_empty(), "sem destino não é elegível: {none:?}");
+        let pending: Vec<String> = db
+            .next_runnable_page(10, now, None, true, &["young-low".to_string()], &[])
+            .unwrap()
+            .into_iter()
+            .map(|(r, _)| r.id)
+            .collect();
+        assert_eq!(pending, vec!["young-low".to_string()]);
+        // Excluindo (snapshot do tick) sai mesmo estando em pending.
+        let deleting = db
+            .next_runnable_page(
+                10,
+                now,
+                None,
+                true,
+                &["young-low".to_string()],
+                &["young-low".to_string()],
+            )
+            .unwrap();
+        assert!(deleting.is_empty());
+    }
+
+    #[test]
+    fn scheduled_aging_counts_from_due_not_creation() {
+        let db = temp_db("aging-sched");
+        let now = now_ms();
+        // Criado há 2h mas venceu agora: sem bônus de aging.
+        let mut sched = row("sched", "SCHEDULED", now - 1_000);
+        sched.priority = 0;
+        sched.created_at_ms = now - 2 * 60 * 60_000;
+        db.insert_download(&sched).unwrap();
+        let mut high = row("high", "QUEUED", 0);
+        high.priority = 1;
+        high.created_at_ms = now;
+        db.insert_download(&high).unwrap();
+        let ids: Vec<String> = db
+            .next_runnable(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["high".to_string(), "sched".to_string()]);
     }
 
     #[test]
