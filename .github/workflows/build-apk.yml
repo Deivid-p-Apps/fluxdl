@@ -106,6 +106,17 @@ jobs:
       - name: Android Lint
         run: ./gradlew :app:lintDebug --stacktrace
 
+      - name: Publicar relatório do Lint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          path: |
+            app/build/reports/lint-results-debug.txt
+            app/build/reports/lint-results-debug.xml
+            app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+
       - name: Compilar APK de debug (universal)
         run: ./gradlew :app:assembleDebug --stacktrace
 
