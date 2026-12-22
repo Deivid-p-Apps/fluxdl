@@ -991,7 +991,7 @@ fun BrowserScreen(
                 BottomNavItem(
                     icon = Icons.Filled.MoreVert,
                     label = stringResource(R.string.browser_menu_short),
-                    contentDescription = stringResource(R.string.browser_menu),
+                    accessibilityLabel = stringResource(R.string.browser_menu),
                     enabled = true,
                     selected = false,
                     modifier = Modifier.weight(1f),
@@ -1191,7 +1191,7 @@ fun BrowserScreen(
 private fun BottomNavItem(
     icon: ImageVector,
     label: String,
-    contentDescription: String = label,
+    accessibilityLabel: String = label,
     enabled: Boolean,
     selected: Boolean,
     modifier: Modifier = Modifier,
@@ -1208,8 +1208,8 @@ private fun BottomNavItem(
             .clip(MaterialTheme.shapes.small)
             .semantics(mergeDescendants = true) {
                 contentDescription =
-                    if (badgeCount > 0) "$contentDescription, $badgeCount"
-                    else contentDescription
+                    if (badgeCount > 0) "$accessibilityLabel, $badgeCount"
+                    else accessibilityLabel
                 if (selected) this.selected = true
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
