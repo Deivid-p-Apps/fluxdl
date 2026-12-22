@@ -270,6 +270,7 @@ fun FluxAppRoute(
         if (showNew) {
             NewDownloadSheet(
                 vm = vm,
+                settings = state.settings,
                 initialUrl = pendingUrl ?: "",
                 onDismiss = {
                     showNew = false

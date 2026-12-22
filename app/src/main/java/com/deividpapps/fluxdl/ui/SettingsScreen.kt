@@ -40,7 +40,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,9 +54,10 @@ fun SettingsScreen(
     onChooseFolder: () -> Unit
 ) {
     val settings = state.settings
-    val context = LocalContext.current
     var proxyText by remember(settings.proxy) { mutableStateOf(settings.proxy) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    val saveLabel = stringResource(R.string.save)
+    val clearedFmt = stringResource(R.string.clear_completed_done)
     val freeSpace = remember {
         try {
             StatFs(Environment.getExternalStorageDirectory().path).availableBytes
@@ -183,7 +183,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
             Button(onClick = {
                 vm.updateSettings { it.copy(proxy = proxyText.trim()) }
-                feedback = context.getString(R.string.save)
+                feedback = saveLabel
             }) {
                 Text(stringResource(R.string.save))
             }
@@ -212,7 +212,7 @@ fun SettingsScreen(
             OutlinedButton(
                 onClick = {
                     vm.clearCompleted { removed ->
-                        feedback = context.getString(R.string.clear_completed_done, removed)
+                        feedback = clearedFmt.format(removed)
                     }
                 },
                 modifier = Modifier.fillMaxWidth()

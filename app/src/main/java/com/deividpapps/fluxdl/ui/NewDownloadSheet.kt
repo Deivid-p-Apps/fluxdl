@@ -59,12 +59,12 @@ private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
 @Composable
 fun NewDownloadSheet(
     vm: FluxViewModel,
+    settings: com.deividpapps.fluxdl.data.AppSettings,
     initialUrl: String,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings = vm.state.value.settings
 
     var url by remember(initialUrl) { mutableStateOf(initialUrl) }
     var fileName by remember(initialUrl) { mutableStateOf(fileNameFromUrl(initialUrl)) }
@@ -79,6 +79,8 @@ fun NewDownloadSheet(
     var localError by remember { mutableStateOf<String?>(null) }
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
+    val sizeDetectedFmt = stringResource(R.string.size_detected)
+    val invalidUrlMsg = stringResource(R.string.invalid_url)
 
     LaunchedEffect(url) {
         if (!nameEdited && url.isNotBlank()) {
@@ -171,7 +173,7 @@ fun NewDownloadSheet(
                         probeInfo = if (result != null) {
                             val size = formatBytes(result.totalBytes)
                             val ranges = if (result.supportsRanges) rangesYes else rangesNo
-                            context.getString(R.string.size_detected, size, ranges)
+                            sizeDetectedFmt.format(size, ranges)
                         } else {
                             null
                         }
@@ -280,7 +282,7 @@ fun NewDownloadSheet(
                     onClick = {
                         val trimmed = url.trim()
                         if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-                            localError = context.getString(R.string.invalid_url)
+                            localError = invalidUrlMsg
                             return@Button
                         }
                         scope.launch {

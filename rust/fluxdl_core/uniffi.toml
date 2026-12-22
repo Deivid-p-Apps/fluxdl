@@ -1,2 +1,4 @@
 [bindings.kotlin]
 package_name = "com.deividpapps.fluxdl.core"
+# Sem java.lang.ref.Cleaner (API 33): minSdk 24 usa o cleaner do JNA.
+disable_java_cleaner = true

@@ -35,7 +35,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +54,6 @@ fun DetailsScreen(
     onOpenFile: (UiDownload) -> Unit
 ) {
     val item = state.downloads.firstOrNull { it.id == downloadId }
-    val context = LocalContext.current
     LaunchedEffect(downloadId) { vm.loadChunkMap(downloadId) }
 
     if (item == null) {
@@ -132,13 +130,13 @@ fun DetailsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                chunks.forEach { chunk ->
+                for (chunk in chunks) {
                     val len = (chunk.endBytes - chunk.startBytes + 1).coerceAtLeast(1)
                     val pct = (chunk.doneBytes * 100 / len).toInt().coerceIn(0, 100)
                     Column(Modifier.padding(vertical = 4.dp)) {
                         Row(Modifier.fillMaxWidth()) {
                             Text(
-                                context.getString(R.string.segment_label, chunk.idx + 1),
+                                stringResource(R.string.segment_label, chunk.idx + 1),
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.weight(1f)
                             )
