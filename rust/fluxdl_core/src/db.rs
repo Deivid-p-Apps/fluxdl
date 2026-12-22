@@ -80,6 +80,13 @@ impl Db {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path).map_err(|e| format!("SQLite: {e}"))?;
+        // synchronous=NORMAL de propósito (A5): a durabilidade do progresso
+        // vem da ORDEM sync_data(arquivo) -> UPDATE(done), não do fsync do
+        // WAL. Com NORMAL, uma queda de energia pode perder o último UPDATE
+        // — direção segura (retomada rebaixa e baixa de novo o que o DB não
+        // provar). FULL fsyncaria o WAL a cada flush de progresso sem ganho
+        // de integridade: o perigo era o DB dizer done de bytes fora do
+        // disco, e isso a ordem acima + validação na retomada eliminam.
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;

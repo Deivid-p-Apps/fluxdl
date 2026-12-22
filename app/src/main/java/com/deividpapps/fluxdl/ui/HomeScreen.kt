@@ -4,7 +4,6 @@ import android.os.Environment
 import android.os.StatFs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -171,13 +170,20 @@ fun HomeScreen(
                         maxLines = 1
                     )
                 }
-                Spacer(Modifier.height(8.dp))
-                val graphHeight by animateDpAsState(
-                    targetValue = if (state.downloads.any { it.isActive }) 92.dp else 52.dp,
-                    animationSpec = tween(350),
-                    label = "speedGraphHeight"
-                )
-                DotSpeedGraph(state.totalSpeedHistory, height = graphHeight)
+                // Ocioso sem histórico: sem gráfico de pontinhos vazio
+                // ocupando o card; ele aparece quando há velocidade.
+                val showGraph = state.downloads.any { it.isActive } ||
+                    state.totalSpeedHistory.any { it > 0 }
+                AnimatedVisibility(
+                    visible = showGraph,
+                    enter = fadeIn(tween(220)) + expandVertically(tween(260)),
+                    exit = fadeOut(tween(150)) + shrinkVertically(tween(200))
+                ) {
+                    Column {
+                        Spacer(Modifier.height(8.dp))
+                        DotSpeedGraph(state.totalSpeedHistory, height = 92.dp)
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth()) {
                     StatCell(

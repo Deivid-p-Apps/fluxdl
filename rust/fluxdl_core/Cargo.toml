@@ -32,6 +32,9 @@ libc = "0.2"
 
 [dev-dependencies]
 sha2 = "0.11"
+# Testes de integração manipulam o DB direto (ex.: agregado zerado com
+# grade done) — mesma versão da dependência principal, nada novo no lock.
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.release]
 opt-level = "s"

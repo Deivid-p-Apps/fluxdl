@@ -1554,6 +1554,7 @@ enum IntegrityMode {
     ShortRangeUnknownTotal,
     StaleEofConfirmation,
     ShortRangeLearnedSupport,
+    Lying416KnownTotal,
     ChunkShortRangeCap,
     Chunked200WithinSegment,
 }
@@ -1765,6 +1766,44 @@ async fn start_integrity_server(data: Vec<u8>, mode: IntegrityMode) -> String {
                                 }
                             }
                         }
+                        IntegrityMode::Lying416KnownTotal => {
+                            // Total CONHECIDO (probe 200 com CL), faixa curta
+                            // 206 aprendida, e na continuação um 416
+                            // mentiroso declarando total == offset parcial.
+                            // Aceitar concluiria truncado ignorando o total
+                            // conhecido; o certo é erro recuperável e a
+                            // tentativa seguinte serve o restante.
+                            let count = {
+                                let mut c = counter.lock().unwrap();
+                                *c += 1;
+                                *c
+                            };
+                            match range {
+                                Some((start, _)) if count == 3 => {
+                                    status = "416 Range Not Satisfiable";
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes */{start}\r\n"
+                                    ));
+                                }
+                                Some((start, end)) if count > 1 => {
+                                    let capped = end.min(total - 1);
+                                    status = "206 Partial Content";
+                                    body = data[start..=capped].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {start}-{capped}/{total}\r\n"
+                                    ));
+                                }
+                                Some(_) => body = data.clone(),
+                                None => {
+                                    let capped = 99_999.min(total - 1);
+                                    status = "206 Partial Content";
+                                    body = data[..=capped].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes 0-{capped}/{total}\r\n"
+                                    ));
+                                }
+                            }
+                        }
                         IntegrityMode::ChunkShortRangeCap => match range {
                             // CDN que capa a faixa do segmento em 32 KiB:
                             // segmento de 256 KiB vem em 8 respostas 206.
@@ -1942,6 +1981,26 @@ async fn single_short_range_learns_support_and_continues() {
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
     assert_eq!(snap.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_lying_416_with_known_total_never_completes_truncated() {
+    // Total conhecido de 400_000, faixa curta até 100_000 e um 416
+    // declarando total == 100_000: aceitar como EOF concluiria truncado
+    // ignorando o total conhecido. Tem que ser erro recuperável, pedir o
+    // restante de novo e concluir exato.
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::Lying416KnownTotal).await;
+    let dir = test_dir("lying-416-known-total");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, data.len() as i64);
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
     assert_file_eq(&out, &data);
 }
 
@@ -2182,4 +2241,562 @@ async fn delete_vs_resume_hammer_never_resurrects_or_writes_after() {
         assert!(engine.get_download(&id).is_none(), "registro ressuscitou depois");
         engine.shutdown();
     }
+}
+
+// ---------- ciclo 3: retomada íntegra (A5) + If-Range (A4) ----------
+
+#[derive(Clone, Copy, PartialEq)]
+enum VersionMode {
+    /// Servidor correto: If-Range divergente -> 200 com a versão nova.
+    IfRangeHonored,
+    /// Servidor que ignora If-Range: 206 da versão nova com ETag novo.
+    IfRangeIgnored,
+    /// Só ETag fraco: If-Range tem que ser o Last-Modified.
+    WeakEtag,
+}
+
+struct VersionState {
+    v1: Vec<u8>,
+    v2: Vec<u8>,
+    current: u8,
+    flip_on_first_range_get: bool,
+    seen_if_range: Vec<String>,
+}
+
+async fn start_version_server(
+    state: Arc<Mutex<VersionState>>,
+    mode: VersionMode,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let lower = request.to_lowercase();
+                let is_head = lower.starts_with("head ");
+                let range = parse_range(&lower);
+                let if_range = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("if-range:"))
+                    .map(|v| v.trim().to_string());
+                let (status, body, etag, total) = {
+                    let mut st = state.lock().unwrap();
+                    if !is_head && range.is_some() {
+                        if let Some(v) = &if_range {
+                            st.seen_if_range.push(v.clone());
+                        }
+                        if st.flip_on_first_range_get && st.current == 1 {
+                            // A versão muda entre o probe e o chunk.
+                            st.current = 2;
+                        }
+                    }
+                    let data = if st.current == 1 { &st.v1 } else { &st.v2 };
+                    let total = data.len();
+                    let etag = match mode {
+                        VersionMode::WeakEtag => format!("W/\"v{}\"", st.current),
+                        _ => format!("\"v{}\"", st.current),
+                    };
+                    if is_head {
+                        ("200 OK", Vec::new(), etag, total)
+                    } else if let Some((start, end)) = range {
+                        let end = end.min(total.saturating_sub(1));
+                        match mode {
+                            VersionMode::IfRangeHonored
+                                if if_range
+                                    .as_deref()
+                                    .is_some_and(|v| v != etag.to_lowercase()) =>
+                            {
+                                // If-Range não bate: arquivo novo inteiro.
+                                ("200 OK", data.clone(), etag, total)
+                            }
+                            _ => (
+                                "206 Partial Content",
+                                data[start..=end].to_vec(),
+                                etag,
+                                total,
+                            ),
+                        }
+                    } else {
+                        ("200 OK", data.clone(), etag, total)
+                    }
+                };
+                let mut extra = format!("ETag: {etag}\r\nAccept-Ranges: bytes\r\n");
+                extra.push_str("Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n");
+                if status.starts_with("206") {
+                    if let Some((start, end)) = range {
+                        let end = end.min(total.saturating_sub(1));
+                        extra.push_str(&format!(
+                            "Content-Range: bytes {start}-{end}/{total}\r\n"
+                        ));
+                    }
+                }
+                let content_length = if is_head { total } else { body.len() };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\n{extra}Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                if !body.is_empty() {
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+fn version_state(v1: Vec<u8>, v2: Vec<u8>, flip: bool) -> Arc<Mutex<VersionState>> {
+    Arc::new(Mutex::new(VersionState {
+        v1,
+        v2,
+        current: 1,
+        flip_on_first_range_get: flip,
+        seen_if_range: Vec::new(),
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if_range_sent_and_change_mid_download_restarts_clean() {
+    // Probe vê v1; no primeiro GET de faixa o servidor já é v2 e responde
+    // 200 ao If-Range "v1" (semântica correta). O motor não pode misturar:
+    // reinicia limpo, re-sonda v2 e conclui a versão nova exata.
+    let v1 = pattern(700_000, 0);
+    let v2 = pattern(700_000, 100);
+    let state = version_state(v1, v2.clone(), true);
+    let url = start_version_server(state.clone(), VersionMode::IfRangeHonored).await;
+    let dir = test_dir("if-range-change");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &v2);
+    let seen = state.lock().unwrap().seen_if_range.clone();
+    assert!(
+        seen.iter().any(|v| v == "\"v1\""),
+        "If-Range da versão do probe não foi enviado: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|v| v == "\"v2\""),
+        "após o reinício, If-Range deveria ser o da versão nova: {seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn etag_divergent_206_never_mixes_versions() {
+    // Servidor ignora o If-Range e serve 206 da versão nova com ETag novo:
+    // a divergência tem que ser detectada antes de escrever, com reinício
+    // limpo e conclusão exata da versão nova.
+    let v1 = pattern(700_000, 0);
+    let v2 = pattern(700_000, 100);
+    let state = version_state(v1, v2.clone(), true);
+    let url = start_version_server(state.clone(), VersionMode::IfRangeIgnored).await;
+    let dir = test_dir("etag-divergent-206");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &v2);
+    let seen = state.lock().unwrap().seen_if_range.clone();
+    assert!(
+        seen.iter().any(|v| v == "\"v1\"") && seen.iter().any(|v| v == "\"v2\""),
+        "If-Range v1 e depois v2 esperados: {seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn weak_etag_uses_last_modified_as_if_range() {
+    // ETag fraco não pode ir no If-Range (RFC 9110 §13.1.5): o validador
+    // enviado tem que ser a data do Last-Modified.
+    let v1 = pattern(400_000, 0);
+    let state = version_state(v1.clone(), pattern(400_000, 100), false);
+    let url = start_version_server(state.clone(), VersionMode::WeakEtag).await;
+    let dir = test_dir("weak-etag-if-range");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &v1);
+    let seen = state.lock().unwrap().seen_if_range.clone();
+    assert!(!seen.is_empty(), "nenhum If-Range enviado");
+    assert!(
+        seen.iter()
+            .all(|v| v == "wed, 01 jan 2025 00:00:00 gmt"),
+        "If-Range deveria ser o Last-Modified, nunca o ETag fraco: {seen:?}"
+    );
+}
+
+/// Pausa um download segmentado com progresso real e espera o worker parar
+/// de escrever (downloaded estável), para o teste poder mexer no arquivo.
+async fn pause_with_progress(
+    engine: &Arc<CoreEngine>,
+    id: &str,
+) -> fluxdl_core::model::DownloadSnapshot {
+    let _ = wait_for(
+        engine,
+        id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 1_200_000,
+        15,
+    )
+    .await;
+    engine.pause_download(id).unwrap();
+    let paused = wait_for(engine, id, |s| s.status == "PAUSED", 15).await;
+    let mut stable = 0;
+    let mut last = paused.downloaded_bytes;
+    while stable < 3 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = engine.get_download(id).unwrap().downloaded_bytes;
+        if now == last {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = now;
+        }
+    }
+    paused
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_truncated_file_demotes_segments_and_completes_exact() {
+    // DB diz segmentos done além de 200_000, mas o arquivo foi truncado
+    // para 200_000 (crash/queda/apagamento parcial): a retomada rebaixa o
+    // que não tem lastro e baixa de novo. Sem a validação, os segmentos
+    // "done" eram pulados e o arquivo concluía com buracos de zeros.
+    let data = pattern(3_000_000, 0);
+    let state = slow_state(data.clone(), false);
+    let url = start_server(state).await;
+    let dir = test_dir("resume-truncated");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&out)
+        .unwrap()
+        .set_len(200_000)
+        .unwrap();
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_missing_file_redownloads_and_completes_exact() {
+    // Arquivo apagado com o DB afirmando progresso: nenhum done tem
+    // lastro, tudo é rebaixado e baixado de novo.
+    let data = pattern(3_000_000, 0);
+    let state = slow_state(data.clone(), false);
+    let url = start_server(state).await;
+    let dir = test_dir("resume-missing");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    std::fs::remove_file(&out).unwrap();
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_replaced_file_same_engine_redownloads_exact() {
+    // Arquivo substituído (outro inode, conteúdo lixo) com a MESMA engine
+    // viva: o Target cacheado apontava para o inode removido. Sem conferir
+    // dev+inode e reabrir, a escrita sumia do caminho e a validação
+    // aprovava done velho. Tem que reabrir, rebaixar e concluir exato.
+    let data = pattern(3_000_000, 0);
+    let state = slow_state(data.clone(), false);
+    let url = start_server(state).await;
+    let dir = test_dir("resume-replaced");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    std::fs::remove_file(&out).unwrap();
+    std::fs::write(&out, pattern(500_000, 200)).unwrap();
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_replaced_file_grade_done_aggregate_zero_restarts_exact() {
+    // Grade com done > 0 mas agregado downloaded_bytes = 0 (falha entre
+    // update_chunk_done e o agregado) + arquivo substituído por lixo do
+    // tamanho total: zerar grade/progresso tem que ser incondicional ao
+    // target_replaced. Condicionado ao agregado, a validação aprovava o
+    // done velho contra o lixo e concluía com os bytes errados.
+    let data = pattern(3_000_000, 0);
+    let state = slow_state(data.clone(), false);
+    let url = start_server(state).await;
+    let dir = test_dir("resume-replaced-agg-zero");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let grade_done: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(done_bytes),0) FROM chunks WHERE download_id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(grade_done > 0, "grade deveria ter done > 0");
+        conn.execute(
+            "UPDATE downloads SET downloaded_bytes=0 WHERE id=?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+    std::fs::remove_file(&out).unwrap();
+    std::fs::write(&out, pattern(data.len(), 200)).unwrap();
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_etag_changed_grade_done_aggregate_zero_restarts_exact() {
+    // Espelho do target_replaced: grade com done > 0 mas agregado
+    // downloaded_bytes = 0 + ETag trocado entre pausa e retomada. O reset
+    // por validador mudado tem que ser incondicional; condicionado ao
+    // agregado, a validação aprovava o done da v1 e o restante vinha da
+    // v2 — arquivo final misturando as duas versões.
+    let v1 = pattern(3_000_000, 0);
+    let v2 = pattern(3_000_000, 100);
+    let state = version_state(v1, v2.clone(), false);
+    let url = start_version_server(state.clone(), VersionMode::IfRangeHonored).await;
+    let dir = test_dir("resume-etag-changed-agg-zero");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let grade_done: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(done_bytes),0) FROM chunks WHERE download_id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(grade_done > 0, "grade deveria ter done > 0");
+        conn.execute(
+            "UPDATE downloads SET downloaded_bytes=0 WHERE id=?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+    // Servidor troca de versão enquanto está pausado.
+    state.lock().unwrap().current = 2;
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, v2.len() as i64);
+    assert_file_eq(&out, &v2);
+}
+
+/// Servidor em três fases para o resíduo grade×single: 0 = segmentado v1
+/// com total conhecido; 1 = probe Range com total `*` (cai no single)
+/// servindo v2; 2 = segmentado v2 com total conhecido. Sem validadores:
+/// nada além da limpeza da grade impede a mistura de versões.
+struct UnknownTotalPhase {
+    phase: usize,
+    v1: Vec<u8>,
+    v2: Vec<u8>,
+}
+
+async fn start_unknown_total_server(state: Arc<Mutex<UnknownTotalPhase>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = request.starts_with("head ");
+                let range = parse_range(&request);
+                let (phase, data) = {
+                    let st = state.lock().unwrap();
+                    (st.phase, if st.phase == 0 { st.v1.clone() } else { st.v2.clone() })
+                };
+                let total = data.len();
+                let mut status = "200 OK";
+                let mut extra = String::new();
+                let mut body: Vec<u8> = Vec::new();
+                if phase == 1 {
+                    // Total desconhecido: HEAD sem Content-Length/Accept-Ranges
+                    // força o probe GET 0-0, que responde 206 com total `*`.
+                    if !is_head {
+                        match range {
+                            Some((start, end)) if start < total => {
+                                let end = end.min(total - 1);
+                                status = "206 Partial Content";
+                                body = data[start..=end].to_vec();
+                                extra.push_str(&format!(
+                                    "Content-Range: bytes {start}-{end}/*\r\n"
+                                ));
+                            }
+                            Some(_) => {
+                                status = "416 Range Not Satisfiable";
+                                extra.push_str(&format!("Content-Range: bytes */{total}\r\n"));
+                            }
+                            None => body = data.clone(),
+                        }
+                    }
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                } else {
+                    extra.push_str("Accept-Ranges: bytes\r\n");
+                    if !is_head {
+                        match range {
+                            Some((start, end)) if start < total => {
+                                let end = end.min(total - 1);
+                                status = "206 Partial Content";
+                                body = data[start..=end].to_vec();
+                                extra.push_str(&format!(
+                                    "Content-Range: bytes {start}-{end}/{total}\r\n"
+                                ));
+                            }
+                            Some(_) => {
+                                status = "416 Range Not Satisfiable";
+                                extra.push_str(&format!("Content-Range: bytes */{total}\r\n"));
+                            }
+                            None => body = data.clone(),
+                        }
+                    }
+                    let declared = if is_head { total } else { body.len() };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\n{extra}Connection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_unknown_total_clears_grid_no_version_mix() {
+    // Segmentado v1 pausa com grade; retomada com probe total `*` cai no
+    // single servindo v2 e sobrescreve a partir do agregado; pausa de
+    // novo; retomada segmentada v2. Se a grade v1 sobrevivesse ao single,
+    // ela seria validada pelo tamanho e os segmentos "done" (bytes v1)
+    // seriam pulados — arquivo final misturando v1+v2.
+    let v1 = pattern(3_000_000, 0);
+    let v2 = pattern(3_000_000, 100);
+    let state = Arc::new(Mutex::new(UnknownTotalPhase {
+        phase: 0,
+        v1,
+        v2: v2.clone(),
+    }));
+    let url = start_unknown_total_server(state.clone()).await;
+    let dir = test_dir("single-unknown-total-grid");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 2, None, 1_000_000), None)
+        .unwrap();
+    let _ = pause_with_progress(&engine, &id).await;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let grade: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE download_id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(grade > 0, "segmentado deveria ter grade persistida");
+    }
+    // Fase single total `*` servindo v2: sobrescreve e pausa no meio.
+    state.lock().unwrap().phase = 1;
+    engine.resume_download(&id, None).unwrap();
+    let _ = wait_for(
+        &engine,
+        &id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 1_700_000,
+        15,
+    )
+    .await;
+    let _ = pause_with_progress(&engine, &id).await;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let grade: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE download_id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grade, 0, "execução single tem que limpar a grade");
+        let segments_total: i64 = conn
+            .query_row(
+                "SELECT segments_total FROM downloads WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(segments_total, 0, "single não tem segmentos");
+    }
+    // Fase segmentada v2: sem grade velha, reparticiona e conclui exato.
+    state.lock().unwrap().phase = 2;
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 40).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_eq!(done.downloaded_bytes, v2.len() as i64);
+    assert_file_eq(&out, &v2);
 }

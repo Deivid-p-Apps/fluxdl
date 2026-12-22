@@ -362,7 +362,9 @@ fun FluxAppRoute(
                     }
                 },
                 floatingActionButton = {
-                    if (screen is Screen.Home) {
+                    // Sem downloads, o estado vazio já tem o botão principal;
+                    // FAB junto duplicava "Novo download" na mesma tela.
+                    if (screen is Screen.Home && state.downloads.isNotEmpty()) {
                         ExtendedFloatingActionButton(
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,

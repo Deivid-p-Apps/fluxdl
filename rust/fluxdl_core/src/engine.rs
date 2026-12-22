@@ -3,8 +3,8 @@
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, LAST_MODIFIED,
-    LOCATION, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE,
+    LAST_MODIFIED, LOCATION, RANGE,
 };
 use reqwest::{Client, Method, Proxy};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ use crate::model::{
     ProbeOutcome, ProbeResult,
 };
 use crate::ratelimit::{wait_cancelled, RateLimiter};
-use crate::target::Target;
+use crate::target::{SyncOutcome, Target};
 
 /// Destino das fotografias de progresso (adaptado pela ponte UniFFI / testes).
 pub trait ProgressSink: Send + Sync {
@@ -37,6 +37,30 @@ struct Limits {
     global_bps: i64,
     proxy: Option<String>,
 }
+
+/// Validador da versão que o probe confirmou, para as requisições Range
+/// (A4): `if_range` é o valor do header If-Range (ETag forte, ou
+/// Last-Modified quando não há ETag forte — RFC 9110 §13.1.5 proíbe ETag
+/// fraco no If-Range); `etag` é o ETag esperado, para detectar servidor
+/// que ignora o If-Range e responde 206 de outra versão.
+#[derive(Clone, Default)]
+struct RangeValidator {
+    if_range: Option<String>,
+    etag: Option<String>,
+}
+
+/// Erro sentinela: a versão no servidor mudou no meio do download
+/// (200 em resposta a If-Range, ou ETag divergente num 206). O
+/// run_download reinicia limpo (re-probe + do zero), com teto de
+/// reinícios — nunca mistura bytes de duas versões.
+const VERSION_CHANGED: &str = "VERSION_CHANGED";
+
+/// Teto de frequência do fdatasync que autoriza persistir progresso (A5):
+/// no máximo ~4 syncs/s por arquivo, qualquer que seja o número de
+/// conexões. Entre syncs o progresso vive só em memória; queda de energia
+/// perde no máximo o que foi baixado nesse intervalo (rebaixado na
+/// retomada), nunca corrompe.
+const PROGRESS_SYNC_INTERVAL: Duration = Duration::from_millis(250);
 
 struct ChunkState {
     idx: i32,
@@ -71,6 +95,15 @@ struct TaskCtl {
     meter: Mutex<(Instant, i64, f64)>,
     chunks: Mutex<Option<Arc<Vec<Arc<ChunkState>>>>>,
     target: Mutex<Option<Arc<Target>>>,
+    /// Último reinício por VERSION_CHANGED roda sem If-Range: servidor que
+    /// responde 200 a Range+If-Range sem ter mudado (ignora os dois) cai
+    /// no fallback single em vez de falhar. Limpo a cada claim (clear_cancel).
+    suppress_if_range: AtomicBool,
+    /// Destino por caminho foi apagado/substituído e reaberto: o progresso
+    /// persistido não tem lastro no arquivo novo (nem a parte dentro do
+    /// tamanho dele — pode ser lixo de outro arquivo). O próximo
+    /// run_inner consome a marca e recomeça do zero.
+    target_replaced: AtomicBool,
 }
 
 impl TaskCtl {
@@ -87,6 +120,8 @@ impl TaskCtl {
             meter: Mutex::new((Instant::now(), downloaded, 0.0)),
             chunks: Mutex::new(None),
             target: Mutex::new(None),
+            suppress_if_range: AtomicBool::new(false),
+            target_replaced: AtomicBool::new(false),
         }
     }
 
@@ -98,6 +133,7 @@ impl TaskCtl {
 
     fn clear_cancel(&self) {
         self.cancel.store(false, Ordering::Relaxed);
+        self.suppress_if_range.store(false, Ordering::Relaxed);
     }
 
     fn cancelled(&self) -> bool {
@@ -366,6 +402,81 @@ impl CoreEngine {
         self.emit_force(id);
     }
 
+    /// Persiste o done de um segmento SOMENTE depois de sincronizar o
+    /// arquivo (A5): o DB nunca afirma done de bytes que uma queda de
+    /// energia apagaria. O snapshot (done/downloaded) é capturado ANTES do
+    /// sync — ler depois incluiria bytes escritos por outros workers
+    /// durante o sync, que ele não cobriu — e só esse snapshot é
+    /// persistido, e só se o sync confirmou: sync falhando ou barrado
+    /// pelo teto de frequência não autoriza persistir progresso novo
+    /// (direção segura; o próximo flush persiste). Com `force` (segmento
+    /// concluído) o teto é menor, para uma rajada de segmentos terminando
+    /// juntos não virar um fdatasync por segmento; o fechamento de
+    /// verdade (pausa/conclusão) sincroniza sem teto nos seus caminhos.
+    fn persist_chunk_progress(
+        &self,
+        id: &str,
+        ctl: &TaskCtl,
+        target: &Target,
+        chunk: &ChunkState,
+        force: bool,
+    ) {
+        let done_snapshot = chunk.done.load(Ordering::Relaxed);
+        let downloaded_snapshot = ctl.downloaded.load(Ordering::Relaxed);
+        let interval = if force {
+            Duration::from_millis(50)
+        } else {
+            PROGRESS_SYNC_INTERVAL
+        };
+        if target.sync_throttled(interval) != SyncOutcome::Synced {
+            return;
+        }
+        let _ = self.db.update_chunk_done(id, chunk.idx, done_snapshot);
+        let _ = self.db.set_fields(
+            id,
+            None,
+            None,
+            Some(downloaded_snapshot),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Mesmo contrato para o modo single: downloaded_bytes só avança no DB
+    /// atrás de um sync_data confirmado. O chamador passa o snapshot de
+    /// antes da chamada; com `force` (fechamento no total) o sync é sem
+    /// teto, mas falha de sync continua não autorizando persistir.
+    fn persist_single_progress(&self, id: &str, target: &Target, downloaded: i64, force: bool) {
+        let synced = if force {
+            target.sync()
+        } else {
+            target.sync_throttled(PROGRESS_SYNC_INTERVAL) == SyncOutcome::Synced
+        };
+        if !synced {
+            return;
+        }
+        let _ = self.db.set_fields(
+            id,
+            None,
+            None,
+            Some(downloaded),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
     // ---------- fila / agendador ----------
 
     async fn tick(&self) {
@@ -407,7 +518,12 @@ impl CoreEngine {
             // um download antigo): não claimar, continua na fila. Só checa
             // a possibilidade aqui; abrir o caminho vem depois do claim,
             // para um candidato obsoleto (delete venceu) não recriar arquivo.
-            let has_target = self.pending_targets.lock().unwrap().contains_key(&row.id)
+            let has_target = self
+                .pending_targets
+                .lock()
+                .unwrap()
+                .get(&row.id)
+                .is_some_and(|t| !t.is_stale_path())
                 || row.output_path.is_some();
             if !has_target {
                 continue;
@@ -472,7 +588,20 @@ impl CoreEngine {
 
     fn target_for_row(&self, id: &str, row: &DownloadRow) -> Option<Arc<Target>> {
         if let Some(t) = self.pending_targets.lock().unwrap().get(id).cloned() {
-            return Some(t);
+            if !t.is_stale_path() {
+                return Some(t);
+            }
+            // Arquivo apagado/substituído no mesmo processo: o cache aponta
+            // para o inode removido — escrever nele some do caminho e o
+            // len() aprovaria done velho. Descarta e reabre o caminho, e
+            // marca o ctl: o progresso persistido inteiro perde o lastro
+            // (arquivo novo pode ter lixo dentro do tamanho "provado"),
+            // então o próximo run_inner recomeça do zero. Sem caminho
+            // (fd SAF) não há o que reabrir.
+            self.pending_targets.lock().unwrap().remove(id);
+            if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+                ctl.target_replaced.store(true, Ordering::Relaxed);
+            }
         }
         if let Some(path) = &row.output_path {
             if let Ok(t) = Target::open_path(std::path::Path::new(path)) {
@@ -578,12 +707,24 @@ impl CoreEngine {
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
             ctl.request_cancel();
-            // Grava o progresso já alcançado (o worker confirma ao sair).
+            // Grava o progresso já alcançado (o worker confirma ao sair),
+            // mas só o snapshot de ANTES do sync_data e só se ele confirmou
+            // (A5): downloaded persistido nunca passa dos bytes duráveis.
+            // Sem target conhecido não há sync que autorize: não persiste
+            // (o worker persiste o dele ao sair).
             let dl = ctl.downloaded.load(Ordering::Relaxed);
             if dl > row.downloaded_bytes {
-                let _ = self.db.set_fields(
-                    id, None, None, Some(dl), None, None, None, None, None, None, None, None,
-                );
+                let synced = ctl
+                    .target
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .is_some_and(|target| !target.is_stale_path() && target.sync());
+                if synced {
+                    let _ = self.db.set_fields(
+                        id, None, None, Some(dl), None, None, None, None, None, None, None, None,
+                    );
+                }
             }
         }
         // Transição condicional (B1): pausa só grava sobre estados vivos.
@@ -958,7 +1099,63 @@ impl CoreEngine {
         // inclusive panic com unwind dentro do run_inner.
         let engine = self.clone();
         let _stop_guard = WorkerStopGuard::new(ctl.clone(), move || engine.spawn_tick());
-        let result = self.run_inner(&id, &ctl).await;
+        // Versão mudou no meio do download (A4): reinicia limpo — zera
+        // grade/progresso/validadores e o run_inner re-sonda e baixa a
+        // versão nova do zero, em vez de misturar bytes. Teto de 2
+        // reinícios: o 1º adota o validador novo no re-probe; o 2º roda sem
+        // If-Range (servidor que responde 200 a Range+If-Range sem ter
+        // mudado cai no fallback single). Mudança repetida vira FAILED
+        // limpo, nunca loop infinito nem arquivo misturado.
+        let mut restarts = 0u32;
+        let result = loop {
+            match self.run_inner(&id, &ctl).await {
+                Err(e)
+                    if e.starts_with(VERSION_CHANGED)
+                        && !ctl.cancelled()
+                        && restarts < 2 =>
+                {
+                    restarts += 1;
+                    let _ = self.db.replace_chunks(&id, &[]);
+                    *ctl.chunks.lock().unwrap() = None;
+                    ctl.downloaded.store(0, Ordering::Relaxed);
+                    if let Some(target) = ctl.target.lock().unwrap().clone() {
+                        let _ = target.set_len(0);
+                    }
+                    let _ = self.db.set_fields(
+                        &id,
+                        None,
+                        Some(-1),
+                        Some(0),
+                        None,
+                        Some(None),
+                        Some(None),
+                        None,
+                        Some(Some(
+                            "arquivo mudou no servidor: recomeçando do zero".to_string(),
+                        )),
+                        None,
+                        Some(0),
+                        None,
+                    );
+                    if restarts == 2 {
+                        ctl.suppress_if_range.store(true, Ordering::Relaxed);
+                    }
+                    self.db.log(
+                        &id,
+                        "versão mudou durante o download (If-Range/ETag): reiniciando limpo",
+                    );
+                    self.emit_force(&id);
+                }
+                Err(e) if e.starts_with(VERSION_CHANGED) => {
+                    break Err(
+                        "arquivo mudou no servidor repetidamente durante o download; \
+                         tente de novo"
+                            .to_string(),
+                    );
+                }
+                other => break other,
+            }
+        };
         if let Err(msg) = result {
             if !ctl.cancelled() {
                 // FAILED condicional: não sobrescreve PAUSED/CANCELLED que
@@ -992,14 +1189,20 @@ impl CoreEngine {
         if ctl.cancelled() || row.status != st::DOWNLOADING {
             return Ok(());
         }
-        let target = {
-            let t = ctl.target.lock().unwrap().clone();
-            match t {
-                Some(t) => t,
-                None => self
-                    .target_for_row(id, &row)
-                    .ok_or("destino indisponível (aguardando o fd do Android)")?,
-            }
+        // Destino resolvido de novo a cada execução (não só no claim):
+        // arquivo apagado/substituído entre execuções — ou entre o claim
+        // e o nascimento do worker — invalida o cache por caminho, que é
+        // reaberto aqui e nos caches (pending_targets + ctl.target).
+        // Fallback: fd SAF que só existe no ctl e não está obsoleto.
+        let target = match self.target_for_row(id, &row) {
+            Some(t) => t,
+            None => ctl
+                .target
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|t| !t.is_stale_path())
+                .ok_or("destino indisponível (aguardando o fd do Android)")?,
         };
         *ctl.target.lock().unwrap() = Some(target.clone());
         let headers: HashMap<String, String> =
@@ -1042,46 +1245,194 @@ impl CoreEngine {
             probe.final_url.clone()
         };
         let mut downloaded = row.downloaded_bytes.max(0);
-        let changed = validator_changed(&row, &probe);
-        if downloaded > 0 && changed {
+        if ctl.target_replaced.swap(false, Ordering::Relaxed) {
+            // Destino apagado/substituído e reaberto (claim/run_inner):
+            // nenhum byte do arquivo atual é provado pelo progresso
+            // persistido — recomeça do zero em vez de validar done velho
+            // contra o tamanho de um arquivo estranho. Incondicional: a
+            // grade pode ter done > 0 com o agregado zerado (falha entre
+            // update_chunk_done e o agregado), e o arquivo estranho pode
+            // ter lixo dentro do tamanho que a grade "provaria".
             self.db.replace_chunks(id, &[])?;
             downloaded = 0;
-            target.set_len(0)?;
-            self.db.log(id, "remoto mudou (ETag/tamanho): recomeçando do zero");
-        }
-        if downloaded > 0 && !probe.supports_ranges {
-            self.db.replace_chunks(id, &[])?;
-            downloaded = 0;
-            target.set_len(0)?;
-            let msg = "servidor sem suporte a Range: retomada impossível, recomeçando";
             self.db.set_fields(
-                id, None, None, None, None, None, None, None, Some(Some(msg.to_string())), None,
-                Some(0), None,
+                id,
+                None,
+                None,
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(0),
+                None,
             )?;
-            self.db.log(id, msg);
+            target.set_len(0)?;
+            self.db
+                .log(id, "arquivo de destino foi apagado/substituído: recomeçando do zero");
+        }
+        // Incondicional, como target_replaced acima: a grade pode ter
+        // done > 0 com o agregado zerado (falha entre update_chunk_done
+        // e o agregado). Condicionar o reset a downloaded > 0 validaria
+        // done da versão antiga contra o arquivo novo e misturaria
+        // versões (changed) ou retomaria sem Range sobre bytes velhos.
+        let had_progress =
+            downloaded > 0 || !self.db.load_chunks(id).unwrap_or_default().is_empty();
+        let changed = validator_changed(&row, &probe);
+        if changed {
+            self.db.replace_chunks(id, &[])?;
+            downloaded = 0;
+            // Consistência com a grade limpa: nenhum segmento ativo.
+            self.db.set_fields(
+                id, None, None, None, None, None, None, None, None, None, Some(0), None,
+            )?;
+            target.set_len(0)?;
+            if had_progress {
+                self.db.log(id, "remoto mudou (ETag/tamanho): recomeçando do zero");
+            }
+        }
+        if !probe.supports_ranges {
+            self.db.replace_chunks(id, &[])?;
+            downloaded = 0;
+            target.set_len(0)?;
+            if had_progress {
+                let msg = "servidor sem suporte a Range: retomada impossível, recomeçando";
+                self.db.set_fields(
+                    id, None, None, None, None, None, None, None,
+                    Some(Some(msg.to_string())), None, Some(0), None,
+                )?;
+                self.db.log(id, msg);
+            }
+        }
+        // Retomada íntegra (A5): o estado persistido só vale com lastro no
+        // arquivo real. done de segmento além do tamanho em disco (arquivo
+        // truncado, apagado, ou bytes que a queda de energia não gravou) é
+        // rebaixado e baixado de novo; downloaded é recalculado do que é
+        // provado. O custo é um metadata (len via target, vale para SAF/fd)
+        // — ler o arquivo inteiro para caçar buracos de zeros custaria o
+        // download todo e não distinguiria zero legítimo; quem fecha essa
+        // porta é o sync_data antes de persistir done (persist_*_progress)
+        // e o SHA-256 final quando configurado.
+        let file_len = target.len().max(0);
+        if probe.supports_ranges && probe.total_bytes > 0 {
+            let persisted = self.db.load_chunks(id).unwrap_or_default();
+            if persisted.is_empty() {
+                if downloaded > 0 {
+                    // downloaded sem grade de segmentos não tem lastro:
+                    // o segmentado reparticionaria do zero de qualquer jeito.
+                    self.db.log(
+                        id,
+                        "retomada sem grade de segmentos: progresso descartado",
+                    );
+                    downloaded = 0;
+                }
+            } else {
+                match validate_resume_chunks(&persisted, probe.total_bytes, file_len) {
+                    Some((proven, sum, demoted)) => {
+                        if demoted || sum != downloaded {
+                            self.db.replace_chunks(id, &proven)?;
+                            if demoted {
+                                self.db.log(
+                                    id,
+                                    &format!(
+                                        "arquivo em disco tem {file_len} bytes: \
+                                         segmentos sem lastro rebaixados na retomada"
+                                    ),
+                                );
+                            }
+                        }
+                        downloaded = sum;
+                    }
+                    None => {
+                        // Grade inconsistente (buraco/sobreposição/fora do
+                        // total): nenhum done dela é confiável.
+                        self.db.replace_chunks(id, &[])?;
+                        downloaded = 0;
+                        self.db
+                            .log(id, "grade de segmentos inconsistente: recomeçando");
+                    }
+                }
+            }
+        } else {
+            // Execução single (sem Range ou total desconhecido, ex. probe
+            // 206 com Content-Range bytes 0-0/*): single não usa grade, e a grade
+            // persistida de uma execução segmentada anterior NÃO pode
+            // sobreviver. O single sobrescreve bytes a partir do agregado;
+            // se pausar e a retomada seguinte voltar a ser segmentada, a
+            // grade velha seria validada pelo tamanho e os segmentos
+            // "done" misturariam as duas versões. Limpar sempre.
+            self.db.replace_chunks(id, &[])?;
+            *ctl.chunks.lock().unwrap() = None;
+            if downloaded > 0 {
+                let proven = proven_single_downloaded(downloaded, file_len, probe.total_bytes);
+                if proven < downloaded {
+                    self.db.log(
+                        id,
+                        &format!(
+                            "arquivo em disco tem {file_len} bytes: retomada rebaixada \
+                             de {downloaded} para {proven}"
+                        ),
+                    );
+                    downloaded = proven;
+                }
+            }
         }
         ctl.downloaded.store(downloaded, Ordering::Relaxed);
+        // Mudança detectada: o validador é só o do probe. Reter o ETag/
+        // Last-Modified velho quando o probe não traz um faria o If-Range
+        // da execução nova apontar para a versão anterior.
+        let etag = if changed {
+            probe.etag.clone()
+        } else {
+            probe.etag.clone().or_else(|| row.etag.clone())
+        };
+        let last_modified = if changed {
+            probe.last_modified.clone()
+        } else {
+            probe
+                .last_modified
+                .clone()
+                .or_else(|| row.last_modified.clone())
+        };
         self.db.set_fields(
             id,
             None,
             Some(probe.total_bytes),
             Some(downloaded),
             Some(probe.supports_ranges),
-            Some(probe.etag.clone().or_else(|| row.etag.clone())),
-            Some(probe.last_modified.clone().or_else(|| row.last_modified.clone()),),
+            Some(etag.clone()),
+            Some(last_modified.clone()),
             None,
-            if downloaded > 0 && changed {
+            if had_progress && changed {
                 Some(Some("arquivo do servidor mudou: recomeçado".to_string()))
             } else {
                 None
             },
             None,
-            None,
+            // Single não tem segmentos: grade limpa acima, total zerado.
+            if probe.supports_ranges && probe.total_bytes > 0 {
+                None
+            } else {
+                Some(0)
+            },
             None,
         )?;
         row.total_bytes = probe.total_bytes;
         row.downloaded_bytes = downloaded;
         row.supports_ranges = probe.supports_ranges;
+        row.etag = etag;
+        row.last_modified = last_modified;
+        // Validador para If-Range/ETag nas requisições Range (A4).
+        let validator = RangeValidator {
+            if_range: if ctl.suppress_if_range.load(Ordering::Relaxed) {
+                None
+            } else {
+                if_range_value(row.etag.as_deref(), row.last_modified.as_deref())
+            },
+            etag: row.etag.clone(),
+        };
 
         // Espaço livre antes de escrever qualquer byte.
         if probe.total_bytes > downloaded && probe.total_bytes > 0 {
@@ -1183,6 +1534,7 @@ impl CoreEngine {
                     &row,
                     probe.total_bytes,
                     &final_url,
+                    &validator,
                 )
                 .await
             {
@@ -1207,6 +1559,7 @@ impl CoreEngine {
                     row.downloaded_bytes = 0;
                     self.download_single(
                         id, ctl, &client, &header_map, &target, &per_item, &row, &final_url,
+                        &validator,
                     )
                     .await?;
                 }
@@ -1214,15 +1567,36 @@ impl CoreEngine {
             }
         } else {
             self.download_single(
-                id, ctl, &client, &header_map, &target, &per_item, &row, &final_url,
+                id, ctl, &client, &header_map, &target, &per_item, &row, &final_url, &validator,
             )
             .await?;
         }
 
         if ctl.cancel.load(Ordering::Relaxed) {
-            // Pausa/cancelamento já gravaram o estado definitivo.
+            // Pausa/cancelamento já gravaram o estado definitivo. Snapshot
+            // ANTES do sync e persistência só se ele confirmou (A5): o que
+            // o DB afirmar como baixado tem que estar durável no disco.
+            // Sync falhando, o DB fica com o progresso anterior (seguro:
+            // a retomada rebaixa o que não tiver lastro).
+            let chunk_snapshot: Vec<(i32, i64)> = ctl
+                .chunks
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|states| {
+                    states
+                        .iter()
+                        .map(|s| (s.idx, s.done.load(Ordering::Relaxed)))
+                        .collect()
+                })
+                .unwrap_or_default();
             let dl = ctl.downloaded.load(Ordering::Relaxed);
-            let _ = self.db.set_fields(id, None, None, Some(dl), None, None, None, None, None, None, None, None,);
+            if target.sync() {
+                for (idx, done) in chunk_snapshot {
+                    let _ = self.db.update_chunk_done(id, idx, done);
+                }
+                let _ = self.db.set_fields(id, None, None, Some(dl), None, None, None, None, None, None, None, None,);
+            }
             self.emit_force(id);
             return Ok(());
         }
@@ -1265,7 +1639,11 @@ impl CoreEngine {
         if ctl.cancelled() {
             return Ok(());
         }
-        target.sync();
+        // Fechamento: sync sem teto antes do COMPLETED. Falha aqui não
+        // derruba um download já conferido (provider SAF pode recusar
+        // fdatasync); os bytes estão no arquivo visível, só a durabilidade
+        // contra queda de energia fica por conta do sistema.
+        let _ = target.sync();
         let total = if probe.total_bytes > 0 {
             probe.total_bytes
         } else {
@@ -1303,24 +1681,23 @@ impl CoreEngine {
         row: &DownloadRow,
         total: i64,
         final_url: &str,
+        validator: &RangeValidator,
     ) -> Result<(), String> {
-        // Grade de segmentos reutilizada na retomada; refeita se mudou o arquivo.
-        let mut chunks = if row.downloaded_bytes > 0 {
-            self.db.load_chunks(id).unwrap_or_default()
-        } else {
-            Vec::new()
+        // Grade de segmentos reutilizada na retomada (já validada contra o
+        // arquivo em disco no run_inner, A5); refeita se ausente/inconsistente.
+        let persisted = self.db.load_chunks(id).unwrap_or_default();
+        let chunks = match validate_resume_chunks(&persisted, total, target.len().max(0)) {
+            Some((proven, _, _)) => proven,
+            None => {
+                let fresh = partition(total, row.connections);
+                self.db.replace_chunks(id, &fresh)?;
+                self.db.set_fields(
+                    id, None, None, None, None, None, None, None, None, None,
+                    Some(fresh.len() as i32), None,
+                )?;
+                fresh
+            }
         };
-        let valid = !chunks.is_empty()
-            && chunks.first().map(|c| c.start_bytes) == Some(0)
-            && chunks.last().map(|c| c.end_bytes) == Some(total - 1);
-        if !valid {
-            chunks = partition(total, row.connections);
-            self.db.replace_chunks(id, &chunks)?;
-            self.db.set_fields(
-                id, None, None, None, None, None, None, None, None, None,
-                Some(chunks.len() as i32), None,
-            )?;
-        }
         let states: Arc<Vec<Arc<ChunkState>>> = Arc::new(
             chunks
                 .into_iter()
@@ -1351,11 +1728,13 @@ impl CoreEngine {
             let first_error = first_error.clone();
             let id_owned = id.to_string();
             let url_owned = final_url.to_string();
+            let validator = validator.clone();
             handles.push(tokio::spawn(async move {
                 me.worker_loop(
                     &id_owned, &ctl, &client, &headers, &target, &per_item, &states, &first_error,
                     total,
                     &url_owned,
+                    &validator,
                 )
                 .await;
             }));
@@ -1390,6 +1769,7 @@ impl CoreEngine {
         first_error: &Arc<Mutex<Option<String>>>,
         total: i64,
         final_url: &str,
+        validator: &RangeValidator,
     ) {
         loop {
             if ctl.cancel.load(Ordering::Relaxed) {
@@ -1431,7 +1811,10 @@ impl CoreEngine {
             };
             ctl.active_conns.fetch_add(1, Ordering::Relaxed);
             let res = self
-                .download_chunk(id, ctl, client, headers, target, per_item, &chunk, total, final_url,)
+                .download_chunk(
+                    id, ctl, client, headers, target, per_item, &chunk, total, final_url,
+                    validator,
+                )
                 .await;
             ctl.active_conns.fetch_sub(1, Ordering::Relaxed);
             *chunk.running.lock().unwrap() = false;
@@ -1458,6 +1841,7 @@ impl CoreEngine {
         chunk: &ChunkState,
         total: i64,
         final_url: &str,
+        validator: &RangeValidator,
     ) -> Result<(), String> {
         let mut attempt: u32 = 0;
         loop {
@@ -1471,6 +1855,7 @@ impl CoreEngine {
             let result = self
                 .download_chunk_once(
                     id, ctl, client, headers, target, per_item, chunk, done, total, final_url,
+                    validator,
                 )
                 .await;
             // Progresso na tentativa não gasta attempt: CDN que capa a faixa
@@ -1494,7 +1879,7 @@ impl CoreEngine {
                     attempt += 1;
                 }
                 Err(e) => {
-                    if e.starts_with("RANGE_IGNORED") {
+                    if e.starts_with("RANGE_IGNORED") || e.starts_with(VERSION_CHANGED) {
                         return Err(e);
                     }
                     if is_fatal_http(&e) {
@@ -1536,16 +1921,50 @@ impl CoreEngine {
         done_at_start: i64,
         total: i64,
         final_url: &str,
+        validator: &RangeValidator,
     ) -> Result<(), String> {
         let from = chunk.start + done_at_start;
         let range_value = format!("bytes={from}-{}", chunk.end);
         // Envio cancelável: pause/cancel/delete não esperam connect/read
-        // timeout para o worker parar (slot/ack do B2/B3).
+        // timeout para o worker parar (slot/ack do B2/B3). If-Range (A4):
+        // se a versão mudou desde o probe, o servidor deve responder 200
+        // com o arquivo novo inteiro em vez da faixa — detectado abaixo
+        // antes de escrever qualquer byte.
         let resp = tokio::select! {
             _ = ctl.wait_cancelled() => return Ok(()),
-            resp = send_following(client, Method::GET, final_url, headers, Some(&range_value)) => resp?,
+            resp = send_following(
+                client,
+                Method::GET,
+                final_url,
+                headers,
+                Some(&range_value),
+                validator.if_range.as_deref(),
+            ) => resp?,
         };
+        let resp_etag = header_str(resp.headers(), ETAG.as_str());
+        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            && etag_diverges(validator.etag.as_deref(), resp_etag.as_deref())
+        {
+            // Servidor ignorou o If-Range e serviu faixa de outra versão:
+            // escrever misturaria as duas no mesmo arquivo.
+            return Err(format!(
+                "{VERSION_CHANGED}: ETag divergente em 206 (esperado {:?}, veio {:?})",
+                validator.etag, resp_etag
+            ));
+        }
         if resp.status() == reqwest::StatusCode::OK {
+            if validator.if_range.is_some()
+                && !etag_same_opaque(validator.etag.as_deref(), resp_etag.as_deref())
+            {
+                // 200 em resposta a Range+If-Range sem ETag igual provando
+                // ser a mesma versão = a versão mudou (RFC 9110 §13.1.5).
+                // Reinício limpo no run_download, nunca mistura. ETag igual
+                // prova mesma versão: aí é só Range ignorado (lógica abaixo).
+                return Err(format!(
+                    "{VERSION_CHANGED}: 200 em resposta a If-Range (ETag da resposta: {:?})",
+                    resp_etag
+                ));
+            }
             // Servidor respondeu 200 ao Range: o corpo é o arquivo desde o
             // byte 0. Só serve como segmento se este for o primeiro segmento
             // e nada dele tiver sido baixado; em qualquer outro caso é Range
@@ -1590,42 +2009,18 @@ impl CoreEngine {
                     since_flush += n;
                     if since_flush >= 256 * 1024 {
                         since_flush = 0;
-                        let _ = self.db.update_chunk_done(
-                            id,
-                            chunk.idx,
-                            chunk.done.load(Ordering::Relaxed),
-                        );
-                        let _ = self.db.set_fields(
-                            id,
-                            None,
-                            None,
-                            Some(ctl.downloaded.load(Ordering::Relaxed)),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        );
+                        self.persist_chunk_progress(id, ctl, target, chunk, false);
                         self.emit_throttled(ctl, id);
                     }
                 }
                 if bytes.len() > writable {
-                    let _ = self.db.update_chunk_done(
-                        id,
-                        chunk.idx,
-                        chunk.done.load(Ordering::Relaxed),
-                    );
+                    // Fallback single zera grade e destino: persistir o done
+                    // parcial aqui não teria uso (e sem sync, seria mentira).
                     return Err("RANGE_IGNORED".to_string());
                 }
             }
-            let _ =
-                self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))
-;
-                return Ok(
-());
+            self.persist_chunk_progress(id, ctl, target, chunk, chunk.is_done());
+            return Ok(());
         }
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(format!("HTTP {}", resp.status().as_u16()));
@@ -1666,15 +2061,11 @@ impl CoreEngine {
             since_flush += n;
             if since_flush >= 256 * 1024 {
                 since_flush = 0;
-                let _ = self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed));
-                let _ = self.db.set_fields(
-                    id, None, None, Some(ctl.downloaded.load(Ordering::Relaxed)), None, None, None,
-                    None, None, None, None, None,
-                );
+                self.persist_chunk_progress(id, ctl, target, chunk, false);
                 self.emit_throttled(ctl, id);
             }
         }
-        let _ = self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed));
+        self.persist_chunk_progress(id, ctl, target, chunk, chunk.is_done());
         Ok(())
     }
 
@@ -1689,7 +2080,22 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         row: &DownloadRow,
         final_url: &str,
+        validator: &RangeValidator,
     ) -> Result<(), String> {
+        // Retomada já completa (A5): downloaded provado == total conhecido
+        // e o arquivo em disco cobre o total — nada a pedir (um Range
+        // bytes=total- só renderia 416). Se o disco não cobre, rebaixa
+        // para o tamanho real e continua daí.
+        if let Some(total) = (row.total_bytes > 0).then_some(row.total_bytes) {
+            if ctl.downloaded.load(Ordering::Relaxed) >= total {
+                if target.len() >= total {
+                    ctl.downloaded.store(total, Ordering::Relaxed);
+                    return Ok(());
+                }
+                ctl.downloaded
+                    .store(target.len().max(0).min(total), Ordering::Relaxed);
+            }
+        }
         let mut attempt: u32 = 0;
         // Suporte a Range pode ser aprendido no caminho: probe sem suporte,
         // mas download respondendo 206 curto, passa a continuar por Range.
@@ -1697,8 +2103,8 @@ impl CoreEngine {
         // Total pode ser aprendido do Content-Range quando o probe não sabia.
         let mut known_total: Option<i64> = (row.total_bytes > 0).then_some(row.total_bytes);
         // Verdadeiro quando a próxima requisição é a continuação de uma faixa
-        // curta com total desconhecido: aí, e só aí, um 416 confirmando
-        // offset == total é a prova de EOF (não erro fatal). Qualquer
+        // curta com total desconhecido: um 416 errado nesse contexto é erro
+        // recuperável (não fatal), e o 416 certo confirma o EOF. Qualquer
         // resposta recebida que não seja esse 416 limpa a marca (erro de
         // envio sem resposta preserva): sem isso, uma faixa maior truncada
         // no meio deixava a marca obsoleta e um 416 posterior com total ==
@@ -1734,6 +2140,8 @@ impl CoreEngine {
                     final_url,
                     header_map,
                     range_value.as_deref(),
+                    // If-Range só acompanha Range (A4).
+                    range_value.as_ref().and(validator.if_range.as_deref()),
                 ) => resp,
             } {
                 Ok(r) => r,
@@ -1747,17 +2155,42 @@ impl CoreEngine {
                 }
             };
             let status = resp.status();
+            let resp_etag = header_str(resp.headers(), ETAG.as_str());
+            if (status == reqwest::StatusCode::PARTIAL_CONTENT
+                || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
+                && etag_diverges(validator.etag.as_deref(), resp_etag.as_deref())
+            {
+                // If-Range ignorado e resposta de outra versão: não escrever
+                // nem aceitar o 416 como prova de EOF.
+                return Err(format!(
+                    "{VERSION_CHANGED}: ETag divergente em {} (esperado {:?}, veio {:?})",
+                    status.as_u16(),
+                    validator.etag,
+                    resp_etag
+                ));
+            }
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_value.is_some() {
-                // Continuação de faixa curta com total desconhecido: 416 com
-                // `Content-Range: bytes */total`, total == offset pedido e
-                // total >= tamanho mínimo já provado prova que já temos o
-                // arquivo inteiro. Fora desse contexto exato, 416 continua
-                // erro — recuperável quando contradiz o já provado ou quando
-                // era a confirmação esperada e veio errada; fatal nos demais
-                // casos (ex.: offset além do total real).
+                // 416 com `Content-Range: bytes */total`, total == offset
+                // pedido e total >= tamanho mínimo já provado prova que já
+                // temos o arquivo inteiro — mas só em dois contextos: total
+                // desconhecido com confirmação de EOF pendente (continuação
+                // de faixa curta) ou total conhecido igual ao offset
+                // (retomada exatamente no EOF). Com total conhecido maior
+                // que o offset, um 416 declarando total == offset é
+                // mentiroso: aceitar concluiria truncado ignorando o total
+                // que o probe/Content-Range já provou (regressão do ciclo
+                // 1). Divergindo do conhecido, é erro recuperável, nunca
+                // conclusão. Fora disso, 416 continua erro — recuperável
+                // quando contradiz o já provado/conhecido ou quando era a
+                // confirmação esperada e veio errada; fatal nos demais
+                // casos (ex.: offset além do total real sem contexto).
                 let declared_total = header_str(resp.headers(), CONTENT_RANGE.as_str())
                     .and_then(|v| parse_unsatisfiable_total(&v));
-                if eof_confirmation_pending
+                let eof_context = match known_total {
+                    None => eof_confirmation_pending,
+                    Some(total) => total == start,
+                };
+                if eof_context
                     && declared_total == Some(start)
                     && start >= proven_min_total
                     && ctl.downloaded.load(Ordering::Relaxed) == start
@@ -1769,7 +2202,9 @@ impl CoreEngine {
                 }
                 let contradicts_proven =
                     declared_total.is_some_and(|total| total < proven_min_total);
-                if eof_confirmation_pending || contradicts_proven {
+                let contradicts_known =
+                    known_total.is_some_and(|total| declared_total != Some(total));
+                if eof_confirmation_pending || contradicts_proven || contradicts_known {
                     eof_confirmation_pending = false;
                     let e = format!(
                         "HTTP 416 inesperado ao continuar download em {start} bytes \
@@ -1826,6 +2261,24 @@ impl CoreEngine {
                         }
                     }
                 }
+                if status == reqwest::StatusCode::OK
+                    && range_value.is_some()
+                    && validator.if_range.is_some()
+                    && !etag_same_opaque(validator.etag.as_deref(), resp_etag.as_deref())
+                    && (start > 0 || etag_diverges(validator.etag.as_deref(), resp_etag.as_deref()))
+                {
+                    // 200 em resposta a Range+If-Range: a versão mudou desde
+                    // o probe (RFC 9110 §13.1.5). Com progresso em disco,
+                    // aceitar o corpo novo por cima misturaria versões;
+                    // reinício limpo no run_download re-sonda e baixa a
+                    // versão nova inteira. ETag igual prova mesma versão
+                    // (Range ignorado, lógica abaixo); do zero sem ETag
+                    // divergente, o corpo inteiro é aceitável como está.
+                    return Err(format!(
+                        "{VERSION_CHANGED}: 200 em resposta a If-Range \
+                         (ETag da resposta: {resp_etag:?})"
+                    ));
+                }
                 if status == reqwest::StatusCode::OK && start > 0 {
                     // Servidor ignorou o Range: recomeça do zero neste arquivo.
                     let _ = target.set_len(0);
@@ -1881,10 +2334,7 @@ impl CoreEngine {
                             }
                             if since_flush >= 256 * 1024 {
                                 since_flush = 0;
-                                let _ = self.db.set_fields(
-                                    id, None, None, Some(offset), None, None, None, None, None,
-                                    None, None, None,
-                                );
+                                self.persist_single_progress(id, target, offset, false);
                                 self.emit_throttled(ctl, id);
                             }
                         }
@@ -1895,9 +2345,14 @@ impl CoreEngine {
                     }
                 }
                 ctl.active_conns.store(0, Ordering::Relaxed);
-                let _ = self.db.set_fields(
-                    id, None, None, Some(ctl.downloaded.load(Ordering::Relaxed)), None, None,
-                    None, None, None, None, None, None,
+                // Fim da resposta: persiste atrás de sync (forçado se o
+                // arquivo fechou no total conhecido).
+                let dl_now = ctl.downloaded.load(Ordering::Relaxed);
+                self.persist_single_progress(
+                    id,
+                    target,
+                    dl_now,
+                    known_total == Some(dl_now) && dl_now > 0,
                 );
                 if ctl.cancel.load(Ordering::Relaxed) {
                     return Ok(());
@@ -2113,6 +2568,124 @@ fn validator_changed(row: &DownloadRow, probe: &ProbeResult) -> bool {
     };
     let size_changed = row.total_bytes > 0 && probe.total_bytes > 0 && row.total_bytes != probe.total_bytes;
     etag_changed || modified_changed || size_changed
+}
+
+/// Done provado de um segmento dado o tamanho real do arquivo (A5):
+/// nunca além do segmento, nunca além do EOF real. Segmento que começa
+/// além do EOF não tem byte provado nenhum.
+fn proven_chunk_done(done: i64, start: i64, end: i64, file_len: i64) -> i64 {
+    let seg_len = (end - start + 1).max(0);
+    let backed = (file_len - start).max(0);
+    done.clamp(0, seg_len.min(backed))
+}
+
+/// Valida a grade persistida contra o total e o arquivo em disco (A5).
+/// `None` = grade inconsistente (vazia, buraco, sobreposição, fora do
+/// total): nenhum done dela é confiável. `Some((grade provada, soma,
+/// houve rebaixamento))`: cada done limitado ao lastro em disco.
+fn validate_resume_chunks(
+    chunks: &[ChunkInfo],
+    total: i64,
+    file_len: i64,
+) -> Option<(Vec<ChunkInfo>, i64, bool)> {
+    if chunks.is_empty() || total <= 0 {
+        return None;
+    }
+    let mut expected_start = 0i64;
+    let mut out = Vec::with_capacity(chunks.len());
+    let mut sum = 0i64;
+    let mut demoted = false;
+    for c in chunks {
+        if c.start_bytes != expected_start || c.end_bytes < c.start_bytes || c.end_bytes >= total {
+            return None;
+        }
+        let proven = proven_chunk_done(c.done_bytes, c.start_bytes, c.end_bytes, file_len);
+        if proven != c.done_bytes {
+            demoted = true;
+        }
+        sum += proven;
+        out.push(ChunkInfo {
+            idx: c.idx,
+            start_bytes: c.start_bytes,
+            end_bytes: c.end_bytes,
+            done_bytes: proven,
+        });
+        expected_start = c.end_bytes + 1;
+    }
+    if expected_start != total {
+        return None;
+    }
+    Some((out, sum, demoted))
+}
+
+/// Downloaded provado no modo single (A5): limitado ao arquivo real e,
+/// quando conhecido, ao total.
+fn proven_single_downloaded(downloaded: i64, file_len: i64, total: i64) -> i64 {
+    let mut proven = downloaded.max(0).min(file_len.max(0));
+    if total > 0 {
+        proven = proven.min(total);
+    }
+    proven
+}
+
+/// Tag opaca de um ETag, sem o prefixo de fraqueza nem as aspas:
+/// `W/"abc"` e `"abc"` têm a mesma tag opaca (mesma versão, força
+/// diferente). `None` para vazio/sem tag utilizável.
+fn etag_opaque(etag: &str) -> Option<&str> {
+    let tag = etag.trim();
+    let tag = tag.strip_prefix("W/").unwrap_or(tag).trim();
+    let tag = tag
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(tag)
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+fn is_strong_etag(etag: &str) -> bool {
+    let tag = etag.trim();
+    !tag.starts_with("W/") && etag_opaque(tag).is_some()
+}
+
+/// Valor do If-Range (RFC 9110 §13.1.5): ETag forte quando existe (ETag
+/// fraco é proibido no If-Range); senão Last-Modified, só se for uma data
+/// HTTP válida (o servidor compara por igualdade exata). Sem validador
+/// utilizável, nenhum If-Range — a divergência de ETag na resposta ainda
+/// é detectada quando há ETag.
+fn if_range_value(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    if let Some(etag) = etag {
+        if is_strong_etag(etag) {
+            return Some(etag.trim().to_string());
+        }
+    }
+    if let Some(lm) = last_modified {
+        let lm = lm.trim();
+        if parse_http_date(lm).is_some() {
+            return Some(lm.to_string());
+        }
+    }
+    None
+}
+
+/// Os dois ETags provam a mesma versão (mesma tag opaca, qualquer força).
+fn etag_same_opaque(expected: Option<&str>, response: Option<&str>) -> bool {
+    match (expected.and_then(etag_opaque), response.and_then(etag_opaque)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// ETag da resposta prova OUTRA versão: os dois presentes e tags opacas
+/// diferentes. Ausência de um dos lados não prova nada.
+fn etag_diverges(expected: Option<&str>, response: Option<&str>) -> bool {
+    match (expected.and_then(etag_opaque), response.and_then(etag_opaque)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -2590,6 +3163,7 @@ async fn send_following_with_jar(
     url: &str,
     headers: &HeaderMap,
     range: Option<&str>,
+    if_range: Option<&str>,
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
 ) -> Result<reqwest::Response, String> {
@@ -2666,6 +3240,15 @@ async fn send_following_with_jar(
             .headers(hop_headers);
         if let Some(range) = range {
             req = req.header(RANGE, range);
+            // If-Range (A4) só para o host exato sem downgrade, como as
+            // credenciais: o validador pertence a este recurso/host; num
+            // redirect cross-host ele não vaza nem força 200 no CDN (a
+            // divergência de ETag na resposta continua detectável).
+            if creds_allowed {
+                if let Some(if_range) = if_range {
+                    req = req.header(IF_RANGE, if_range);
+                }
+            }
         }
         let resp = req.send().await.map_err(|e| format!("rede: {e}"))?;
         // Captura Set-Cookie com metadados para o jar deste host exato.
@@ -2718,9 +3301,10 @@ async fn send_following(
     url: &str,
     headers: &HeaderMap,
     range: Option<&str>,
+    if_range: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut jar: CookieJar = CookieJar::new();
-    send_following_with_jar(client, method, url, headers, range, &mut jar, None).await
+    send_following_with_jar(client, method, url, headers, range, if_range, &mut jar, None).await
 }
 
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
@@ -2760,6 +3344,7 @@ async fn probe_remote_core(
         url,
         &header_map,
         None,
+        None,
         &mut *jar,
         provider,
     )
@@ -2797,6 +3382,7 @@ async fn probe_remote_core(
         url,
         &header_map,
         Some("bytes=0-0"),
+        None,
         &mut *jar,
         provider,
     )
@@ -3126,5 +3712,84 @@ mod cookie_tests {
             100,
         );
         assert!(cross.is_empty());
+    }
+
+    #[test]
+    fn resume_validation_demotes_done_without_disk_backing() {
+        // Grade 3x100, DB diz tudo done, arquivo só tem 150 bytes:
+        // segmento 0 provado, segmento 1 provado até o EOF, segmento 2 zero.
+        let chunks = vec![
+            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 100 },
+            ChunkInfo { idx: 1, start_bytes: 100, end_bytes: 199, done_bytes: 100 },
+            ChunkInfo { idx: 2, start_bytes: 200, end_bytes: 299, done_bytes: 100 },
+        ];
+        let (proven, sum, demoted) = validate_resume_chunks(&chunks, 300, 150).unwrap();
+        assert!(demoted);
+        assert_eq!(sum, 150);
+        assert_eq!(proven[0].done_bytes, 100);
+        assert_eq!(proven[1].done_bytes, 50);
+        assert_eq!(proven[2].done_bytes, 0);
+        // Arquivo ausente (len 0): nada provado.
+        let (proven, sum, demoted) = validate_resume_chunks(&chunks, 300, 0).unwrap();
+        assert!(demoted && sum == 0 && proven.iter().all(|c| c.done_bytes == 0));
+        // Arquivo íntegro: nada rebaixado.
+        let (_, sum, demoted) = validate_resume_chunks(&chunks, 300, 300).unwrap();
+        assert!(!demoted && sum == 300);
+        // done além do segmento é limitado ao segmento.
+        let over = vec![ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 500 }];
+        let (proven, sum, demoted) = validate_resume_chunks(&over, 100, 100).unwrap();
+        assert!(demoted && sum == 100 && proven[0].done_bytes == 100);
+        // Grade inconsistente: buraco, sobreposição, fora do total, vazia.
+        let gap = vec![
+            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 0 },
+            ChunkInfo { idx: 1, start_bytes: 101, end_bytes: 199, done_bytes: 0 },
+        ];
+        assert!(validate_resume_chunks(&gap, 200, 200).is_none());
+        let overlap = vec![
+            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 100, done_bytes: 0 },
+            ChunkInfo { idx: 1, start_bytes: 100, end_bytes: 199, done_bytes: 0 },
+        ];
+        assert!(validate_resume_chunks(&overlap, 200, 200).is_none());
+        assert!(validate_resume_chunks(&chunks, 200, 200).is_none());
+        assert!(validate_resume_chunks(&[], 300, 300).is_none());
+        // Single: limitado ao disco e ao total.
+        assert_eq!(proven_single_downloaded(300, 150, 300), 150);
+        assert_eq!(proven_single_downloaded(300, 0, 300), 0);
+        assert_eq!(proven_single_downloaded(500, 600, 300), 300);
+        assert_eq!(proven_single_downloaded(200, 600, -1), 200);
+    }
+
+    #[test]
+    fn if_range_prefers_strong_etag_then_last_modified() {
+        let lm = "Wed, 01 Jan 2025 00:00:00 GMT";
+        // ETag forte vence.
+        assert_eq!(
+            if_range_value(Some("\"v1\""), Some(lm)).as_deref(),
+            Some("\"v1\"")
+        );
+        // ETag fraco é proibido no If-Range (RFC 9110 13.1.5): cai pro LM.
+        assert_eq!(
+            if_range_value(Some("W/\"v1\""), Some(lm)).as_deref(),
+            Some(lm)
+        );
+        // Sem ETag: LM válido serve; LM inválido não.
+        assert_eq!(if_range_value(None, Some(lm)).as_deref(), Some(lm));
+        assert_eq!(if_range_value(None, Some("ontem")), None);
+        assert_eq!(if_range_value(Some("W/\"v1\""), None), None);
+        assert_eq!(if_range_value(None, None), None);
+        assert_eq!(if_range_value(Some(""), Some(lm)).as_deref(), Some(lm));
+    }
+
+    #[test]
+    fn etag_divergence_uses_opaque_tag() {
+        assert!(etag_diverges(Some("\"v1\""), Some("\"v2\"")));
+        assert!(etag_diverges(Some("W/\"v1\""), Some("\"v2\"")));
+        // Mesma tag opaca com força diferente = mesma versão.
+        assert!(!etag_diverges(Some("\"v1\""), Some("W/\"v1\"")));
+        assert!(etag_same_opaque(Some("\"v1\""), Some("W/\"v1\"")));
+        // Ausência não prova divergência nem igualdade.
+        assert!(!etag_diverges(Some("\"v1\""), None));
+        assert!(!etag_diverges(None, Some("\"v2\"")));
+        assert!(!etag_same_opaque(Some("\"v1\""), None));
     }
 }

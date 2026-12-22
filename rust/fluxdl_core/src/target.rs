@@ -4,14 +4,34 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Resultado de um sync com teto de frequência (ver `sync_throttled`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncOutcome {
+    /// Sincronizou agora: o snapshot pré-sync pode ser persistido.
+    Synced,
+    /// Sync recente de outro worker: não persistir neste flush.
+    Throttled,
+    /// sync_data falhou: não persistir progresso novo.
+    Failed,
+}
 
 pub enum Target {
-    Path { path: PathBuf, file: Arc<File> },
-    Fd { file: Arc<File>, raw_fd: i32 },
+    Path {
+        path: PathBuf,
+        file: Arc<File>,
+        last_sync: Arc<Mutex<Option<Instant>>>,
+    },
+    Fd {
+        file: Arc<File>,
+        raw_fd: i32,
+        last_sync: Arc<Mutex<Option<Instant>>>,
+    },
 }
 
 impl Target {
@@ -28,6 +48,7 @@ impl Target {
         Ok(Target::Path {
             path: path.to_path_buf(),
             file: Arc::new(file),
+            last_sync: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -46,6 +67,7 @@ impl Target {
         Ok(Target::Fd {
             file: Arc::new(file),
             raw_fd: dup,
+            last_sync: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -53,6 +75,13 @@ impl Target {
         match self {
             Target::Path { file, .. } => file,
             Target::Fd { file, .. } => file,
+        }
+    }
+
+    fn last_sync(&self) -> &Arc<Mutex<Option<Instant>>> {
+        match self {
+            Target::Path { last_sync, .. } => last_sync,
+            Target::Fd { last_sync, .. } => last_sync,
         }
     }
 
@@ -77,8 +106,69 @@ impl Target {
             .map_err(|e| format!("truncar: {e}"))
     }
 
-    pub fn sync(&self) {
-        let _ = self.file().sync_data();
+    /// Destino por caminho ficou obsoleto? Arquivo apagado ou substituído
+    /// (outro inode no mesmo caminho) enquanto o `Target` estava cacheado:
+    /// escrever nele iria para o inode removido — invisível no caminho — e
+    /// o `len()` aprovaria done velho que não está no arquivo visível.
+    /// Quem chama deve reabrir o caminho e atualizar os caches. Destino
+    /// por fd (SAF) não tem caminho para conferir: nunca obsoleto aqui, a
+    /// validação dele é só por tamanho.
+    pub fn is_stale_path(&self) -> bool {
+        match self {
+            Target::Path { path, file, .. } => {
+                let Ok(on_disk) = std::fs::metadata(path) else {
+                    return true;
+                };
+                let Ok(open) = file.metadata() else {
+                    return true;
+                };
+                on_disk.dev() != open.dev() || on_disk.ino() != open.ino()
+            }
+            Target::Fd { .. } => false,
+        }
+    }
+
+    /// fdatasync forçado: os bytes escritos até aqui vão para o disco
+    /// antes de qualquer progresso ser persistido no DB (A5). Retorna se
+    /// sincronizou de verdade — sync que falhou NÃO autoriza persistir
+    /// progresso novo (direção segura: o DB continua afirmando só o que já
+    /// estava durável; a validação na retomada é a rede de segurança).
+    pub fn sync(&self) -> bool {
+        let mut last = self
+            .last_sync()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ok = self.file().sync_data().is_ok();
+        *last = Some(Instant::now());
+        ok
+    }
+
+    /// fdatasync com teto de frequência por arquivo. Só `Synced` autoriza
+    /// persistir o snapshot capturado ANTES da chamada: `Throttled` (outro
+    /// worker sincronizou há menos de `min_interval` — o snapshot atual
+    /// pode ter bytes posteriores àquele sync) e `Failed` não autorizam.
+    /// Como o fdatasync cobre o arquivo inteiro, um sync serve para todos
+    /// os segmentos — o custo fica limitado a 1 sync por intervalo por
+    /// download, não importa o número de conexões.
+    pub fn sync_throttled(&self, min_interval: Duration) -> SyncOutcome {
+        let mut last = self
+            .last_sync()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = *last {
+            if at.elapsed() < min_interval {
+                return SyncOutcome::Throttled;
+            }
+        }
+        let ok = self.file().sync_data().is_ok();
+        // Marca mesmo na falha: provider que recusa sync não é martelado
+        // a cada flush; o próximo intervalo tenta de novo.
+        *last = Some(Instant::now());
+        if ok {
+            SyncOutcome::Synced
+        } else {
+            SyncOutcome::Failed
+        }
     }
 
     pub fn len(&self) -> i64 {
