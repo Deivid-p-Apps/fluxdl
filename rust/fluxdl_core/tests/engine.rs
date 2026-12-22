@@ -3133,6 +3133,7 @@ async fn retry_after_429_on_probe_waits_and_completes() {
     let out = dir.join("file.bin");
     let engine =
         CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let started = std::time::Instant::now();
     let id = engine
         .add_download(spec(url, &out, 2, None), None)
         .unwrap();
