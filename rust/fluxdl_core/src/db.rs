@@ -5,7 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::model::{now_ms, ChunkInfo, DownloadSnapshot};
+use crate::model::{
+    now_ms, redact_headers_json, redact_secrets, redact_url, ChunkInfo, DownloadSnapshot,
+};
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -74,6 +76,51 @@ supports_ranges,etag,last_modified,connections,priority,per_item_speed_bps,expec
 actual_sha256,headers_json,proxy,error,message,scheduled_at_ms,created_at_ms,segments_total,\
 jar_json";
 
+/// Versão atual do schema. Migrações futuras entram como degraus
+/// (`if version < 2 { ... }`), nunca reescrevendo o degrau anterior.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Migração por degraus a partir do `user_version` gravado:
+/// - banco novo (0) e banco antigo sem versão (0) sobem degrau a degrau;
+/// - banco de versão futura (> atual) NÃO é rebaixado nem tocado além das
+///   tabelas `IF NOT EXISTS` — quem escreveu é mais novo que este binário;
+/// - dentro do degrau, colunas novas entram de forma tolerante (erro de
+///   "coluna já existe" ignorado) e os índices só são criados DEPOIS,
+///   também tolerantes: índice sobre coluna que um banco muito antigo
+///   não tem não pode impedir o app de abrir.
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("SQLite user_version: {e}"))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version < 1 {
+        for alter in [
+            "ALTER TABLE downloads ADD COLUMN jar_json TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE downloads ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE downloads ADD COLUMN segments_total INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE downloads ADD COLUMN scheduled_at_ms INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(alter, []);
+        }
+        for index in [
+            "CREATE INDEX IF NOT EXISTS idx_logs_download_id \
+             ON logs(download_id, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_downloads_runnable \
+             ON downloads(status, priority DESC, created_at_ms ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_downloads_list \
+             ON downloads(priority DESC, created_at_ms DESC)",
+        ] {
+            let _ = conn.execute(index, []);
+        }
+        conn.execute_batch("PRAGMA user_version=1;")
+            .map_err(|e| format!("SQLite user_version=1: {e}"))?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -117,11 +164,7 @@ impl Db {
                download_id TEXT NOT NULL, ts INTEGER NOT NULL, message TEXT NOT NULL);",
         )
         .map_err(|e| format!("SQLite schema: {e}"))?;
-        // Migração tolerante para bancos criados antes da coluna jar_json.
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN jar_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        );
+        migrate(&conn)?;
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -311,8 +354,10 @@ impl Db {
         if let Some(v) = supports_ranges { add!("supports_ranges", Box::new(v as i64)); }
         if let Some(v) = etag { add!("etag", Box::new(v)); }
         if let Some(v) = last_modified { add!("last_modified", Box::new(v)); }
-        if let Some(v) = error { add!("error", Box::new(v)); }
-        if let Some(v) = message { add!("message", Box::new(v)); }
+        // Erro/mensagem redigidos na escrita: a mensagem do reqwest pode
+        // embutir a URL com token ou a credencial do proxy (C2).
+        if let Some(v) = error { add!("error", Box::new(v.map(|m| redact_secrets(&m)))); }
+        if let Some(v) = message { add!("message", Box::new(v.map(|m| redact_secrets(&m)))); }
         if let Some(v) = actual_sha256 { add!("actual_sha256", Box::new(v)); }
         if let Some(v) = segments_total { add!("segments_total", Box::new(v)); }
         if let Some(v) = url { add!("url", Box::new(v.to_string())); }
@@ -348,14 +393,17 @@ impl Db {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM downloads WHERE id=?1", params![id])
+        // Transacional (C6): ou some tudo (download, chunks, logs), ou
+        // nada — queda no meio não deixa órfãos apontando para um id morto.
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM downloads WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
-        c.execute("DELETE FROM chunks WHERE download_id=?1", params![id])
+        tx.execute("DELETE FROM chunks WHERE download_id=?1", params![id])
             .map_err(|e| e.to_string())?;
-        c.execute("DELETE FROM logs WHERE download_id=?1", params![id])
+        tx.execute("DELETE FROM logs WHERE download_id=?1", params![id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn replace_chunks(&self, id: &str, chunks: &[ChunkInfo]) -> Result<(), String> {
@@ -406,10 +454,22 @@ impl Db {
     }
 
     pub fn log(&self, id: &str, message: &str) {
+        // Redação na escrita (C2): segredo nunca chega ao disco pelo log.
+        // Teto de tamanho e poda por download (C6): log é diagnóstico,
+        // não pode crescer sem limite num download com retry eterno.
+        const MAX_LOG_CHARS: usize = 500;
+        const KEEP_LOGS_PER_DOWNLOAD: i64 = 200;
+        let redacted = redact_secrets(message);
+        let capped: String = redacted.chars().take(MAX_LOG_CHARS).collect();
         if let Ok(c) = self.conn.lock() {
             let _ = c.execute(
                 "INSERT INTO logs(download_id,ts,message) VALUES(?1,?2,?3)",
-                params![id, now_ms(), message],
+                params![id, now_ms(), capped],
+            );
+            let _ = c.execute(
+                "DELETE FROM logs WHERE download_id=?1 AND id NOT IN \
+                 (SELECT id FROM logs WHERE download_id=?1 ORDER BY id DESC LIMIT ?2)",
+                params![id, KEEP_LOGS_PER_DOWNLOAD],
             );
         }
     }
@@ -431,7 +491,9 @@ impl Db {
         let mut out = Vec::new();
         if let Ok(rows) = rows {
             for r in rows.flatten() {
-                out.push(format!("[{}] {}", r.0, r.1));
+                // Logs antigos (antes da redação na escrita) também saem
+                // mascarados para a UI.
+                out.push(format!("[{}] {}", r.0, redact_secrets(&r.1)));
             }
         }
         out.reverse();
@@ -453,9 +515,12 @@ impl Db {
 }
 
 pub fn row_to_snapshot(row: &DownloadRow, db: &Db) -> DownloadSnapshot {
+    // Snapshot sem segredos (C2): a URL sai com token/userinfo mascarados
+    // (o motor continua usando a URL real do DB), headers sensíveis
+    // mascarados e erro/mensagem/log redigidos. A UI só exibe.
     DownloadSnapshot {
         id: row.id.clone(),
-        url: row.url.clone(),
+        url: redact_url(&row.url),
         file_name: row.file_name.clone(),
         status: row.status.clone(),
         total_bytes: row.total_bytes,
@@ -469,13 +534,13 @@ pub fn row_to_snapshot(row: &DownloadRow, db: &Db) -> DownloadSnapshot {
         connections_active: 0,
         priority: row.priority,
         per_item_speed_bps: row.per_item_speed_bps,
-        error: row.error.clone(),
-        message: row.message.clone(),
+        error: row.error.as_deref().map(redact_secrets),
+        message: row.message.as_deref().map(redact_secrets),
         output_uri: row.output_uri.clone(),
         output_path: row.output_path.clone(),
         expected_sha256: row.expected_sha256.clone(),
         actual_sha256: row.actual_sha256.clone(),
-        headers_json: row.headers_json.clone(),
+        headers_json: redact_headers_json(&row.headers_json),
         created_at_ms: row.created_at_ms,
         scheduled_at_ms: row.scheduled_at_ms,
         segments_total: row.segments_total,
@@ -561,5 +626,149 @@ mod tests {
         assert!(!db.transition_status("a", &["DOWNLOADING", "VERIFYING"], "COMPLETED").unwrap());
         assert_eq!(db.get("a").unwrap().unwrap().status, "PAUSED");
         assert!(!db.transition_status("sumiu", &["QUEUED"], "PAUSED").unwrap());
+    }
+
+    #[test]
+    fn log_prunes_and_redacts() {
+        let db = temp_db("log-prune");
+        db.insert_download(&row("a", "QUEUED", 0)).unwrap();
+        for i in 0..260 {
+            db.log("a", &format!("evento {i} token=segredo{i}"));
+        }
+        let logs = db.recent_logs("a", 1000);
+        assert_eq!(logs.len(), 200, "poda mantém no máximo 200 por download");
+        assert!(logs.last().unwrap().contains("evento 259"), "{logs:?}");
+        assert!(
+            logs.iter().all(|l| !l.contains("segredo")),
+            "segredo vazou no log: {logs:?}"
+        );
+        // Outro download não é afetado pela poda deste.
+        db.insert_download(&row("b", "QUEUED", 0)).unwrap();
+        db.log("b", "oi");
+        assert_eq!(db.recent_logs("b", 10).len(), 1);
+        assert_eq!(db.recent_logs("a", 1000).len(), 200);
+    }
+
+    #[test]
+    fn migration_steps_and_future_version_preserved() {
+        let path = std::env::temp_dir().join(format!(
+            "fluxdl-db-test-{}-migration.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        // Banco "antigo": versão 0, sem índices e sem jar_json.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads(
+                   id TEXT PRIMARY KEY, url TEXT NOT NULL, file_name TEXT NOT NULL,
+                   output_uri TEXT, output_path TEXT, status TEXT NOT NULL,
+                   total_bytes INTEGER NOT NULL DEFAULT -1,
+                   downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                   supports_ranges INTEGER NOT NULL DEFAULT 0,
+                   etag TEXT, last_modified TEXT,
+                   connections INTEGER NOT NULL DEFAULT 4,
+                   per_item_speed_bps INTEGER NOT NULL DEFAULT 0,
+                   expected_sha256 TEXT, actual_sha256 TEXT,
+                   headers_json TEXT NOT NULL DEFAULT '{}',
+                   proxy TEXT, error TEXT, message TEXT);
+                 CREATE TABLE chunks(
+                   download_id TEXT NOT NULL, idx INTEGER NOT NULL,
+                   start_bytes INTEGER NOT NULL, end_bytes INTEGER NOT NULL,
+                   done_bytes INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY(download_id, idx));
+                 CREATE TABLE logs(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   download_id TEXT NOT NULL, ts INTEGER NOT NULL,
+                   message TEXT NOT NULL);
+                 PRAGMA user_version=0;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let c = db.conn.lock().unwrap();
+            let version: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 1, "degrau 0->1 deveria gravar user_version=1");
+            let indexes: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type='index' AND name LIKE 'idx_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(indexes, 3, "índices criados após a migração tolerante");
+        }
+        drop(db);
+        // Versão futura não é rebaixada por binário antigo.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version=99;").unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let c = db.conn.lock().unwrap();
+        let version: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 99, "versão futura não pode ser rebaixada");
+    }
+
+    #[test]
+    fn indexes_exist() {
+        let db = temp_db("indexes");
+        let c = db.conn.lock().unwrap();
+        for index in [
+            "idx_logs_download_id",
+            "idx_downloads_runnable",
+            "idx_downloads_list",
+        ] {
+            let count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "índice {index} ausente");
+        }
+        // A consulta de logs recentes usa o índice (não varre a tabela).
+        let mut stmt = c
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT ts,message FROM logs \
+                 WHERE download_id=?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["a", 30], |r| r.get::<_, String>(3))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("idx_logs_download_id")),
+            "plano sem índice: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_has_no_secrets() {
+        let db = temp_db("snapshot-redact");
+        let mut r = row("a", "FAILED", 0);
+        r.url = "https://user:senha@cdn.example.com/f.bin?token=abc123&v=2".to_string();
+        r.headers_json =
+            r#"{"Authorization":"Bearer abc","Cookie":"sid=1","Accept":"*/*"}"#.to_string();
+        r.error = Some("rede: https://cdn.example.com/f?token=abc123".to_string());
+        db.insert_download(&r).unwrap();
+        db.log("a", "falhou com Authorization: Bearer abc");
+        let snap = row_to_snapshot(&db.get("a").unwrap().unwrap(), &db);
+        assert!(!snap.url.contains("abc123") && !snap.url.contains("senha"), "{}", snap.url);
+        assert!(snap.url.contains("token=***"), "{}", snap.url);
+        assert!(!snap.headers_json.contains("abc"), "{}", snap.headers_json);
+        assert!(!snap.error.unwrap().contains("abc123"));
+        assert!(!snap.log_text.contains("Bearer abc"), "{}", snap.log_text);
+        // O DB continua com os valores reais (o motor precisa deles).
+        assert!(db.get("a").unwrap().unwrap().url.contains("abc123"));
     }
 }

@@ -421,21 +421,28 @@ class BrowserUtilsTest {
         assertEquals("", masked["X-Vazio"])
         assertEquals("••••", maskSensitiveHeaders(mapOf("COOKIE" to "a")).get("COOKIE"))
 
+        // Distingue a allowlist: X-Api-Key (e qualquer customizado) some
+        // cross-host e o Referer com caminho/query vira só a origem.
         val crossHost = stripSensitiveHeadersForHostChange(
             "User-Agent: UA\nCookie: sid=old\nAuthorization: Bearer x\n" +
-                "Proxy-Authorization: Basic y\nReferer: https://a.example/",
-            "sid=new"
+                "Proxy-Authorization: Basic y\nX-Api-Key: chave\n" +
+                "X-Custom-Header: valor\nReferer: https://a.example/pagina?token=segredo",
+            "sid=new",
+            "https"
         )
         assertEquals(
             "User-Agent: UA\nReferer: https://a.example/\nCookie: sid=new",
             crossHost
         )
+        assertFalse(crossHost.contains("X-Api-Key"))
+        assertFalse(crossHost.contains("segredo"))
+        // Downgrade https->http suprime o Referer https.
         assertEquals(
-            "User-Agent: UA\nReferer: https://a.example/",
+            "User-Agent: UA",
             stripSensitiveHeadersForHostChange(
-                "User-Agent: UA\nCookie: sid=old\nAuthorization: Bearer x\n" +
-                    "Proxy-Authorization: Basic y\nReferer: https://a.example/",
-                null
+                "User-Agent: UA\nReferer: https://a.example/pagina",
+                null,
+                "http"
             )
         )
     }
@@ -583,7 +590,8 @@ class BrowserUtilsTest {
     @Test
     fun probeResolutionHostPolicyAndNames() {
         val headers = "User-Agent: UA\nCookie: sid=a\nAuthorization: Bearer x\n" +
-            "Proxy-Authorization: Basic y\nReferer: https://a.example/page"
+            "Proxy-Authorization: Basic y\nX-Api-Key: chave\n" +
+            "Referer: https://a.example/page?token=segredo"
 
         // Host diferente: remove sensíveis e injeta Cookie do host final.
         val cross = resolveProbeOutcome(
@@ -598,7 +606,7 @@ class BrowserUtilsTest {
         assertEquals("https://cdn.example/file", cross.url)
         assertEquals("Final Video.mp4", cross.fileName)
         assertEquals(
-            "User-Agent: UA\nReferer: https://a.example/page\nCookie: sid=cdn",
+            "User-Agent: UA\nReferer: https://a.example/\nCookie: sid=cdn",
             cross.headersText
         )
 
@@ -618,6 +626,7 @@ class BrowserUtilsTest {
         // mescla/sobrescreve o Cookie existente sem duplicar.
         assertTrue(sameHost.headersText.contains("Authorization: Bearer x"))
         assertTrue(sameHost.headersText.contains("Proxy-Authorization: Basic y"))
+        assertTrue(sameHost.headersText.contains("X-Api-Key: chave"))
         assertTrue(sameHost.headersText.contains("Cookie: sid=novo"))
         assertFalse(sameHost.headersText.contains("Cookie: sid=a"))
         assertEquals(1, sameHost.headersText.lines().count { it.startsWith("Cookie:") })
@@ -633,7 +642,7 @@ class BrowserUtilsTest {
             cookieForFinalHost = null
         )
         assertEquals("meu nome.mp4", edited.fileName)
-        assertEquals("User-Agent: UA\nReferer: https://a.example/page", edited.headersText)
+        assertEquals("User-Agent: UA\nReferer: https://a.example/", edited.headersText)
 
         // Downgrade https->http e subdomínio removem credenciais.
         val downgrade = resolveProbeOutcome(
@@ -667,6 +676,12 @@ class BrowserUtilsTest {
         assertFalse(isSameHostNoDowngrade("https://a.example/x", "http://a.example/y"))
         assertFalse(isSameHostNoDowngrade("https://a.example/x", "https://cdn.a.example/y"))
         assertFalse(isSameHostNoDowngrade("https://a.example/x", "https://b.example/y"))
+        // Porta efetiva: trocar de porta é trocar de origem.
+        assertFalse(isSameHostNoDowngrade("https://a.example/x", "https://a.example:8443/y"))
+        assertFalse(isSameHostNoDowngrade("http://a.example:8080/x", "http://a.example/y"))
+        assertFalse(isSameHostNoDowngrade("http://a.example:8080/x", "https://a.example/y"))
+        assertTrue(isSameHostNoDowngrade("https://a.example:443/x", "https://a.example/y"))
+        assertTrue(isSameHostNoDowngrade("http://a.example:8080/x", "https://a.example:8080/y"))
     }
 
     @Test

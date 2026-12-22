@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use crate::engine::{free_space_for_path_str, CoreEngine, ProgressSink};
-use crate::model::{ChunkInfo, DownloadSnapshot, ProbeOutcome, DownloadSpec, ProbeResult};
+use crate::model::{
+    redact_secrets, ChunkInfo, DownloadSnapshot, DownloadSpec, ProbeOutcome, ProbeResult,
+};
 
 /// Erros exportados (mapeados como exceção selada no Kotlin).
 /// O campo chama-se `msg`: `message` colidiria com `Throwable.message`
@@ -30,6 +32,9 @@ impl std::fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 fn map_err(msg: String) -> EngineError {
+    // Última linha de defesa (C2): nenhum erro cruza a FFI com segredo
+    // (URL com token, credencial de proxy, header sensível).
+    let msg = redact_secrets(&msg);
     let lower = msg.to_lowercase();
     if lower.contains("sqlite") || lower.contains("banco") {
         EngineError::Database { msg }
@@ -59,7 +64,18 @@ struct ListenerAdapter(Arc<dyn DownloadListener>);
 
 impl ProgressSink for ListenerAdapter {
     fn on_snapshot(&self, snapshot: &DownloadSnapshot) {
-        self.0.on_snapshot(snapshot.clone());
+        // Callback do Kotlin protegido (C5): exceção/panic do listener
+        // nunca derruba o worker que emite o snapshot.
+        let listener = self.0.clone();
+        let snapshot = snapshot.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            listener.on_snapshot(snapshot);
+        }))
+        .is_err()
+        {
+            // Sem o payload do panic: ele pode conter segredo.
+            eprintln!("fluxdl: callback de snapshot falhou (panic contido)");
+        }
     }
 }
 

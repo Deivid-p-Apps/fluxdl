@@ -122,15 +122,481 @@ pub fn now_ms() -> i64 {
 }
 
 /// Remove qualquer separador de caminho de um nome de arquivo vindo da UI.
+/// Também remove caracteres de controle e limita o comprimento (C7): nome
+/// gigante estoura o limite de 255 bytes da maioria dos filesystems e um
+/// nome com controle pode poluir log/UI. O corte preserva a extensão.
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    // Teto em BYTES UTF-8 (limite do filesystem é em bytes): nome só de
+    // caracteres multibyte estouraria 255 bytes com 180 caracteres.
+    const MAX_BYTES: usize = 180;
+    if trimmed.len() <= MAX_BYTES {
+        return trimmed.to_string();
+    }
+    // Preserva a extensão (último '.' com sufixo curto) ao truncar o miolo.
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 => (stem, Some(ext)),
+        _ => (trimmed, None),
+    };
+    let ext_len = ext.map(|e| e.len() + 1).unwrap_or(0);
+    let keep = MAX_BYTES.saturating_sub(ext_len);
+    // Corta em fronteira de caractere, nunca no meio de um multibyte.
+    let mut cut = keep.min(stem.len());
+    while cut > 0 && !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out: String = stem[..cut].to_string();
+    if let Some(ext) = ext {
+        out.push('.');
+        out.push_str(ext);
+    }
+    let out = out.trim().trim_matches('.').to_string();
+    if out.is_empty() {
         "download".to_string()
     } else {
-        trimmed.to_string()
+        out
+    }
+}
+
+/// Marcador de valor redigido. `***` numa query/userinfo também serve de
+/// trava: `update_url` recusa URL contendo o marcador, para o usuário não
+/// salvar por engano a URL mascarada que o snapshot exibiu.
+pub const REDACTED: &str = "***";
+
+/// Header cujo valor é segredo (credencial/token/sessão). Comparação por
+/// segmentos do nome (separados por '-'/'_'), para pegar variações como
+/// `X-Api-Key`, `X-Auth-Token` e `X-Session-Id` sem marcar `Author` ou
+/// `X-Custom-Header`. Usado para mascarar snapshot/log e para a allowlist
+/// cross-host (onde, na dúvida, o header simplesmente não viaja).
+pub fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "www-authenticate"
+            | "proxy-authenticate"
+    ) {
+        return true;
+    }
+    lower.split(['-', '_']).any(|seg| {
+        matches!(
+            seg,
+            "auth"
+                | "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "credential"
+                | "credentials"
+                | "session"
+                | "signature"
+                | "apikey"
+                | "key"
+        )
+    })
+}
+
+/// Parâmetro de query/fragmento cujo valor é segredo (token assinado de
+/// CDN, chave de API, assinatura AWS/GCS etc).
+fn is_sensitive_param(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "auth"
+            | "authorization"
+            | "signature"
+            | "sig"
+            | "session"
+            | "session_id"
+            | "credential"
+            | "credentials"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+    ) {
+        return true;
+    }
+    // Segmentos: pega `api-key`, `key_id`, `auth-token`, `client_secret`
+    // sem marcar `monkey`/`keyboard` (segmento inteiro, não substring).
+    lower.split(['-', '_']).any(|seg| {
+        matches!(
+            seg,
+            "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "signature"
+                | "auth"
+                | "key"
+                | "apikey"
+                | "credential"
+                | "credentials"
+                | "session"
+        )
+    })
+}
+
+/// Redige os pares `nome=valor` sensíveis de uma query/fragmento,
+/// preservando os demais pares e a ordem.
+fn redact_params(params: &str) -> String {
+    params
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if is_sensitive_param(name) => format!("{name}={REDACTED}"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Segmento de caminho que parece token opaco (JWT/assinatura de CDN):
+/// longo, só de caracteres de token, com letra e dígito. Nome de arquivo
+/// comum (curto ou com espaços/acentos) não casa; hash longo casa e é
+/// mascarado só na exibição — direção segura. Token curto no caminho é
+/// indistinguível de nome de arquivo: limitação declarada.
+fn looks_like_path_token(segment: &str) -> bool {
+    segment.len() >= 32
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn redact_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            if looks_like_path_token(seg) {
+                REDACTED
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Redige segredos de uma URL: userinfo (`user:***@host`, ou `***@host`
+/// quando o userinfo é só o token), parâmetros sensíveis da
+/// query/fragmento e segmento de caminho com cara de token. O restante
+/// (host, caminho comum, parâmetros comuns) fica visível para o usuário
+/// reconhecer o link.
+/// URL que não parseia como `esquema://...` é devolvida como está — quem
+/// chama com texto livre usa `redact_secrets`.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority_path, fragment) = match rest.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (rest, None),
+    };
+    let (authority, path_query) = match authority_path.find('/') {
+        Some(i) => (&authority_path[..i], &authority_path[i..]),
+        None => match authority_path.find('?') {
+            Some(i) => (&authority_path[..i], &authority_path[i..]),
+            None => (authority_path, ""),
+        },
+    };
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{user}:{REDACTED}@{host}"),
+            // Userinfo sem ':' costuma ser o próprio token (`https://TOKEN@host`).
+            None if !userinfo.is_empty() => format!("{REDACTED}@{host}"),
+            None => authority.to_string(),
+        },
+        None => authority.to_string(),
+    };
+    let path_query = match path_query.split_once('?') {
+        Some((path, query)) => format!("{}?{}", redact_path(path), redact_params(query)),
+        None => redact_path(path_query),
+    };
+    let mut out = format!("{scheme}://{authority}{path_query}");
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(&redact_params(fragment));
+    }
+    out
+}
+
+/// Redige segredos em texto livre (mensagem de erro do reqwest, log):
+/// URLs embutidas (query token/userinfo), `Bearer`/`Basic` e pares
+/// `Nome-Sensível: valor` / `Nome-Sensível=valor`. É a última linha de
+/// defesa antes de erro/log/snapshot chegarem à UI ou ao disco.
+pub fn redact_secrets(text: &str) -> String {
+    // 1) URLs embutidas: do esquema até o primeiro delimitador.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = ["http://", "https://", "socks5://", "socks5h://"]
+            .iter()
+            .filter_map(|scheme| rest.find(scheme).map(|i| (i, scheme.len())))
+            .min_by_key(|(i, _)| *i);
+        let Some((start, _)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(tail.len());
+        out.push_str(&redact_url(&tail[..end]));
+        rest = &tail[end..];
+    }
+    // 2) Esquemas de autenticação e headers sensíveis em texto livre.
+    // Estado: o token seguinte a "Bearer"/"Basic" ou a "Nome-Sensível:"
+    // é o segredo e é mascarado inteiro.
+    let mut result = String::with_capacity(out.len());
+    let mut mask_next = false;
+    // Depois de `Cookie:`/`Set-Cookie:`, TODOS os pares `nome=valor`
+    // seguintes são segredo (não só o primeiro): `sid=1; theme=dark; x=2`.
+    let mut mask_cookie_pairs = false;
+    for token in out.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = token.trim_end();
+        let suffix = &token[trimmed.len()..];
+        if mask_cookie_pairs && !trimmed.is_empty() {
+            if trimmed == ";" {
+                result.push_str(token);
+                continue;
+            }
+            if trimmed.contains('=') {
+                result.push_str(REDACTED);
+                if trimmed.ends_with(';') {
+                    result.push(';');
+                }
+                result.push_str(suffix);
+                continue;
+            }
+            mask_cookie_pairs = false;
+        }
+        if mask_next && !trimmed.is_empty() {
+            // "Authorization: Bearer <segredo>": o esquema não é o segredo;
+            // mantém a máscara armada para o token seguinte.
+            if trimmed.eq_ignore_ascii_case("bearer") || trimmed.eq_ignore_ascii_case("basic") {
+                result.push_str(token);
+                continue;
+            }
+            result.push_str(REDACTED);
+            result.push_str(suffix);
+            mask_next = false;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            mask_next = true;
+            result.push_str(token);
+            continue;
+        }
+        // "Nome-Sensível:" (valor no próximo token) ou "Nome-Sensível:valor"
+        // / "Nome-Sensível=valor" num token só.
+        let mut handled = false;
+        for sep in [':', '='] {
+            if let Some((name, value)) = trimmed.split_once(sep) {
+                if is_sensitive_header(name) {
+                    let is_cookie = name.eq_ignore_ascii_case("cookie")
+                        || name.eq_ignore_ascii_case("set-cookie");
+                    if value.is_empty() {
+                        if is_cookie {
+                            mask_cookie_pairs = true;
+                        } else {
+                            mask_next = true;
+                        }
+                        result.push_str(token);
+                    } else {
+                        result.push_str(&format!("{name}{sep}{REDACTED}{suffix}"));
+                        if is_cookie {
+                            mask_cookie_pairs = true;
+                        }
+                    }
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if !handled {
+            result.push_str(token);
+        }
+    }
+    result
+}
+
+/// Headers conhecidos sem segredo que podem aparecer em claro no snapshot.
+/// Qualquer outro — inclusive customizado "inocente" como `X-Custom-Header`
+/// ou `Author` — sai mascarado: o snapshot é exibição, e valor customizado
+/// pode carregar credencial com nome que nenhuma lista prevê.
+fn header_clear_in_snapshot(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
+            | "dnt"
+            | "upgrade-insecure-requests"
+            | "origin"
+            | "x-requested-with"
+    )
+}
+
+/// Mascara um `headers_json` para o snapshot: os nomes continuam visíveis
+/// (o usuário vê quais headers o download usa); só a allowlist conhecida
+/// sai em claro, `Referer` sai com a URL redigida e todo o resto vira
+/// `***`. JSON inválido vira `{}` — nunca devolver o texto cru, que pode
+/// conter o segredo. `BTreeMap`: saída ordenada e determinística.
+pub fn redact_headers_json(headers_json: &str) -> String {
+    let Ok(map) =
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(headers_json)
+    else {
+        return "{}".to_string();
+    };
+    let redacted: std::collections::BTreeMap<String, String> = map
+        .into_iter()
+        .map(|(name, value)| {
+            if value.is_empty() || header_clear_in_snapshot(&name) {
+                (name, value)
+            } else if name.trim().eq_ignore_ascii_case("referer") {
+                (name, redact_url(&value))
+            } else {
+                (name, REDACTED.to_string())
+            }
+        })
+        .collect();
+    serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_header_names() {
+        for name in [
+            "Authorization",
+            "proxy-authorization",
+            "Cookie",
+            "X-Api-Key",
+            "x-auth-token",
+            "X-Session-Id",
+            "X-CSRF-Token",
+            "ApiKey",
+        ] {
+            assert!(is_sensitive_header(name), "{name} deveria ser sensível");
+        }
+        for name in ["Accept", "User-Agent", "Referer", "Author", "X-Custom-Header"] {
+            assert!(!is_sensitive_header(name), "{name} não é sensível");
+        }
+    }
+
+    #[test]
+    fn redact_url_masks_token_and_userinfo() {
+        assert_eq!(
+            redact_url("https://user:senha@cdn.example.com/f.bin?token=abc123&v=2#t=9"),
+            "https://user:***@cdn.example.com/f.bin?token=***&v=2#t=9"
+        );
+        assert_eq!(
+            redact_url("https://example.com/f.bin?X-Amz-Signature=deadbeef&download=1"),
+            "https://example.com/f.bin?X-Amz-Signature=***&download=1"
+        );
+        assert_eq!(
+            redact_url("https://example.com/f.bin?v=2"),
+            "https://example.com/f.bin?v=2"
+        );
+        // Bypass: api-key/key_id por segmento; userinfo só com o token;
+        // token opaco longo no caminho.
+        assert_eq!(
+            redact_url("https://example.com/f?api-key=abc&key_id=xyz&monkey=1"),
+            "https://example.com/f?api-key=***&key_id=***&monkey=1"
+        );
+        assert_eq!(
+            redact_url("https://tok3nSecreto@example.com/f.bin"),
+            "https://***@example.com/f.bin"
+        );
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4";
+        assert_eq!(
+            redact_url(&format!("https://cdn.example.com/{jwt}/f.bin")),
+            "https://cdn.example.com/***/f.bin"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_in_error_text() {
+        let msg = "rede: error sending request for url \
+                   (https://cdn.example.com/f?token=segredo123) via proxy \
+                   http://user:senha@proxy.local:8080 Authorization: Bearer abc";
+        let out = redact_secrets(msg);
+        assert!(!out.contains("segredo123"), "{out}");
+        assert!(!out.contains("senha"), "{out}");
+        assert!(!out.contains("Bearer abc"), "{out}");
+        assert!(out.contains("token=***"), "{out}");
+        // Cookie em texto livre: todos os pares mascarados, não só o 1º.
+        let out = redact_secrets("falhou Cookie: sid=abc; theme=dark; auth=xyz fim");
+        assert!(!out.contains("abc") && !out.contains("dark") && !out.contains("xyz"), "{out}");
+        assert!(out.contains("fim"), "{out}");
+        let out = redact_secrets("Set-Cookie: sid=abc; Path=/; HttpOnly");
+        assert!(!out.contains("abc"), "{out}");
+    }
+
+    #[test]
+    fn redact_headers_json_masks_only_sensitive() {
+        // Só a allowlist conhecida em claro: customizado "inocente" também
+        // mascara; Referer sai com token redigido.
+        let out = redact_headers_json(
+            r#"{"Authorization":"Bearer abc","Cookie":"sid=1","X-Api-Key":"k","X-Custom-Header":"valor","Author":"alguem","Accept":"*/*","Referer":"https://a.example/p?token=segredo"}"#,
+        );
+        for leaked in ["abc", "sid=1", "valor", "alguem", "segredo"] {
+            assert!(!out.contains(leaked), "{leaked} vazou: {out}");
+        }
+        assert!(out.contains(r#""Accept":"*/*""#), "{out}");
+        assert!(out.contains("token=***"), "{out}");
+        assert_eq!(redact_headers_json("não é json"), "{}");
+    }
+
+    #[test]
+    fn sanitize_limits_length_and_control() {
+        let long = format!("{}.bin", "a".repeat(300));
+        let out = sanitize_file_name(&long);
+        assert!(out.chars().count() <= 180, "{}", out.len());
+        assert!(out.ends_with(".bin"), "{out}");
+        assert_eq!(sanitize_file_name("a\u{7}b/c"), "a_b_c");
+        // Multibyte: teto em bytes, corte em fronteira de caractere.
+        let multi = format!("{}.bin", "é".repeat(200));
+        let out = sanitize_file_name(&multi);
+        assert!(out.len() <= 180, "{} bytes", out.len());
+        assert!(out.ends_with(".bin"), "{out}");
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        let emoji = format!("{}.mp4", "\u{1F600}".repeat(100));
+        let out = sanitize_file_name(&emoji);
+        assert!(out.len() <= 180 && out.ends_with(".mp4"), "{out}");
     }
 }

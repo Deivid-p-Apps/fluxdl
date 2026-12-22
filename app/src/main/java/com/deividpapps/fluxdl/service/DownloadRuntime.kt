@@ -165,7 +165,10 @@ object DownloadRuntime {
         try {
             val listener = object : DownloadListener {
                 override fun onSnapshot(snapshot: DownloadSnapshot) {
-                    onSnapshotInternal(appContext, snapshot)
+                    // Callback protegido: exceção aqui nunca derruba o
+                    // worker do motor que emitiu o snapshot.
+                    runCatching { onSnapshotInternal(appContext, snapshot) }
+                        .onFailure { Log.w("FluxDL", "callback de snapshot falhou", it) }
                 }
             }
             val dbFile = File(appContext.filesDir, "fluxdl.db")

@@ -657,6 +657,11 @@ async fn redirect_cross_host_isolates_credentials() {
     s.headers.insert("Cookie".into(), "sid=abc".into());
     s.headers.insert("Authorization".into(), "Bearer secret".into());
     s.headers.insert("Proxy-Authorization".into(), "Basic xyz".into());
+    s.headers.insert("X-Api-Key".into(), "chave-secreta".into());
+    s.headers.insert("X-Custom-Header".into(), "valor".into());
+    s.headers
+        .insert("Referer".into(), "http://a.example:8080/pagina?token=segredo".into());
+    s.headers.insert("Accept-Language".into(), "pt-BR".into());
     let id = engine.add_download(s, None).unwrap();
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
@@ -702,6 +707,43 @@ async fn redirect_cross_host_isolates_credentials() {
             r.method,
             r.path
         );
+        // Allowlist cross-host (C1): nenhum header customizado viaja,
+        // nem os que não parecem credencial.
+        for leaked in ["x-api-key", "x-custom-header"] {
+            assert!(
+                r.headers.get(leaked).is_none(),
+                "{leaked} vazou para o host B em {} {}",
+                r.method,
+                r.path
+            );
+        }
+        // Referer cross-host vira só a origem DERIVADA DO VALOR (não a
+        // origem da URL do download, que seria 127.0.0.1): valor exato.
+        assert_eq!(
+            r.headers.get("referer").map(String::as_str),
+            Some("http://a.example:8080/"),
+            "Referer cross-host deveria ser só a origem do valor em {} {}",
+            r.method,
+            r.path
+        );
+        // A allowlist continua viajando (UA/Accept-Language não são segredo).
+        assert_eq!(
+            r.headers.get("accept-language").map(String::as_str),
+            Some("pt-BR"),
+            "Accept-Language deveria viajar cross-host em {} {}",
+            r.method,
+            r.path
+        );
+    }
+    // No host inicial os customizados chegam normalmente.
+    for r in &reqs_a {
+        assert_eq!(
+            r.headers.get("x-api-key").map(String::as_str),
+            Some("chave-secreta"),
+            "X-Api-Key ausente no host inicial em {} {}",
+            r.method,
+            r.path
+        );
     }
 }
 
@@ -728,6 +770,8 @@ async fn same_host_redirect_forwards_set_cookie_to_next_hop() {
     let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
     let mut s = spec(format!("{base}/start"), &out, 2, None);
     s.headers.insert("Cookie".into(), "orig=abc".into());
+    s.headers.insert("X-Api-Key".into(), "chave-secreta".into());
+    s.headers.insert("X-Custom-Header".into(), "valor".into());
     let id = engine.add_download(s, None).unwrap();
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
@@ -754,6 +798,17 @@ async fn same_host_redirect_forwards_set_cookie_to_next_hop() {
     assert!(
         hop_cookie.contains("orig=abc"),
         "Cookie same-host original deveria permanecer: {hop_cookie:?}"
+    );
+    // Same-host: headers customizados continuam viajando no redirect.
+    assert_eq!(
+        hop.headers.get("x-api-key").map(String::as_str),
+        Some("chave-secreta"),
+        "X-Api-Key same-host deveria permanecer no hop"
+    );
+    assert_eq!(
+        hop.headers.get("x-custom-header").map(String::as_str),
+        Some("valor"),
+        "header customizado same-host deveria permanecer no hop"
     );
 }
 
@@ -1007,14 +1062,100 @@ async fn redirect_cookie_jar_survives_pause_and_resume() {
 #[test]
 fn redirect_credential_policy_is_exact_host_no_downgrade() {
     use fluxdl_core::engine::is_same_host_no_downgrade as allowed;
-    assert!(allowed("https", "example.com", "https", "example.com"));
-    assert!(allowed("https", "Example.COM", "https", "example.com"));
-    assert!(allowed("http", "example.com", "https", "example.com"));
-    assert!(!allowed("https", "example.com", "http", "example.com"));
-    assert!(!allowed("https", "example.com", "https", "cdn.example.com"));
-    assert!(!allowed("https", "a.example.com", "https", "b.example.com"));
-    assert!(!allowed("https", "example.com", "https", "example.org"));
-    assert!(!allowed("https", "", "https", "example.com"));
+    assert!(allowed("https", "example.com", 443, "https", "example.com", 443));
+    assert!(allowed("https", "Example.COM", 443, "https", "example.com", 443));
+    // Upgrade nas portas padrão dos dois esquemas continua permitido.
+    assert!(allowed("http", "example.com", 80, "https", "example.com", 443));
+    assert!(!allowed("https", "example.com", 443, "http", "example.com", 80));
+    assert!(!allowed("https", "example.com", 443, "https", "cdn.example.com", 443));
+    assert!(!allowed("https", "a.example.com", 443, "https", "b.example.com", 443));
+    assert!(!allowed("https", "example.com", 443, "https", "example.org", 443));
+    assert!(!allowed("https", "", 443, "https", "example.com", 443));
+    // Porta efetiva: trocar de porta é trocar de origem.
+    assert!(!allowed("https", "example.com", 443, "https", "example.com", 8443));
+    assert!(!allowed("http", "example.com", 8080, "http", "example.com", 80));
+    assert!(!allowed("http", "example.com", 8080, "https", "example.com", 443));
+    assert!(allowed("http", "example.com", 8080, "https", "example.com", 8080));
+}
+
+#[test]
+fn referer_cross_host_origin_from_value_and_downgrade_suppressed() {
+    use fluxdl_core::engine::referer_origin_cross_host as origin;
+    assert_eq!(
+        origin("https://a.example:8443/pagina?token=segredo", "https").as_deref(),
+        Some("https://a.example:8443/")
+    );
+    assert_eq!(
+        origin("http://a.example/pagina", "https").as_deref(),
+        Some("http://a.example/")
+    );
+    // Downgrade https->http: suprimido, como nos navegadores.
+    assert_eq!(origin("https://a.example/pagina", "http"), None);
+    assert_eq!(origin("javascript:alert(1)", "https"), None);
+    assert_eq!(origin("não é url", "https"), None);
+}
+
+#[test]
+fn redirect_policy_only_follows_navigation_statuses() {
+    use fluxdl_core::engine::is_followable_redirect as follow;
+    for status in [301, 302, 303, 307, 308] {
+        assert!(follow(status), "{status} deveria ser seguido");
+    }
+    // 304/305/306 não são navegação (C4): seguir 305 entregaria a
+    // requisição a um proxy escolhido pelo servidor.
+    for status in [200, 300, 304, 305, 306, 404] {
+        assert!(!follow(status), "{status} não deveria ser seguido");
+    }
+}
+
+#[test]
+fn cross_host_allowlist_is_short() {
+    use fluxdl_core::engine::header_allowed_cross_host as allowed;
+    for name in ["Accept", "Accept-Language", "User-Agent", "Cache-Control"] {
+        assert!(allowed(name), "{name} deveria viajar cross-host");
+    }
+    for name in [
+        "Authorization",
+        "Cookie",
+        "X-Api-Key",
+        "X-Custom-Header",
+        "If-None-Match",
+    ] {
+        assert!(!allowed(name), "{name} não deveria viajar cross-host");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_and_log_have_no_secrets() {
+    // URL com token + headers sensíveis: o download usa os valores reais,
+    // mas snapshot/log exibidos não contêm segredo (C2).
+    let data = pattern(200_000, 0);
+    let url = start_server(slow_state(data.clone(), false)).await;
+    let dir = test_dir("snapshot-redact");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut s = spec(format!("{url}/file.bin?token=segredo123&v=2"), &out, 2, None);
+    s.headers.insert("Authorization".into(), "Bearer abc".into());
+    s.headers.insert("Cookie".into(), "sid=xyz".into());
+    s.headers.insert("X-Api-Key".into(), "chave".into());
+    let id = engine.add_download(s, None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+    assert!(!snap.url.contains("segredo123"), "url vazou: {}", snap.url);
+    assert!(snap.url.contains("token=***"), "url: {}", snap.url);
+    assert!(snap.url.contains("v=2"), "url: {}", snap.url);
+    assert!(
+        !snap.headers_json.contains("abc")
+            && !snap.headers_json.contains("sid=xyz")
+            && !snap.headers_json.contains("chave"),
+        "headers vazaram: {}",
+        snap.headers_json
+    );
+    assert!(!snap.log_text.contains("segredo123"), "log: {}", snap.log_text);
+    // Salvar a URL mascarada de volta é recusado (não destrói o token).
+    assert!(engine.update_url(&id, &snap.url, None).is_err());
 }
 
 fn start_std_cookie_server(data: Vec<u8>) -> String {

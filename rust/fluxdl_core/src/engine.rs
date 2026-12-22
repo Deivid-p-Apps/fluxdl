@@ -20,8 +20,8 @@ use tokio::sync::Notify;
 use crate::db::{row_to_snapshot, Db, DownloadRow};
 use crate::ffi::CookieProvider;
 use crate::model::{
-    now_ms, sanitize_file_name, status as st, ChunkInfo, DownloadSnapshot, DownloadSpec,
-    ProbeOutcome, ProbeResult,
+    now_ms, redact_secrets, sanitize_file_name, status as st, ChunkInfo,
+    DownloadSnapshot, DownloadSpec, ProbeOutcome, ProbeResult, REDACTED,
 };
 use crate::ratelimit::{wait_cancelled, RateLimiter};
 use crate::target::{SyncOutcome, Target};
@@ -54,6 +54,10 @@ struct RangeValidator {
 /// run_download reinicia limpo (re-probe + do zero), com teto de
 /// reinícios — nunca mistura bytes de duas versões.
 const VERSION_CHANGED: &str = "VERSION_CHANGED";
+
+/// Teto de comprimento de URL aceita (C7): links assinados reais cabem
+/// com folga; acima disso é abuso/erro de colagem, não download.
+const MAX_URL_LEN: usize = 8192;
 
 /// Teto de frequência do fdatasync que autoriza persistir progresso (A5):
 /// no máximo ~4 syncs/s por arquivo, qualquer que seja o número de
@@ -1008,7 +1012,9 @@ impl CoreEngine {
     pub fn set_limits(&self, max_concurrent: i32, global_speed_bps: i64, proxy: Option<String>) {
         {
             let mut l = self.limits.lock().unwrap();
-            l.max_concurrent = max_concurrent.clamp(1, 32);
+            // Teto alinhado à UI (1..=8): simultâneos × conexões por item é o
+            // total de sockets do motor; 32×32=1024 era o C7 da auditoria.
+            l.max_concurrent = max_concurrent.clamp(1, 8);
             l.global_bps = global_speed_bps.max(0);
             l.proxy = proxy;
         }
@@ -1018,12 +1024,18 @@ impl CoreEngine {
 
     pub fn add_download(&self, spec: DownloadSpec, fd: Option<i32>) -> Result<String, String> {
         // Validação antes de qualquer efeito (fd, arquivo de destino, linha no DB).
+        if spec.url.len() > MAX_URL_LEN {
+            return Err("URL longa demais".to_string());
+        }
         if !is_http_url(&spec.url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
         build_headers(&spec.headers)?;
+        // BTreeMap: JSON ordenado/determinístico no DB e no snapshot.
+        let sorted: std::collections::BTreeMap<&String, &String> =
+            spec.headers.iter().collect();
         let headers_json =
-            serde_json::to_string(&spec.headers).map_err(|e| format!("cabeçalhos: {e}"))?;
+            serde_json::to_string(&sorted).map_err(|e| format!("cabeçalhos: {e}"))?;
         if fd.is_none() && spec.output_path.is_none() {
             return Err("sem destino: informe output_path ou um fd válido".to_string());
         }
@@ -1063,7 +1075,7 @@ impl CoreEngine {
             etag: None,
             last_modified: None,
             connections: spec.connections.clamp(1, 32),
-            priority: spec.priority,
+            priority: spec.priority.clamp(-1, 1),
             per_item_speed_bps: spec.per_item_speed_bps.max(0),
             expected_sha256: spec.expected_sha256.clone(),
             actual_sha256: None,
@@ -1213,6 +1225,20 @@ impl CoreEngine {
     }
 
     pub fn update_url(&self, id: &str, new_url: &str, fd: Option<i32>) -> Result<(), String> {
+        if new_url.len() > MAX_URL_LEN {
+            return Err("URL longa demais".to_string());
+        }
+        // O snapshot exibe a URL com segredos mascarados (C2); salvar essa
+        // versão destruiria o token real. Recusar o marcador explicitamente.
+        if new_url.contains(&format!("={REDACTED}"))
+            || new_url.contains(&format!(":{REDACTED}@"))
+            || new_url.contains(&format!("://{REDACTED}@"))
+            || new_url.contains(&format!("/{REDACTED}/"))
+        {
+            return Err(
+                "URL contém valor mascarado (***): cole o link completo".to_string(),
+            );
+        }
         if !is_http_url(new_url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
@@ -1384,6 +1410,9 @@ impl CoreEngine {
     }
 
     pub fn probe_spec(&self, spec: &DownloadSpec) -> Result<ProbeResult, String> {
+        if spec.url.len() > MAX_URL_LEN {
+            return Err("URL longa demais".to_string());
+        }
         if !is_http_url(&spec.url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
@@ -1416,6 +1445,9 @@ impl CoreEngine {
             final_url: String::new(),
             cookies_json: "{}".to_string(),
         };
+        if spec.url.len() > MAX_URL_LEN {
+            return err_outcome("URL longa demais".to_string());
+        }
         if !is_http_url(&spec.url) {
             return err_outcome("URL inválida: use http:// ou https://".to_string());
         }
@@ -1962,9 +1994,16 @@ impl CoreEngine {
         let creds_allowed = is_same_host_no_downgrade(
             &original_scheme,
             &original_host,
+            parsed_original
+                .as_ref()
+                .and_then(|u| u.port_or_known_port())
+                .unwrap_or(0),
             &final_scheme,
-            &final_host
-
+            &final_host,
+            parsed_final
+                .as_ref()
+                .and_then(|u| u.port_or_known_port())
+                .unwrap_or(0),
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
             && final_scheme.eq_ignore_ascii_case("http");
@@ -1987,8 +2026,9 @@ impl CoreEngine {
             }
         }
         if !creds_allowed {
-            let _ = header_map.remove("authorization");
-            let _ = header_map.remove("proxy-authorization");
+            // Host final diferente (ou downgrade): só a allowlist viaja;
+            // o Cookie abaixo é remontado só com o jar do host final.
+            retain_cross_host_headers(&mut header_map, &final_scheme);
         }
         match format_cookie_header(&merged_cookies) {
             Some(value) => {
@@ -3516,10 +3556,14 @@ fn build_client_inner(
     if let Some(p) = proxy {
         let p = p.trim();
         if !p.is_empty() {
-            builder = builder.proxy(Proxy::all(p).map_err(|e| format!("proxy: {e}"))?);
+            builder = builder.proxy(
+                Proxy::all(p).map_err(|e| redact_secrets(&format!("proxy: {e}")))?,
+            );
         }
     }
-    builder.build().map_err(|e| format!("cliente HTTP: {e}"))
+    builder
+        .build()
+        .map_err(|e| redact_secrets(&format!("cliente HTTP: {e}")))
 }
 
 fn build_client(proxy: Option<&str>) -> Result<Client, String> {
@@ -3834,14 +3878,27 @@ fn format_cookie_header(cookies: &HashMap<String, String>) -> Option<HeaderValue
     HeaderValue::from_str(&parts.join("; ")).ok()
 }
 
+fn default_port(scheme: &str) -> u16 {
+    if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    }
+}
+
 /// Política de credenciais originais em redirect/navegação:
-/// host EXATO (subdomínio não é same-site) e sem downgrade https -> http
-/// (http -> https é permitido). Sem PSL: comparação direta de strings.
+/// host EXATO (subdomínio não é same-site), porta EFETIVA igual e sem
+/// downgrade https -> http. Trocar de porta é trocar de origem
+/// (`example.com:8443` não recebe credencial de `example.com`), com uma
+/// exceção: upgrade http->https nas portas padrão dos dois esquemas
+/// (80 -> 443) continua permitido. Sem PSL: comparação direta.
 pub fn is_same_host_no_downgrade(
     original_scheme: &str,
     original_host: &str,
+    original_port: u16,
     scheme: &str,
     host: &str,
+    port: u16,
 ) -> bool {
     if original_host.is_empty() || host.is_empty() {
         return false;
@@ -3851,13 +3908,89 @@ pub fn is_same_host_no_downgrade(
     }
     let downgrade = original_scheme.eq_ignore_ascii_case("https")
         && scheme.eq_ignore_ascii_case("http");
-    !downgrade
+    if downgrade {
+        return false;
+    }
+    let original_port = if original_port == 0 {
+        default_port(original_scheme)
+    } else {
+        original_port
+    };
+    let port = if port == 0 { default_port(scheme) } else { port };
+    original_port == port
+        || (original_port == default_port(original_scheme) && port == default_port(scheme))
+}
+
+/// Headers que podem viajar para outro host (ou num downgrade https->http):
+/// allowlist curta de headers sem segredo e sem vínculo com o recurso.
+/// Qualquer outro header customizado (`X-Api-Key`, `Referer` com token na
+/// URL, validadores, etc.) só vai para o host exato sem downgrade (C1) —
+/// na dúvida, não vaza. `Range`/`If-Range` são tratados à parte.
+pub fn header_allowed_cross_host(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
+            | "dnt"
+            | "upgrade-insecure-requests"
+    )
+}
+
+/// Remove de `headers` tudo que não está na allowlist cross-host. O
+/// `Referer` é a exceção parcial: vira só a origem DERIVADA DO PRÓPRIO
+/// VALOR (`scheme://host[:porta]/`, como no Kotlin) — preserva a
+/// checagem anti-hotlink por host sem vazar caminho/query (que podem
+/// carregar token) e sem inventar origem a partir da URL do download.
+/// Referer https para destino http é suprimido (downgrade), como nos
+/// navegadores.
+/// Origem do Referer para envio cross-host, derivada do próprio valor;
+/// `None` em downgrade https->http ou valor inválido/não-http.
+pub fn referer_origin_cross_host(value: &str, target_scheme: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    if url.scheme() == "https" && target_scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    Some(format!("{}/", url.origin().ascii_serialization()))
+}
+
+pub fn retain_cross_host_headers(headers: &mut HeaderMap, target_scheme: &str) {
+    let referer_origin = headers
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| referer_origin_cross_host(value, target_scheme));
+    let drop: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| !header_allowed_cross_host(name.as_str()))
+        .cloned()
+        .collect();
+    for name in drop {
+        let _ = headers.remove(&name);
+    }
+    if let Some(origin) = referer_origin {
+        if let Ok(value) = HeaderValue::from_str(&origin) {
+            headers.insert(HeaderName::from_static("referer"), value);
+        }
+    }
+}
+
+/// Status de redirect que seguimos (C4): 304 (Not Modified), 305 (Use
+/// Proxy) e 306 não são navegação — seguir um 305 mandaria a requisição
+/// para um proxy escolhido pelo servidor. Eles voltam como resposta e
+/// viram erro HTTP classificado, sem loop de retry cego.
+pub fn is_followable_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 /// Envia a requisição seguindo redirects manualmente (até 10) com isolamento
 /// de credenciais:
-/// - `Authorization`/`Proxy-Authorization` originais só vão para host EXATO e
-///   sem downgrade https -> http;
+/// - headers originais fora da allowlist (credenciais e qualquer
+///   customizado) só vão para host EXATO e sem downgrade https -> http;
 /// - `Cookie` original só vai para host EXATO e sem downgrade;
 /// - cookies recebidos via `Set-Cookie` ficam no `jar` (host exato, com
 ///   Secure/Path/expiração; Domain ignorado/PSL não usado);
@@ -3872,12 +4005,14 @@ async fn send_following_with_jar(
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
 ) -> Result<reqwest::Response, String> {
-    let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
+    let mut current = reqwest::Url::parse(url)
+        .map_err(|e| redact_secrets(&format!("URL inválida: {e}")))?;
     let original_scheme = current.scheme().to_ascii_lowercase();
     let original_host = current
         .host_str()
         .unwrap_or("")
         .to_ascii_lowercase();
+    let original_port = current.port_or_known_port().unwrap_or(0);
     let original_cookies = headers
         .get("cookie")
         .and_then(|v| v.to_str().ok())
@@ -3902,16 +4037,16 @@ async fn send_following_with_jar(
         let creds_allowed = is_same_host_no_downgrade(
             &original_scheme,
             &original_host,
+            original_port,
             &scheme,
-            &host
-
+            &host,
+            current.port_or_known_port().unwrap_or(0),
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
             && scheme.eq_ignore_ascii_case("http");
         let mut hop_headers = static_headers.clone();
         if !creds_allowed {
-            let _ = hop_headers.remove("authorization");
-            let _ = hop_headers.remove("proxy-authorization");
+            retain_cross_host_headers(&mut hop_headers, &scheme);
         }
         let provider_cookies = if downgrade {
             HashMap::new()
@@ -3955,7 +4090,10 @@ async fn send_following_with_jar(
                 }
             }
         }
-        let resp = req.send().await.map_err(|e| format!("rede: {e}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| redact_secrets(&format!("rede: {e}")))?;
         // Captura Set-Cookie com metadados para o jar deste host exato.
         for value in resp.headers().get_all("set-cookie") {
             if let Ok(text) = value.to_str() {
@@ -3976,7 +4114,7 @@ async fn send_following_with_jar(
             }
         }
         let status = resp.status();
-        if status.is_redirection() {
+        if is_followable_redirect(status.as_u16()) {
             let loc = resp
                 .headers()
                 .get(LOCATION)
@@ -3985,7 +4123,7 @@ async fn send_following_with_jar(
             if let Some(loc) = loc {
                 let next = current
                     .join(&loc)
-                    .map_err(|e| format!("redirect inválido: {e}"))?;
+                    .map_err(|e| redact_secrets(&format!("redirect inválido: {e}")))?;
                 current = next;
                 if status == reqwest::StatusCode::SEE_OTHER {
                     method = Method::GET;
@@ -4013,8 +4151,17 @@ async fn send_following(
 }
 
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
+    // Limites sãos (C7): header é metadado, não canal de dados.
+    const MAX_HEADERS: usize = 64;
+    const MAX_HEADER_VALUE_LEN: usize = 8192;
+    if map.len() > MAX_HEADERS {
+        return Err(format!("headers demais (máx. {MAX_HEADERS})"));
+    }
     let mut out = HeaderMap::new();
     for (k, v) in map {
+        if v.len() > MAX_HEADER_VALUE_LEN {
+            return Err(format!("valor longo demais em '{k}'"));
+        }
         let name = HeaderName::from_bytes(k.trim().as_bytes())
             .map_err(|e| format!("cabeçalho inválido '{k}': {e}"))?;
         let value =

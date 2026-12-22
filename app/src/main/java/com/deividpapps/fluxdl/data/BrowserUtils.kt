@@ -334,10 +334,33 @@ fun schemeFromUrl(url: String): String? {
     return scheme.takeIf { it == "http" || it == "https" }
 }
 
+private fun defaultPort(scheme: String): Int = if (scheme == "https") 443 else 80
+
+/** Porta efetiva da URL (explícita ou padrão do esquema), ou null. */
+fun effectivePortFromUrl(url: String): Int? {
+    val scheme = schemeFromUrl(url) ?: return null
+    val trimmed = url.trim()
+    val afterScheme = trimmed.substring(trimmed.indexOf("://") + 3)
+    val authority = afterScheme
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringAfterLast('@')
+    val portText = if (authority.startsWith("[")) {
+        authority.substringAfter(']', "").removePrefix(":")
+    } else {
+        authority.substringAfter(':', "")
+    }
+    if (portText.isEmpty()) return defaultPort(scheme)
+    return portText.toIntOrNull()?.takeIf { it in 1..65535 }
+}
+
 /**
- * Credenciais originais (Cookie/Authorization/Proxy-Authorization) só podem
- * seguir para o MESMO host e sem downgrade https -> http (subdomínio conta
- * como host diferente; sem PSL). Porta é ignorada (credencial é por host).
+ * Credenciais originais só podem seguir para o MESMO host, MESMA porta
+ * efetiva e sem downgrade https -> http (subdomínio conta como host
+ * diferente; sem PSL). Trocar de porta é trocar de origem, com uma
+ * exceção: upgrade http->https nas portas padrão (80 -> 443). Espelha
+ * `is_same_host_no_downgrade` do motor.
  */
 fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
     val fromHost = hostFromUrl(fromUrl) ?: return false
@@ -345,7 +368,11 @@ fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
     if (fromHost != toHost) return false
     val fromScheme = schemeFromUrl(fromUrl) ?: return false
     val toScheme = schemeFromUrl(toUrl) ?: return false
-    return !(fromScheme == "https" && toScheme == "http")
+    if (fromScheme == "https" && toScheme == "http") return false
+    val fromPort = effectivePortFromUrl(fromUrl) ?: return false
+    val toPort = effectivePortFromUrl(toUrl) ?: return false
+    return fromPort == toPort ||
+        (fromPort == defaultPort(fromScheme) && toPort == defaultPort(toScheme))
 }
 
 /**
@@ -683,7 +710,7 @@ fun mergeProbeCookiesIntoEditedHeaders(
     val base = if (sameHostSafe) {
         currentHeadersText
     } else {
-        stripSensitiveHeadersForHostChange(currentHeadersText, null)
+        stripSensitiveHeadersForHostChange(currentHeadersText, null, schemeFromUrl(target))
     }
     val existing = extractCookieHeaderValue(base)
     val merged = LinkedHashMap<String, String>()
@@ -879,12 +906,27 @@ fun extractDomCandidates(json: String, pageUrl: String): List<String> {
 
 private const val MASKED_HEADER_VALUE = "••••"
 
-private val SENSITIVE_HEADER_NAMES = setOf("cookie", "authorization", "proxy-authorization")
+private val SENSITIVE_HEADER_NAMES = setOf(
+    "cookie", "set-cookie", "authorization", "proxy-authorization",
+    "www-authenticate", "proxy-authenticate"
+)
 
-/** Mascara valores de headers sensíveis (Cookie/Authorization/Proxy-Authorization). */
+private val SENSITIVE_HEADER_SEGMENTS = setOf(
+    "auth", "token", "secret", "password", "passwd", "credential",
+    "credentials", "session", "signature", "apikey", "key"
+)
+
+/** Header cujo valor é segredo (espelha `is_sensitive_header` do motor). */
+fun isSensitiveHeader(name: String): Boolean {
+    val lower = name.trim().lowercase(Locale.ROOT)
+    if (lower in SENSITIVE_HEADER_NAMES) return true
+    return lower.split('-', '_').any { it in SENSITIVE_HEADER_SEGMENTS }
+}
+
+/** Mascara valores de headers sensíveis (credencial/token/sessão). */
 fun maskSensitiveHeaders(headers: Map<String, String>): Map<String, String> {
     return headers.mapValues { (name, value) ->
-        if (name.trim().lowercase(Locale.ROOT) in SENSITIVE_HEADER_NAMES) {
+        if (isSensitiveHeader(name)) {
             if (value.isBlank()) "" else MASKED_HEADER_VALUE
         } else {
             value
@@ -892,17 +934,52 @@ fun maskSensitiveHeaders(headers: Map<String, String>): Map<String, String> {
     }
 }
 
+/** Headers que podem viajar para outro host (espelha a allowlist do motor). */
+private val CROSS_HOST_HEADER_ALLOWLIST = setOf(
+    "accept", "accept-language", "user-agent", "cache-control",
+    "pragma", "dnt", "upgrade-insecure-requests"
+)
+
 /**
- * Ao trocar de host (ex.: final_url do probe), remove Cookie/Authorization/
- * Proxy-Authorization antigos; adiciona o Cookie do novo host se houver.
+ * Ao trocar de host (ex.: final_url do probe), mantém só a allowlist
+ * cross-host (qualquer header customizado pode carregar segredo);
+ * adiciona o Cookie do novo host se houver.
  */
-fun stripSensitiveHeadersForHostChange(headersText: String, newCookie: String?): String {
+fun stripSensitiveHeadersForHostChange(
+    headersText: String,
+    newCookie: String?,
+    targetScheme: String? = null
+): String {
     val kept = headersText.lineSequence()
         .filter { it.isNotBlank() }
-        .filterNot { line ->
+        .mapNotNull { line ->
             val idx = line.indexOf(':')
-            idx > 0 &&
-                line.substring(0, idx).trim().lowercase(Locale.ROOT) in SENSITIVE_HEADER_NAMES
+            if (idx <= 0) return@mapNotNull line
+            val name = line.substring(0, idx).trim().lowercase(Locale.ROOT)
+            when {
+                name in CROSS_HOST_HEADER_ALLOWLIST -> line
+                // Referer vira só a origem derivada do valor (anti-hotlink
+                // sem vazar token); https -> http é suprimido (downgrade).
+                name == "referer" -> {
+                    val value = line.substring(idx + 1).trim()
+                    val origin = try {
+                        val uri = java.net.URI(value)
+                        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+                        if ((scheme == "http" || scheme == "https") && uri.host != null &&
+                            !(scheme == "https" && targetScheme == "http")
+                        ) {
+                            val port = if (uri.port > 0) ":${uri.port}" else ""
+                            "$scheme://${uri.host}$port/"
+                        } else {
+                            null
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    origin?.let { "Referer: $it" }
+                }
+                else -> null
+            }
         }
         .toMutableList()
     if (!newCookie.isNullOrBlank()) {

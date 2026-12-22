@@ -894,7 +894,11 @@ fun UpdateLinkDialog(initialUrl: String, onDismiss: () -> Unit, onConfirm: (Stri
         confirmButton = {
             Button(
                 onClick = { onConfirm(text.trim()) },
-                enabled = text.startsWith("http://") || text.startsWith("https://")
+                // O snapshot exibe a URL com segredos mascarados (***):
+                // salvar essa versão destruiria o token real do download.
+                enabled = (text.startsWith("http://") || text.startsWith("https://")) &&
+                    !text.contains("=***") && !text.contains(":***@") &&
+                    !text.contains("://***@") && !text.contains("/***/")
             ) { Text(stringResource(R.string.save)) }
         },
         dismissButton = {
