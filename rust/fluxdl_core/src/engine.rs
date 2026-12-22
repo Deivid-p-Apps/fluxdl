@@ -2225,6 +2225,8 @@ impl CoreEngine {
                 .clone()
                 .map(|states| {
                     states
+                        .lock()
+                        .unwrap()
                         .iter()
                         .map(|s| (s.idx, s.done.load(Ordering::Relaxed)))
                         .collect()
