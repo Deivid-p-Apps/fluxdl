@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FluxDL</string>
+
+    <string name="all">Todos</string>
+    <string name="downloading">Baixando</string>
+    <string name="queued">Na fila</string>
+    <string name="completed">Concluídos</string>
+    <string name="with_error">Com erro</string>
+    <string name="search_hint">Buscar downloads</string>
+    <string name="sort">Ordenar</string>
+    <string name="sort_recent">Mais recentes</string>
+    <string name="sort_name">Nome</string>
+    <string name="sort_size_asc">Menor tamanho</string>
+    <string name="sort_size_desc">Maior tamanho</string>
+
+    <string name="speed_total">Velocidade total</string>
+    <string name="active_now">Baixando agora</string>
+    <string name="free_space">Espaço livre</string>
+    <string name="in_queue_count">%1$d na fila</string>
+
+    <string name="new_download">Novo download</string>
+    <string name="link_url">Link (URL)</string>
+    <string name="link_hint">https://…</string>
+    <string name="paste">Colar</string>
+    <string name="fetch_info">Buscar informações</string>
+    <string name="file_name">Nome do arquivo</string>
+    <string name="folder">Pasta</string>
+    <string name="folder_default">Downloads/FluxDL</string>
+    <string name="connections">Conexões</string>
+    <string name="current_connections">%1$d / %2$d conexões</string>
+    <string name="priority">Prioridade</string>
+    <string name="priority_low">Baixa</string>
+    <string name="priority_normal">Normal</string>
+    <string name="priority_high">Alta</string>
+    <string name="schedule">Agendamento</string>
+    <string name="now">Agora</string>
+    <string name="in_1h">Daqui a 1 h</string>
+    <string name="in_3h">Daqui a 3 h</string>
+    <string name="optional_sha256">SHA-256 esperado (opcional)</string>
+    <string name="custom_headers">Cabeçalhos personalizados</string>
+    <string name="custom_headers_hint">Authorization: Bearer … (um por linha)</string>
+    <string name="advanced">Avançado</string>
+    <string name="add">Adicionar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="size_detected">Servidor: %1$s • %2$s</string>
+    <string name="ranges_yes">aceita retomada (Range)</string>
+    <string name="ranges_no">sem retomada (1 conexão)</string>
+    <string name="probe_failed">Não foi possível sondar o servidor: %1$s</string>
+    <string name="invalid_url">Cole um link http:// ou https:// válido</string>
+
+    <string name="details">Detalhes</string>
+    <string name="pause">Pausar</string>
+    <string name="resume">Retomar</string>
+    <string name="retry">Tentar de novo</string>
+    <string name="delete">Excluir</string>
+    <string name="delete_file_too">Apagar o arquivo junto</string>
+    <string name="open_file">Abrir arquivo</string>
+    <string name="update_link">Atualizar link</string>
+    <string name="new_link">Novo link (mesmo arquivo)</string>
+    <string name="connection_map">Mapa das conexões</string>
+    <string name="segment_label">Segmento %1$d</string>
+    <string name="headers">Cabeçalhos</string>
+    <string name="error_log">Registro de erros</string>
+    <string name="no_log">Nenhum evento registrado.</string>
+    <string name="url">URL</string>
+    <string name="save">Salvar</string>
+    <string name="close">Fechar</string>
+
+    <string name="status_queued">Na fila</string>
+    <string name="status_scheduled">Agendado</string>
+    <string name="status_downloading">Baixando</string>
+    <string name="status_verifying">Verificando</string>
+    <string name="status_paused">Pausado</string>
+    <string name="status_completed">Concluído</string>
+    <string name="status_failed">Erro</string>
+    <string name="status_cancelled">Cancelado</string>
+
+    <string name="cat_videos">Vídeos</string>
+    <string name="cat_audios">Áudios</string>
+    <string name="cat_documents">Documentos</string>
+    <string name="cat_archives">Compactados</string>
+    <string name="cat_apks">APKs</string>
+    <string name="cat_others">Outros</string>
+    <string name="categories">Categorias</string>
+    <string name="pinned">Fixados</string>
+    <string name="recent">Recentes</string>
+    <string name="pin">Fixar</string>
+    <string name="unpin">Desafixar</string>
+    <string name="home">Início</string>
+    <string name="settings">Configurações</string>
+    <string name="all_categories">Todas as categorias</string>
+    <string name="no_pinned">Toque em ••• → Fixar em um item.</string>
+
+    <string name="empty_title">Nenhum download ainda</string>
+    <string name="empty_desc">Cole um link ou compartilhe um arquivo da web para baixar aqui — com retomada, vários segmentos e sem anúncios.</string>
+    <string name="empty_filtered_title">Nada por aqui</string>
+    <string name="empty_filtered_desc">Nenhum item combina com o filtro/busca atual.</string>
+    <string name="clear_filters">Limpar filtros</string>
+
+    <string name="selected_count">%1$d selecionado(s)</string>
+    <string name="selection_pause">Pausar sel.</string>
+
+    <string name="appearance">Aparência</string>
+    <string name="theme_mode">Modo</string>
+    <string name="mode_system">Sistema</string>
+    <string name="mode_light">Claro</string>
+    <string name="mode_dark">Escuro</string>
+    <string name="accent_color">Cor de destaque</string>
+    <string name="accent_green">Verde</string>
+    <string name="accent_blue">Azul</string>
+    <string name="accent_purple">Roxo</string>
+    <string name="accent_amber">Âmbar</string>
+    <string name="language">Idioma</string>
+    <string name="language_pt">Português (Brasil)</string>
+
+    <string name="downloads_section">Downloads</string>
+    <string name="wifi_only">Somente no Wi-Fi</string>
+    <string name="wifi_only_desc">Pausa downloads em dados móveis</string>
+    <string name="max_concurrent">Downloads simultâneos</string>
+    <string name="default_connections">Conexões padrão</string>
+    <string name="global_speed_limit">Limite global de velocidade</string>
+    <string name="unlimited">Ilimitado</string>
+    <string name="auto_resume">Retomar após reiniciar</string>
+    <string name="auto_resume_desc">Continua automaticamente ao ligar o aparelho</string>
+
+    <string name="connections_section">Conexões</string>
+    <string name="proxy">Proxy</string>
+    <string name="proxy_hint">http://host:porta (vazio = direto)</string>
+    <string name="user_agent">User-Agent</string>
+
+    <string name="storage_section">Armazenamento</string>
+    <string name="clear_completed">Limpar concluídos</string>
+    <string name="clear_completed_done">%1$d item(ns) removido(s)</string>
+
+    <string name="notifications_section">Notificações</string>
+    <string name="notifications_enabled">Mostrar progresso</string>
+    <string name="notifications_desc">Velocidade e botões pausar/retomar/cancelar</string>
+
+    <string name="advanced_section">Avançado</string>
+    <string name="about_title">Sobre o FluxDL</string>
+    <string name="about_body">Versão 0.1.0 — motor de download em Rust (tokio + reqwest/rustls) com SQLite, ponte UniFFI para Kotlin/Compose. Sem anúncios.</string>
+
+    <string name="notif_channel_name">Downloads</string>
+    <string name="notif_channel_desc">Progresso dos downloads em andamento</string>
+    <string name="notif_title_one">Baixando %1$s</string>
+    <string name="notif_title_many">%1$d downloads em andamento</string>
+    <string name="notif_paused">FluxDL pausado</string>
+    <string name="notif_action_pause">Pausar</string>
+    <string name="notif_action_resume">Retomar</string>
+    <string name="notif_action_cancel">Cancelar</string>
+
+    <string name="engine_unavailable">Motor Rust indisponível</string>
+    <string name="engine_unavailable_desc">A biblioteca nativa (libfluxdl_core.so) não carregou neste aparelho. Reinstale o APK gerado pelo GitHub Actions (universal) e tente novamente.</string>
+    <string name="retry_downloads">Baixar arquivo</string>
+</resources>
