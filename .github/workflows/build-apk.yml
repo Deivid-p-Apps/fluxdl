@@ -56,8 +56,9 @@ jobs:
       - name: Resumir falha dos testes Rust
         if: failure()
         run: |
-          grep -E -A3 'FAILED|panicked|assertion|error\[|failures:|timeout aguardando' cargo-test.log \
-            | head -n 60 \
+          { grep -E -A2 'panicked|timeout aguardando|assertion|test result:' cargo-test.log || true
+            grep -E 'FAILED|error\[' cargo-test.log || true
+          } | head -n 60 \
             | while IFS= read -r linha; do
                 echo "::error::${linha//%/%25}"
               done

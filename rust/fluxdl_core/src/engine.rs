@@ -395,6 +395,11 @@ pub struct CoreEngine {
     /// Serializa o tick: dois ticks simultâneos não podem contar os mesmos
     /// slots livres e claimar downloads além do limite de simultâneos.
     tick_lock: tokio::sync::Mutex<()>,
+    /// Tick já enfileirado aguardando o tick_lock: spawn_tick
+    /// coalesce em vez de acumular tarefas (hammer de
+    /// resume/update_url criava uma fila de ticks disputando DB e
+    /// runtime com o worker que o delete aguarda no ack).
+    tick_queued: AtomicBool,
     /// Tombstones de exclusão em andamento: o delete marca o id ANTES de
     /// esperar o ack e só limpa depois de remover a linha. Resume/
     /// update_url/tick respeitam a marca, então nenhum worker novo nasce
@@ -463,6 +468,7 @@ impl CoreEngine {
             }),
             global_limiter: Arc::new(RateLimiter::new(0)),
             tick_lock: tokio::sync::Mutex::new(()),
+            tick_queued: AtomicBool::new(false),
             deleting: Mutex::new(HashSet::new()),
             lifecycle_lock: Mutex::new(()),
             counter: AtomicU64::new(0),
@@ -507,12 +513,25 @@ impl CoreEngine {
     }
 
     fn spawn_tick(&self) {
+        if self
+            .tick_queued
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            // Já há tick enfileirado: ele enxerga o estado novo ao
+            // rodar. Quem spawnar durante a execução dele enfileira
+            // outro (a marca cai antes do tick começar).
+            return;
+        }
         if let (Some(handle), Some(me)) = (self.runtime_handle(), self.me()) {
             handle.spawn(async move {
+                me.tick_queued.store(false, Ordering::Relaxed);
                 if !me.stopped.load(Ordering::Relaxed) {
                     me.tick().await;
                 }
             });
+        } else {
+            self.tick_queued.store(false, Ordering::Relaxed);
         }
     }
 
@@ -555,7 +574,10 @@ impl CoreEngine {
     }
 
     fn emit_force(&self, id: &str) {
-        if let (Some(sink), Some(snap)) = (&self.sink, self.snapshot_for(id)) {
+        // Sem sink não há quem receba: snapshot_for consultaria o DB
+        // à toa em todo evento (contenção no caminho do worker/ack).
+        let Some(sink) = &self.sink else { return };
+        if let Some(snap) = self.snapshot_for(id) {
             sink.on_snapshot(&snap);
         }
     }
@@ -1651,10 +1673,20 @@ impl CoreEngine {
         let mut probe_retry = RetryState::default();
         let probe = loop {
             if !self.wait_retry_cooldown(id, ctl).await {
+                if ctl.fatal_stop.load(Ordering::Relaxed) && !ctl.cancelled() {
+                    return Err(
+                        "parada fatal de outro worker durante o probe".to_string(),
+                    );
+                }
                 return Ok(());
             }
             let result = tokio::select! {
                 _ = ctl.wait_cancelled() => return Ok(()),
+                _ = ctl.wait_fatal_stop() => {
+                    return Err(
+                        "parada fatal de outro worker durante o probe".to_string(),
+                    )
+                }
                 probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe,
             };
             match result {
@@ -1685,6 +1717,9 @@ impl CoreEngine {
         };
         if ctl.cancelled() {
             return Ok(());
+        }
+        if ctl.fatal_stop.load(Ordering::Relaxed) {
+            return Err("parada fatal de outro worker durante o probe".to_string());
         }
         let jar_json = serialize_jar(&jar);
         self.db.set_jar_json(id, &jar_json)?;
@@ -2025,6 +2060,12 @@ impl CoreEngine {
             .await?;
         }
 
+        if ctl.fatal_stop.load(Ordering::Relaxed) && !ctl.cancelled() {
+            // Fatal relançado durante a fase (worker segmentado que
+            // errou depois do clear do fallback): concluir aqui
+            // marcaria COMPLETED sobre arquivo incompleto.
+            return Err("parada fatal de outro worker durante o download".to_string());
+        }
         if ctl.cancel.load(Ordering::Relaxed) {
             // Pausa/cancelamento já gravaram o estado definitivo. Snapshot
             // ANTES do sync e persistência só se ele confirmou (A5): o que
@@ -2274,6 +2315,7 @@ impl CoreEngine {
                     }
                     tokio::select! {
                         _ = ctl.wait_cancelled() => return,
+                        _ = ctl.wait_fatal_stop() => return,
                         _ = tokio::time::sleep(Duration::from_millis(30)) => {}
                     }
                     continue;
@@ -2492,6 +2534,9 @@ impl CoreEngine {
                 if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                     break;
                 }
+                if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
                 let remaining = (chunk.end - offset + 1).max(0) as usize;
                 let writable = remaining.min(bytes.len());
@@ -2547,6 +2592,9 @@ impl CoreEngine {
             let Some(item) = item else { break };
             let bytes = item.map_err(|e| AttemptError::retryable(format!("rede: {e}")))?;
             if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
+                break;
+            }
+            if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
                 break;
             }
             let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
@@ -2640,6 +2688,7 @@ impl CoreEngine {
             };
             let resp = match tokio::select! {
                 _ = ctl.wait_cancelled() => return Ok(()),
+                _ = ctl.wait_fatal_stop() => return Ok(()),
                 resp = send_following(
                     client,
                     Method::GET,
@@ -2823,6 +2872,7 @@ impl CoreEngine {
                 loop {
                     let item = tokio::select! {
                         _ = ctl.wait_cancelled() => break,
+                        _ = ctl.wait_fatal_stop() => break,
                         item = stream.next() => item,
                     };
                     let Some(item) = item else { break };
@@ -2835,6 +2885,11 @@ impl CoreEngine {
                                 bytes.len(),
                             )
                             .await
+                            {
+                                break;
+                            }
+                            if ctl.cancelled()
+                                || ctl.fatal_stop.load(Ordering::Relaxed)
                             {
                                 break;
                             }
@@ -2881,6 +2936,11 @@ impl CoreEngine {
                 );
                 if ctl.cancel.load(Ordering::Relaxed) {
                     return Ok(());
+                }
+                if ctl.fatal_stop.load(Ordering::Relaxed) {
+                    return Err(
+                        "parada fatal de outro worker durante o download".to_string(),
+                    );
                 }
                 if let Some(e) = stream_err {
                     // Queda após progresso real zera as consecutivas e
@@ -3132,14 +3192,26 @@ async fn acquire_both(
     bytes: usize,
 ) -> bool {
     let global_span = match global
-        .acquire_cancellable(bytes, &ctl.cancel, &ctl.cancel_notify)
+        .acquire_stoppable(
+            bytes,
+            &ctl.cancel,
+            &ctl.cancel_notify,
+            &ctl.fatal_stop,
+            &ctl.fatal_notify,
+        )
         .await
     {
         Some(span) => span,
         None => return false,
     };
     let per_item_span = match per_item
-        .acquire_cancellable(bytes, &ctl.cancel, &ctl.cancel_notify)
+        .acquire_stoppable(
+            bytes,
+            &ctl.cancel,
+            &ctl.cancel_notify,
+            &ctl.fatal_stop,
+            &ctl.fatal_notify,
+        )
         .await
     {
         Some(span) => span,
@@ -3148,7 +3220,7 @@ async fn acquire_both(
             return false;
         }
     };
-    if ctl.cancelled() {
+    if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
         global.refund_span(global_span);
         per_item.refund_span(per_item_span);
         return false;

@@ -92,7 +92,30 @@ impl RateLimiter {
         cancel: &AtomicBool,
         notify: &Notify,
     ) -> Option<Duration> {
-        if cancel.load(Ordering::Relaxed) {
+        let never = AtomicBool::new(false);
+        let never_notify = Notify::new();
+        self.acquire_stoppable(bytes, cancel, notify, &never, &never_notify)
+            .await
+    }
+
+    /// Como `acquire_cancellable`, mas também acorda com uma segunda
+    /// parada (`stop`, ex.: fatal_stop de outro worker segmentado).
+    /// Sem isto, um worker dormindo no rate limiter ignorava o
+    /// fatal_stop até o sono acabar — atrasando o fallback/ack e
+    /// podendo escrever o bloco depois da parada. A reserva é
+    /// devolvida em qualquer parada, como no cancel.
+    pub async fn acquire_stoppable(
+        &self,
+        bytes: usize,
+        cancel: &AtomicBool,
+        notify: &Notify,
+        stop: &AtomicBool,
+        stop_notify: &Notify,
+    ) -> Option<Duration> {
+        let stopped = || {
+            cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed)
+        };
+        if stopped() {
             return None;
         }
         let span = match self.span(bytes) {
@@ -101,8 +124,8 @@ impl RateLimiter {
         };
         let wait = self.reserve(span);
         if wait == Duration::ZERO {
-            // Sem espera, mas se cancelou durante a reserva, devolve a cota.
-            if cancel.load(Ordering::Relaxed) {
+            // Sem espera, mas se parou durante a reserva, devolve a cota.
+            if stopped() {
                 self.refund_span(span);
                 return None;
             }
@@ -110,7 +133,7 @@ impl RateLimiter {
         }
         tokio::select! {
             _ = tokio::time::sleep(wait) => {
-                if cancel.load(Ordering::Relaxed) {
+                if stopped() {
                     self.refund_span(span);
                     None
                 } else {
@@ -118,6 +141,10 @@ impl RateLimiter {
                 }
             }
             _ = wait_cancelled(cancel, notify) => {
+                self.refund_span(span);
+                None
+            }
+            _ = wait_cancelled(stop, stop_notify) => {
                 self.refund_span(span);
                 None
             }
@@ -223,6 +250,47 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "refund não devolveu o span exato: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_stop_during_wait_returns_fast_and_refunds() {
+        // Worker segmentado dormindo no rate limiter quando outro
+        // worker erra fatal: a espera acorda na hora (não segura o
+        // fallback/ack até o sono acabar) e a reserva é devolvida.
+        let limiter = Arc::new(RateLimiter::new(1_000));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        assert!(limiter
+            .acquire_stoppable(1_000, &cancel, &notify, &stop, &stop_notify)
+            .await
+            .is_some());
+
+        let (l, c, n, s, sn) = (
+            limiter.clone(),
+            cancel.clone(),
+            notify.clone(),
+            stop.clone(),
+            stop_notify.clone(),
+        );
+        let waiter = tokio::spawn(async move {
+            l.acquire_stoppable(1_000, &c, &n, &s, &sn).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        stop_notify.notify_waiters();
+        let acquired = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("fatal_stop deveria acordar a espera")
+            .unwrap();
+        assert!(acquired.is_none(), "parado não adquire cota");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "acordou tarde demais: {:?}",
             started.elapsed()
         );
     }
