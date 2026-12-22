@@ -37,4 +37,4 @@ sha2 = "0.11"
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
-strip = true
+# Sem `strip`: o uniffi-bindgen lê o metadado UniFFI na tabela de símbolos da .so.
