@@ -66,6 +66,36 @@ const MAX_URL_LEN: usize = 8192;
 /// retomada), nunca corrompe.
 const PROGRESS_SYNC_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Coalescência de escrita (ciclo 6): pedaços de rede acumulam em
+/// memória por worker até este teto DURO e viram um único write_at;
+/// pedaço grande com buffer vazio escreve direto, sem copiar para um
+/// Vec do tamanho dele. Benchmark reproduzível em
+/// `examples/bench_write_coalesce.rs` (256 MiB pré-alocados, 7 rodadas,
+/// ordem alternada, page cache, sem fsync): nesta VM em 2026-12-22,
+/// pedaços de 16 KiB levaram mediana de 97,2 ms/16.384 writes direto
+/// contra 61,4 ms/2.048 writes coalescendo a 128 KiB. É medida de
+/// syscall/cópia na VM, não promessa de ganho no aparelho. O done só
+/// conta DEPOIS do write_at: buffer descartado (cancel/fatal) nunca
+/// vira progresso persistido (A5 intacto). Memória: no máximo
+/// 128 KiB de buffer por conexão ativa.
+const WRITE_COALESCE_BYTES: usize = 128 * 1024;
+/// Persistência/emit só são tentados a cada tanto escrito por worker:
+/// o sync já é limitado a ~4/s por arquivo; tentar a cada 256 KiB por
+/// worker era lock+relógio à toa em conexão rápida.
+const FLUSH_CHECK_BYTES: i64 = 512 * 1024;
+/// Divisão de cauda (ciclo 6): worker ocioso sem segmento livre divide
+/// o segmento em andamento com maior restante, se sobrar pelo menos
+/// isto e cada metade ficar com pelo menos metade disso. Abaixo disso
+/// o custo de nova requisição/grade não compensa.
+const TAIL_SPLIT_MIN_REMAINING: i64 = 4 * 1024 * 1024;
+/// Teto de segmentos vivos por execução: grade inicial gigante (arquivo
+/// de TB) não ganha divisão — o gargalo lá não é a cauda.
+const TAIL_SPLIT_MAX_CHUNKS: usize = 2048;
+/// Clientes HTTP compartilhados em cache (por proxy):
+/// pool/TLS reusados entre downloads e probes. Teto pequeno com
+/// despejo do menos recente: proxy trocado não acumula pool para sempre.
+const CLIENT_CACHE_MAX: usize = 4;
+
 /// Política de retry (B4). Falhas consecutivas sem progresso real têm
 /// teto curto; progresso real (retido no arquivo) zera o contador
 /// consecutivo, mas NÃO o orçamento total da execução — servidor que
@@ -152,14 +182,29 @@ struct RetryState {
 struct ChunkState {
     idx: i32,
     start: i64,
-    end: i64,
+    /// Fim inclusivo. Atômico porque a divisão de cauda ENCURTA o
+    /// segmento em andamento: o dono relê o fim a cada pedaço e para
+    /// de escrever/contar além do novo fim; a metade final vira um
+    /// segmento novo para o worker ocioso.
+    end: AtomicI64,
     done: AtomicI64,
     running: Mutex<bool>,
+    /// Serializa "contar bytes escritos" do dono com "encurtar o fim"
+    /// do divisor: sem ele, o divisor leria um done velho e cortaria
+    /// abaixo de bytes já contados (sobreposição contada em dobro).
+    /// Segurado só na contabilidade, nunca durante o write_at.
+    account_lock: Mutex<()>,
 }
 
 impl ChunkState {
+    fn end(&self) -> i64 {
+        self.end.load(Ordering::Relaxed)
+    }
     fn len(&self) -> i64 {
-        self.end - self.start + 1
+        self.end() - self.start + 1
+    }
+    fn remaining(&self) -> i64 {
+        (self.len() - self.done.load(Ordering::Relaxed)).max(0)
     }
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Relaxed) >= self.len()
@@ -180,7 +225,7 @@ struct TaskCtl {
     active_conns: AtomicI32,
     last_emit: Mutex<Instant>,
     meter: Mutex<(Instant, i64, f64)>,
-    chunks: Mutex<Option<Arc<Vec<Arc<ChunkState>>>>>,
+    chunks: Mutex<Option<Arc<Mutex<Vec<Arc<ChunkState>>>>>>,
     target: Mutex<Option<Arc<Target>>>,
     /// Último reinício por VERSION_CHANGED roda sem If-Range: servidor que
     /// responde 200 a Range+If-Range sem ter mudado (ignora os dois) cai
@@ -211,6 +256,10 @@ struct TaskCtl {
     /// download inteiro (cancel impediria a transição FAILED).
     fatal_stop: AtomicBool,
     fatal_notify: Notify,
+    /// Serializa só quem divide cauda: permite soltar o lock da grade
+    /// durante a transação SQLite sem dois divisores disputarem idx/
+    /// candidato. Workers comuns não passam por este lock.
+    split_lock: Mutex<()>,
 }
 
 impl TaskCtl {
@@ -236,6 +285,7 @@ impl TaskCtl {
             retry_not_before: Mutex::new(None),
             fatal_stop: AtomicBool::new(false),
             fatal_notify: Notify::new(),
+            split_lock: Mutex::new(()),
         }
     }
 
@@ -416,6 +466,13 @@ pub struct CoreEngine {
     /// Nunca segurado durante espera de ack nem chamada async.
     lifecycle_lock: Mutex<()>,
     counter: AtomicU64,
+    /// Cache de clientes HTTP compartilhados (ciclo 6): chave = proxy
+    /// normalizado. O cliente NÃO carrega header nem
+    /// cookie de download nenhum — credenciais vão por requisição no
+    /// send_following, com a allowlist cross-host do ciclo 5; o que se
+    /// compartilha é só pool de conexões e sessão TLS. Ordem = uso
+    /// recente (último = mais recente), despejo pela frente.
+    clients: Mutex<Vec<(Option<String>, Arc<Client>)>>,
     self_weak: OnceLock<Weak<CoreEngine>>,
 }
 
@@ -429,6 +486,9 @@ impl Drop for CoreEngine {
             for ctl in tasks.values() {
                 ctl.request_cancel();
             }
+        }
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.clear();
         }
         if let Ok(mut g) = self.runtime.lock() {
             if let Some(rt) = g.take() {
@@ -476,6 +536,7 @@ impl CoreEngine {
             deleting: Mutex::new(HashSet::new()),
             lifecycle_lock: Mutex::new(()),
             counter: AtomicU64::new(0),
+            clients: Mutex::new(Vec::new()),
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -514,6 +575,44 @@ impl CoreEngine {
             .unwrap()
             .as_ref()
             .map(|rt| rt.handle().clone())
+    }
+
+    /// Cliente HTTP compartilhado por proxy: reusa pool de conexões e
+    /// TLS entre probe e download (e entre downloads) com a mesma
+    /// configuração, em vez de pagar handshake novo a cada um. Seguro
+    /// entre downloads porque nenhum header/cookie mora no cliente —
+    /// tudo vai por requisição (send_following + allowlist do ciclo 5)
+    /// e o jar é por download. Proxy diferente = cliente diferente
+    /// (nunca vaza rota de um download para outro). O timeout total
+    /// curto do probe vai por requisição, não no cliente. Erro de
+    /// construção (proxy inválido) não entra no cache.
+    fn shared_client(&self, proxy: Option<&str>) -> Result<Arc<Client>, String> {
+        let key = proxy
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        {
+            let mut cache = self.clients.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                let entry = cache.remove(pos);
+                let client = entry.1.clone();
+                cache.push(entry);
+                return Ok(client);
+            }
+        }
+        // Construir fora do lock: build_client pode demorar (TLS) e não
+        // pode segurar quem só quer reusar. Corrida de dois builds para
+        // a mesma chave é inofensiva: o segundo a chegar reusa o que já
+        // entrou e descarta o seu.
+        let built = Arc::new(build_client(key.as_deref())?);
+        let mut cache = self.clients.lock().unwrap();
+        if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(existing.clone());
+        }
+        cache.push((key, built.clone()));
+        while cache.len() > CLIENT_CACHE_MAX {
+            cache.remove(0);
+        }
+        Ok(built)
     }
 
     fn spawn_tick(&self) {
@@ -608,13 +707,7 @@ impl CoreEngine {
     /// último limpa — e só limpa se ela ainda for a de espera.
     /// Retorna false se cancelado ou se um erro fatal parou a
     /// execução enquanto esperava (quem chama sai sem pedir de novo).
-    async fn wait_retry(
-        &self,
-        id: &str,
-        ctl: &TaskCtl,
-        delay: Duration,
-        reason: &str,
-    ) -> bool {
+    async fn wait_retry(&self, id: &str, ctl: &TaskCtl, delay: Duration, reason: &str) -> bool {
         if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
             return false;
         }
@@ -1235,9 +1328,7 @@ impl CoreEngine {
             || new_url.contains(&format!("://{REDACTED}@"))
             || new_url.contains(&format!("/{REDACTED}/"))
         {
-            return Err(
-                "URL contém valor mascarado (***): cole o link completo".to_string(),
-            );
+            return Err("URL contém valor mascarado (***): cole o link completo".to_string());
         }
         if !is_http_url(new_url) {
             return Err("URL inválida: use http:// ou https://".to_string());
@@ -1332,12 +1423,7 @@ impl CoreEngine {
     }
 
     /// Corpo do delete com o tombstone já marcado (ver `delete_download`).
-    fn delete_marked(
-        &self,
-        id: &str,
-        row: &DownloadRow,
-        delete_file: bool,
-    ) -> Result<(), String> {
+    fn delete_marked(&self, id: &str, row: &DownloadRow, delete_file: bool) -> Result<(), String> {
         let ctl = self.tasks.lock().unwrap().get(id).cloned();
         if let Some(ctl) = &ctl {
             ctl.request_cancel();
@@ -1364,7 +1450,7 @@ impl CoreEngine {
                 && !ctl.wait_stopped(Duration::from_secs(10))
             {
                 return Err(
-                    "download ainda parando; tente excluir de novo em instantes".to_string(),
+                    "download ainda parando; tente excluir de novo em instantes".to_string()
                 );
             }
         }
@@ -1399,11 +1485,26 @@ impl CoreEngine {
         let mut chunks = self.db.load_chunks(id).unwrap_or_default();
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
             if let Some(states) = ctl.chunks.lock().unwrap().clone() {
+                let states = states.lock().unwrap();
                 for ch in &mut chunks {
                     if let Some(s) = states.iter().find(|s| s.idx == ch.idx) {
                         ch.done_bytes = s.done.load(Ordering::Relaxed);
+                        ch.end_bytes = s.end();
                     }
                 }
+                // Segmento nascido de divisão pode ainda não estar no
+                // snapshot do DB lido acima: entra pelo estado vivo.
+                for s in states.iter() {
+                    if !chunks.iter().any(|ch| ch.idx == s.idx) {
+                        chunks.push(ChunkInfo {
+                            idx: s.idx,
+                            start_bytes: s.start,
+                            end_bytes: s.end(),
+                            done_bytes: s.done.load(Ordering::Relaxed),
+                        });
+                    }
+                }
+                chunks.sort_by_key(|ch| ch.start_bytes);
             }
         }
         chunks
@@ -1420,7 +1521,7 @@ impl CoreEngine {
             .proxy
             .clone()
             .or_else(|| self.limits.lock().unwrap().proxy.clone());
-        let client = build_probe_client(proxy.as_deref())?;
+        let client = self.shared_client(proxy.as_deref())?;
         let headers = spec.headers.clone();
         let url = spec.url.clone();
         let handle = self.runtime_handle().ok_or("motor encerrado")?;
@@ -1455,7 +1556,7 @@ impl CoreEngine {
             .proxy
             .clone()
             .or_else(|| self.limits.lock().unwrap().proxy.clone());
-        let client = match build_probe_client(proxy.as_deref()) {
+        let client = match self.shared_client(proxy.as_deref()) {
             Ok(c) => c,
             Err(e) => return err_outcome(e),
         };
@@ -1492,6 +1593,12 @@ impl CoreEngine {
             for ctl in tasks.values() {
                 ctl.request_cancel();
             }
+        }
+        // Solta pools/TLS ociosos já: Arc em uso por uma requisição
+        // terminando continua vivo só até ela acabar, mas o cache não
+        // segura conexão nenhuma depois do shutdown.
+        if let Ok(mut clients) = self.clients.lock() {
+            clients.clear();
         }
         if let Ok(mut g) = self.runtime.lock() {
             if let Some(rt) = g.take() {
@@ -1660,10 +1767,11 @@ impl CoreEngine {
             .proxy
             .clone()
             .or_else(|| self.limits.lock().unwrap().proxy.clone());
-        let client = build_client(proxy.as_deref())?;
-        // Probe usa cliente com timeout total curto (30s); o download usa o
-        // cliente sem timeout total (apenas connect/read timeout).
-        let probe_client = build_probe_client(proxy.as_deref())?;
+        // Cliente compartilhado (pool/TLS reusados entre probe e
+        // download e entre downloads); timeout do probe é por
+        // requisição dentro do probe_remote_core.
+        let client = self.shared_client(proxy.as_deref())?;
+        let probe_client = client.clone();
 
         // DOWNLOADING já foi gravado pelo claim atômico do tick; aqui só
         // limpa o erro anterior sem tocar no status (pause/cancel que
@@ -1706,9 +1814,7 @@ impl CoreEngine {
         let probe = loop {
             if !self.wait_retry_cooldown(id, ctl).await {
                 if ctl.fatal_stop.load(Ordering::Relaxed) && !ctl.cancelled() {
-                    return Err(
-                        "parada fatal de outro worker durante o probe".to_string(),
-                    );
+                    return Err("parada fatal de outro worker durante o probe".to_string());
                 }
                 return Ok(());
             }
@@ -1787,8 +1893,10 @@ impl CoreEngine {
                 None,
             )?;
             target.set_len(0)?;
-            self.db
-                .log(id, "arquivo de destino foi apagado/substituído: recomeçando do zero");
+            self.db.log(
+                id,
+                "arquivo de destino foi apagado/substituído: recomeçando do zero",
+            );
         }
         // Incondicional, como target_replaced acima: a grade pode ter
         // done > 0 com o agregado zerado (falha entre update_chunk_done
@@ -1839,10 +1947,8 @@ impl CoreEngine {
                 if downloaded > 0 {
                     // downloaded sem grade de segmentos não tem lastro:
                     // o segmentado reparticionaria do zero de qualquer jeito.
-                    self.db.log(
-                        id,
-                        "retomada sem grade de segmentos: progresso descartado",
-                    );
+                    self.db
+                        .log(id, "retomada sem grade de segmentos: progresso descartado");
                     downloaded = 0;
                 }
             } else {
@@ -2202,11 +2308,10 @@ impl CoreEngine {
         };
         // COMPLETED condicional (B1): pause/cancel/delete que gravou
         // primeiro vence; concluir por cima dele ressuscitaria o item.
-        if !self.db.transition_status(
-            id,
-            &[st::DOWNLOADING, st::VERIFYING],
-            st::COMPLETED,
-        )? {
+        if !self
+            .db
+            .transition_status(id, &[st::DOWNLOADING, st::VERIFYING], st::COMPLETED)?
+        {
             return Ok(());
         }
         self.db.set_fields(
@@ -2249,20 +2354,21 @@ impl CoreEngine {
                 fresh
             }
         };
-        let states: Arc<Vec<Arc<ChunkState>>> = Arc::new(
+        let states: Arc<Mutex<Vec<Arc<ChunkState>>>> = Arc::new(Mutex::new(
             chunks
                 .into_iter()
                 .map(|c| {
                     Arc::new(ChunkState {
                         idx: c.idx,
                         start: c.start_bytes,
-                        end: c.end_bytes,
+                        end: AtomicI64::new(c.end_bytes),
                         done: AtomicI64::new(c.done_bytes),
                         running: Mutex::new(false),
+                        account_lock: Mutex::new(()),
                     })
                 })
                 .collect(),
-        );
+        ));
         *ctl.chunks.lock().unwrap() = Some(states.clone());
         let conns = (row.connections.clamp(1, 32)) as usize;
         let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2300,11 +2406,75 @@ impl CoreEngine {
             return Err(err);
         }
         // Só conclui se todos os segmentos fecharam 100%.
-        let incomplete = states.iter().any(|s| !s.is_done());
+        let incomplete = states.lock().unwrap().iter().any(|s| !s.is_done());
         if incomplete && !ctl.cancel.load(Ordering::Relaxed) {
             return Err("segmentos incompletos ao final".to_string());
         }
         Ok(())
+    }
+
+    /// Divisão de cauda (ciclo 6): escolhe o segmento EM ANDAMENTO com
+    /// maior restante, encurta o fim dele pela metade do restante e
+    /// cria a metade final como segmento novo, já reivindicado para
+    /// quem chamou. A grade nova é persistida em transação ANTES de o
+    /// fim vivo encurtar: queda entre os dois deixa grade persistida
+    /// válida (contígua) e a retomada segue dela. O dono do segmento
+    /// encurtado relê o fim a cada pedaço e a contabilidade dele é
+    /// limitada ao novo fim (account_chunk_bytes), então nenhum byte
+    /// é contado em dobro; bytes que ele já escreveu além do corte
+    /// são os bytes certos nos offsets certos e o novo dono os
+    /// reescreve contando uma vez só. None = nada divisível agora.
+    fn try_split_tail(
+        &self,
+        id: &str,
+        ctl: &TaskCtl,
+        states: &Arc<Mutex<Vec<Arc<ChunkState>>>>,
+    ) -> Option<Arc<ChunkState>> {
+        // Só divisores disputam split_lock. Com ele, idx/comprimento da
+        // grade ficam estáveis mesmo soltando o lock de `states` durante
+        // a transação: nenhum outro caminho insere/remove segmento vivo.
+        let _split = ctl.split_lock.lock().unwrap();
+        let (candidate, new_idx, segments_total) = {
+            let states = states.lock().unwrap();
+            if states.len() >= TAIL_SPLIT_MAX_CHUNKS {
+                return None;
+            }
+            let candidate = states
+                .iter()
+                .filter(|s| *s.running.lock().unwrap() && !s.is_done())
+                .max_by_key(|s| s.remaining())?
+                .clone();
+            let new_idx = states.iter().map(|s| s.idx).max().unwrap_or(-1) + 1;
+            (candidate, new_idx, states.len() as i32 + 1)
+        };
+        // A partir daqui a grade está livre: claim/conclusão dos outros
+        // workers não esperam SQLite. account_lock continua necessário
+        // até publicar o novo fim, mas ele só pausa a CONTABILIDADE do
+        // dono (write_at dele segue), garantindo que o corte nunca
+        // fique abaixo de bytes já contados.
+        let _account = candidate.account_lock.lock().unwrap();
+        let done = candidate.done.load(Ordering::Relaxed);
+        let (new_end, new_start) = split_point(candidate.start, done, candidate.end())?;
+        let new_chunk = ChunkInfo {
+            idx: new_idx,
+            start_bytes: new_start,
+            end_bytes: candidate.end(),
+            done_bytes: 0,
+        };
+        self.db
+            .split_chunk(id, candidate.idx, new_end, &new_chunk, segments_total)
+            .ok()?;
+        candidate.end.store(new_end, Ordering::Relaxed);
+        let state = Arc::new(ChunkState {
+            idx: new_idx,
+            start: new_start,
+            end: AtomicI64::new(new_chunk.end_bytes),
+            done: AtomicI64::new(0),
+            running: Mutex::new(true),
+            account_lock: Mutex::new(()),
+        });
+        states.lock().unwrap().push(state.clone());
+        Some(state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2316,12 +2486,15 @@ impl CoreEngine {
         headers: &HeaderMap,
         target: &Arc<Target>,
         per_item: &Arc<RateLimiter>,
-        states: &[Arc<ChunkState>],
+        states: &Arc<Mutex<Vec<Arc<ChunkState>>>>,
         first_error: &Arc<Mutex<Option<String>>>,
         total: i64,
         final_url: &str,
         validator: &RangeValidator,
     ) {
+        // Freio da divisão de cauda por worker: tentar no máximo a cada
+        // 500 ms (divisão que falha no DB não vira martelo de transação).
+        let mut last_split_try = Instant::now() - Duration::from_secs(1);
         loop {
             if ctl.cancel.load(Ordering::Relaxed) {
                 return;
@@ -2332,8 +2505,9 @@ impl CoreEngine {
             // Roubo de trabalho: pega o próximo segmento livre. A conexão mais
             // rápida ajuda a mais lenta pegando os segmentos que faltam.
             let claim: Option<Arc<ChunkState>> = {
+                let states = states.lock().unwrap();
                 let mut found = None;
-                for s in states {
+                for s in states.iter() {
                     if s.is_done() {
                         continue;
                     }
@@ -2349,16 +2523,33 @@ impl CoreEngine {
             let chunk = match claim {
                 Some(c) => c,
                 None => {
-                    // Tudo reivindicado: se todos concluíram, sai; senão espera um pouco.
-                    if states.iter().all(|s| s.is_done()) {
+                    // Sem segmento livre: se todos concluíram, sai. Senão
+                    // é a cauda — divide o segmento em andamento com
+                    // maior restante e trabalha na metade final em vez
+                    // de ficar ocioso esperando o mais lento.
+                    if states.lock().unwrap().iter().all(|s| s.is_done()) {
                         return;
                     }
+                    if last_split_try.elapsed() >= Duration::from_millis(500) {
+                        last_split_try = Instant::now();
+                        if let Some(c) = self.try_split_tail(id, ctl, states) {
+                            c
+                        } else {
+                            tokio::select! {
+                                _ = ctl.wait_cancelled() => return,
+                                _ = ctl.wait_fatal_stop() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                            }
+                            continue;
+                        }
+                    } else {
                     tokio::select! {
                         _ = ctl.wait_cancelled() => return,
                         _ = ctl.wait_fatal_stop() => return,
                         _ = tokio::time::sleep(Duration::from_millis(30)) => {}
                     }
                     continue;
+                }
                 }
             };
             ctl.active_conns.fetch_add(1, Ordering::Relaxed);
@@ -2498,7 +2689,11 @@ impl CoreEngine {
         validator: &RangeValidator,
     ) -> Result<(), AttemptError> {
         let from = chunk.start + done_at_start;
-        let range_value = format!("bytes={from}-{}", chunk.end);
+        // Fim PEDIDO nesta tentativa: a divisão de cauda pode encurtar
+        // o fim vivo durante a resposta; excesso/faixa se julgam pelo
+        // pedido, escrita/contabilidade pelo fim vivo.
+        let requested_end = chunk.end();
+        let range_value = format!("bytes={from}-{requested_end}");
         // Envio cancelável: pause/cancel/delete não esperam connect/read
         // timeout para o worker parar (slot/ack do B2/B3). If-Range (A4):
         // se a versão mudou desde o probe, o servidor deve responder 200
@@ -2547,10 +2742,8 @@ impl CoreEngine {
             if from > chunk.start || chunk.start != 0 {
                 return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
             }
-            if
-            let Some( len) = resp.content_length() {
-            if len == 0 || len >
- chunk.len() as u64 {
+            if let Some(len) = resp.content_length() {
+                if len == 0 || len > (requested_end - chunk.start + 1) as u64 {
                     return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
                 }
             }
@@ -2578,25 +2771,30 @@ impl CoreEngine {
                     break;
                 }
                 let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
-                let remaining = (chunk.end - offset + 1).max(0) as usize;
+                if offset > chunk.end() {
+                    // Cauda dividida encurtou o segmento até aqui:
+                    // segmento fechado, resto do corpo é do novo dono.
+                    break;
+                }
+                let remaining = (chunk.end() - offset + 1).max(0) as usize;
                 let writable = remaining.min(bytes.len());
                 if writable > 0 {
                 target
                     .write_at(&bytes[..writable], offset as u64)
                     .map_err(AttemptError::Fatal)?;
-                    let n = writable as i64;
-                chunk.done.fetch_add(n, Ordering::Relaxed);
-                ctl.downloaded.fetch_add(n, Ordering::Relaxed);
-                    since_flush += n;
-                    if since_flush >= 256 * 1024 {
+                    let counted = account_chunk_bytes(ctl, chunk, offset, writable as i64);
+                    since_flush += counted;
+                    if since_flush >= FLUSH_CHECK_BYTES {
                         since_flush = 0;
                         self.persist_chunk_progress(id, ctl, target, chunk, false);
                         self.emit_throttled(ctl, id);
                     }
                 }
-                if bytes.len() > writable {
-                    // Fallback single zera grade e destino: persistir o done
-                    // parcial aqui não teria uso (e sem sync, seria mentira).
+                if offset + bytes.len() as i64 - 1 > requested_end {
+                    // Corpo além do segmento PEDIDO: Range ignorado de
+                    // verdade (não confundir com fim encurtado pela
+                    // divisão, que só reduz o writable). Fallback single
+                    // zera grade e destino.
                     return Err(AttemptError::Sentinel("RANGE_IGNORED".to_string()));
                 }
             }
@@ -2612,15 +2810,21 @@ impl CoreEngine {
         // faixa errada é erro recuperável, nenhum byte é escrito.
         let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))
             .map_err(AttemptError::retryable)?;
-        if range_end > chunk.end {
+        if range_end > requested_end {
             return Err(AttemptError::retryable(format!(
                 "Content-Range além do segmento: faixa {from}-{range_end}, \
-                 segmento termina em {}",
-                chunk.end
+                 segmento termina em {requested_end}"
             )));
         }
         let mut stream = resp.bytes_stream();
         let mut since_flush: i64 = 0;
+        // Buffer de escrita coalescida (ciclo 6): pedaços pequenos da
+        // rede acumulam até WRITE_COALESCE_BYTES e viram um write_at.
+        // done/downloaded só contam no flush, depois de escrever —
+        // buffer descartado em cancel/fatal nunca vira progresso (A5).
+        let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+        let mut pending_offset = from;
+        let mut stream_result: Result<(), AttemptError> = Ok(());
         loop {
             // Stream cancelável: servidor lento/parado não segura o worker
             // (nem o slot, nem o ack do delete) até o read timeout.
@@ -2630,34 +2834,93 @@ impl CoreEngine {
                 item = stream.next() => item,
             };
             let Some(item) = item else { break };
-            let bytes = item.map_err(|e| AttemptError::retryable(format!("rede: {e}")))?;
+            let bytes = match item {
+                Ok(b) => b,
+                Err(e) => {
+                    stream_result = Err(AttemptError::retryable(format!("rede: {e}")));
+                    break;
+                }
+            };
             if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await {
                 break;
             }
             if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
                 break;
             }
-            let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
-            if offset > range_end {
+            let offset = pending_offset + pending.len() as i64;
+            if offset > range_end || offset > chunk.end() {
                 break;
             }
-            // Nunca escreve além da faixa declarada no Content-Range.
-            let slice = &bytes[..(((range_end - offset + 1) as usize).min(bytes.len()))];
-            target
-                .write_at(slice, offset as u64)
-                .map_err(AttemptError::Fatal)?;
-            let n = slice.len() as i64;
-            chunk.done.fetch_add(n, Ordering::Relaxed);
-            ctl.downloaded.fetch_add(n, Ordering::Relaxed);
-            since_flush += n;
-            if since_flush >= 256 * 1024 {
+            // Nunca escreve além da faixa declarada no Content-Range
+            // nem além do fim vivo (divisão de cauda pode ter
+            // encurtado durante a resposta).
+            let cap = range_end.min(chunk.end());
+            let take = ((cap - offset + 1).max(0) as usize).min(bytes.len());
+            // Teto duro do buffer: consome o pedaço em fatias. Se o
+            // buffer está vazio e o pedaço já é grande, escreve direto
+            // da fatia recebida; senão enche no máximo até 128 KiB,
+            // flush, e repete. Um chunk de rede gigante nunca vira um
+            // Vec gigante nem cópia integral desnecessária.
+            let mut input = &bytes[..take];
+            let mut input_offset = offset;
+            let mut write_failed = false;
+            while !input.is_empty() {
+                if pending.is_empty() && input.len() >= WRITE_COALESCE_BYTES {
+                    if let Err(e) = target.write_at(input, input_offset as u64) {
+                        stream_result = Err(AttemptError::Fatal(e));
+                        write_failed = true;
+                        break;
+                    }
+                    since_flush +=
+                        account_chunk_bytes(ctl, chunk, input_offset, input.len() as i64);
+                    input_offset += input.len() as i64;
+                    pending_offset = input_offset;
+                    break;
+                }
+                let room = WRITE_COALESCE_BYTES - pending.len();
+                let n = room.min(input.len());
+                pending.extend_from_slice(&input[..n]);
+                input = &input[n..];
+                input_offset += n as i64;
+                if pending.len() == WRITE_COALESCE_BYTES {
+                    if let Err(e) = target.write_at(&pending, pending_offset as u64) {
+                        stream_result = Err(AttemptError::Fatal(e));
+                        pending.clear();
+                        write_failed = true;
+                        break;
+                    }
+                    since_flush +=
+                        account_chunk_bytes(ctl, chunk, pending_offset, pending.len() as i64);
+                    pending.clear();
+                    pending_offset = input_offset;
+                }
+            }
+            if write_failed {
+                break;
+            }
+            if since_flush >= FLUSH_CHECK_BYTES {
                 since_flush = 0;
                 self.persist_chunk_progress(id, ctl, target, chunk, false);
                 self.emit_throttled(ctl, id);
             }
         }
+        // Flush final só em saída normal ou erro de rede (progresso
+        // retido ajuda o retry); em cancel/fatal o buffer é descartado
+        // sem contar — nenhum byte novo após a parada.
+        if !pending.is_empty() && !ctl.cancelled() && !ctl.fatal_stop.load(Ordering::Relaxed) {
+            match target.write_at(&pending, pending_offset as u64) {
+                Ok(()) => {
+                    account_chunk_bytes(ctl, chunk, pending_offset, pending.len() as i64);
+                }
+                Err(e) => {
+                    if stream_result.is_ok() {
+                        stream_result = Err(AttemptError::Fatal(e));
+                    }
+                }
+            }
+        }
         self.persist_chunk_progress(id, ctl, target, chunk, chunk.is_done());
-        Ok(())
+        stream_result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2908,6 +3171,11 @@ impl CoreEngine {
                 let mut since_flush: i64 = 0;
                 let mut stream_err: Option<String> = None;
                 let mut excess = false;
+                // Buffer coalescido (ciclo 6): offset é o já ESCRITO;
+                // pending é recebido-ainda-não-escrito e não conta em
+                // downloaded/persistência até o flush (A5).
+                let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
+                let mut flush_pending_on_exit = false;
                 ctl.active_conns.store(1, Ordering::Relaxed);
                 loop {
                     let item = tokio::select! {
@@ -2915,16 +3183,13 @@ impl CoreEngine {
                         _ = ctl.wait_fatal_stop() => break,
                         item = stream.next() => item,
                     };
-                    let Some(item) = item else { break };
+                    let Some(item) = item else {
+                        flush_pending_on_exit = true;
+                        break;
+                    };
                     match item {
                         Ok(bytes) => {
-                            if !acquire_both(
-                                ctl,
-                                &self.global_limiter,
-                                per_item,
-                                bytes.len(),
-                            )
-                            .await
+                            if !acquire_both(ctl, &self.global_limiter, per_item, bytes.len()).await
                             {
                                 break;
                             }
@@ -2940,19 +3205,39 @@ impl CoreEngine {
                                 Some(end) => end + 1,
                                 None => known_total.unwrap_or(i64::MAX),
                             };
-                            let remaining = (cap - offset).max(0) as usize;
+                            let received = offset + pending.len() as i64;
+                            let remaining = (cap - received).max(0) as usize;
                             let writable = remaining.min(bytes.len());
-                            if writable > 0 {
-                                target.write_at(&bytes[..writable], offset as u64)?;
-                                offset += writable as i64;
+                            // Mesmo teto duro do segmentado: fatias de
+                            // no máximo 128 KiB no buffer; pedaço grande
+                            // com buffer vazio escreve direto.
+                            let mut input = &bytes[..writable];
+                            while !input.is_empty() {
+                                if pending.is_empty() && input.len() >= WRITE_COALESCE_BYTES {
+                                    target.write_at(input, offset as u64)?;
+                                    offset += input.len() as i64;
+                                    since_flush += input.len() as i64;
+                                    ctl.downloaded.store(offset, Ordering::Relaxed);
+                                    break;
+                                }
+                                let room = WRITE_COALESCE_BYTES - pending.len();
+                                let n = room.min(input.len());
+                                pending.extend_from_slice(&input[..n]);
+                                input = &input[n..];
+                                if pending.len() == WRITE_COALESCE_BYTES {
+                                    target.write_at(&pending, offset as u64)?;
+                                    offset += pending.len() as i64;
+                                    since_flush += pending.len() as i64;
+                                    pending.clear();
                                 ctl.downloaded.store(offset, Ordering::Relaxed);
-                                since_flush += writable as i64;
+                                }
                             }
                             if bytes.len() > writable {
                                 excess = true;
+                                flush_pending_on_exit = true;
                                 break;
                             }
-                            if since_flush >= 256 * 1024 {
+                            if since_flush >= FLUSH_CHECK_BYTES {
                                 since_flush = 0;
                                 self.persist_single_progress(id, target, offset, false);
                                 self.emit_throttled(ctl, id);
@@ -2960,9 +3245,24 @@ impl CoreEngine {
                         }
                         Err(e) => {
                             stream_err = Some(format!("rede: {e}"));
+                            flush_pending_on_exit = true;
                             break;
                         }
                     }
+                }
+                // Flush final em saída normal/excesso/erro de rede;
+                // cancel/fatal descarta o buffer sem contar byte novo.
+                // Recheca aqui: a parada pode ter chegado depois do
+                // EOF/erro que marcou flush_pending_on_exit.
+                if flush_pending_on_exit
+                    && !pending.is_empty()
+                    && !ctl.cancelled()
+                    && !ctl.fatal_stop.load(Ordering::Relaxed)
+                {
+                    target.write_at(&pending, offset as u64)?;
+                    offset += pending.len() as i64;
+                    pending.clear();
+                    ctl.downloaded.store(offset, Ordering::Relaxed);
                 }
                 ctl.active_conns.store(0, Ordering::Relaxed);
                 // Fim da resposta: persiste atrás de sync (forçado se o
@@ -2978,9 +3278,7 @@ impl CoreEngine {
                     return Ok(());
                 }
                 if ctl.fatal_stop.load(Ordering::Relaxed) {
-                    return Err(
-                        "parada fatal de outro worker durante o download".to_string(),
-                    );
+                    return Err("parada fatal de outro worker durante o download".to_string());
                 }
                 if let Some(e) = stream_err {
                     // Queda após progresso real zera as consecutivas e
@@ -3019,12 +3317,7 @@ impl CoreEngine {
                     // Freio anti-flood + teto anti-migalha: faixa de 1
                     // byte repetida não vira loop apertado nem infinito.
                     if !self
-                        .retry_after_short_response(
-                            id,
-                            ctl,
-                            &mut retry,
-                            offset - start,
-                        )
+                        .retry_after_short_response(id, ctl, &mut retry, offset - start)
                         .await?
                     {
                         return Ok(());
@@ -3150,11 +3443,7 @@ fn tiny_progress_delay_ms(gained: i64) -> u64 {
 /// teto da tentativa, e workers não acordam todos no mesmo instante).
 /// Retry-After do servidor manda mais: a espera é pelo menos ele
 /// (com teto próprio) mais um jitter curto de dessincronização.
-fn retry_delay(
-    consecutive: u32,
-    retry_after: Option<Duration>,
-    jitter_unit: f64,
-) -> Duration {
+fn retry_delay(consecutive: u32, retry_after: Option<Duration>, jitter_unit: f64) -> Duration {
     let unit = jitter_unit.clamp(0.0, 1.0);
     if let Some(after) = retry_after {
         let after = after.min(RETRY_AFTER_CAP);
@@ -3266,6 +3555,35 @@ async fn acquire_both(
         return false;
     }
     true
+}
+
+/// Ponto de corte da divisão de cauda: metade do restante vira
+/// segmento novo. None se o restante é pequeno demais para compensar
+/// uma requisição nova. O corte fica sempre à frente do done (o dono
+/// nunca fica com done além do novo fim).
+fn split_point(start: i64, done: i64, end: i64) -> Option<(i64, i64)> {
+    let remaining = end - (start + done) + 1;
+    if remaining < TAIL_SPLIT_MIN_REMAINING {
+        return None;
+    }
+    let new_end = start + done + remaining / 2 - 1;
+    Some((new_end, new_end + 1))
+}
+
+/// Conta bytes escritos de um segmento limitando ao fim ATUAL dele:
+/// se a cauda foi dividida enquanto o dono escrevia, o que passou do
+/// novo fim não é contado aqui (o novo dono conta ao reescrever) —
+/// downloaded nunca passa do total nem conta byte em dobro. Devolve
+/// quantos bytes foram contados.
+fn account_chunk_bytes(ctl: &TaskCtl, chunk: &ChunkState, offset: i64, written: i64) -> i64 {
+    let _account = chunk.account_lock.lock().unwrap();
+    let countable = (chunk.end() - offset + 1).max(0);
+    let counted = written.min(countable).max(0);
+    if counted > 0 {
+        chunk.done.fetch_add(counted, Ordering::Relaxed);
+        ctl.downloaded.fetch_add(counted, Ordering::Relaxed);
+    }
+    counted
 }
 
 fn partition(total: i64, connections: i32) -> Vec<ChunkInfo> {
@@ -3412,7 +3730,10 @@ fn if_range_value(etag: Option<&str>, last_modified: Option<&str>) -> Option<Str
 
 /// Os dois ETags provam a mesma versão (mesma tag opaca, qualquer força).
 fn etag_same_opaque(expected: Option<&str>, response: Option<&str>) -> bool {
-    match (expected.and_then(etag_opaque), response.and_then(etag_opaque)) {
+    match (
+        expected.and_then(etag_opaque),
+        response.and_then(etag_opaque),
+    ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
@@ -3421,7 +3742,10 @@ fn etag_same_opaque(expected: Option<&str>, response: Option<&str>) -> bool {
 /// ETag da resposta prova OUTRA versão: os dois presentes e tags opacas
 /// diferentes. Ausência de um dos lados não prova nada.
 fn etag_diverges(expected: Option<&str>, response: Option<&str>) -> bool {
-    match (expected.and_then(etag_opaque), response.and_then(etag_opaque)) {
+    match (
+        expected.and_then(etag_opaque),
+        response.and_then(etag_opaque),
+    ) {
         (Some(a), Some(b)) => a != b,
         _ => false,
     }
@@ -3538,40 +3862,38 @@ fn validate_content_range(
     Ok((end, total))
 }
 
-fn build_client_inner(
-    proxy: Option<&str>,
-    total_timeout: Option<Duration>,
-) -> Result<Client, String> {
-    // Sem timeout total para downloads longos: apenas connect + read timeout.
+fn build_client(proxy: Option<&str>) -> Result<Client, String> {
+    // Sem timeout total no cliente (download longo; probe põe o dele
+    // por requisição): apenas connect + read timeout.
     // Redirects são seguidos manualmente em `send_following` para preservar
     // o header Cookie também em redirecionamentos cross-host.
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::none())
+        // Cliente compartilhado NUNCA guarda cookie: Set-Cookie é
+        // tratado no jar por download (send_following) e header vai
+        // por requisição. Sem isto, cookie de um download poderia
+        // reaparecer sozinho no próximo pelo mesmo cliente.
+        .cookie_store(false)
+        // Pool para reuso entre downloads (ciclo 6), com teto móvel:
+        // 8 ociosas/host por 30 s reaproveitam TCP+TLS numa retomada
+        // ou próximo arquivo do mesmo CDN sem manter dezenas de
+        // sockets vivos (bateria/memória) num cliente em cache.
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(20))
         .user_agent("FluxDL/0.1 (Android; Rust)");
-    if let Some(t) = total_timeout {
-        builder = builder.timeout(t);
-    }
     if let Some(p) = proxy {
         let p = p.trim();
         if !p.is_empty() {
-            builder = builder.proxy(
-                Proxy::all(p).map_err(|e| redact_secrets(&format!("proxy: {e}")))?,
-            );
+            builder =
+                builder.proxy(Proxy::all(p).map_err(|e| redact_secrets(&format!("proxy: {e}")))?);
         }
     }
     builder
         .build()
         .map_err(|e| redact_secrets(&format!("cliente HTTP: {e}")))
-}
-
-fn build_client(proxy: Option<&str>) -> Result<Client, String> {
-    build_client_inner(proxy, None)
-}
-
-fn build_probe_client(proxy: Option<&str>) -> Result<Client, String> {
-    build_client_inner(proxy, Some(Duration::from_secs(30)))
 }
 
 fn parse_cookie_pairs(raw: &str) -> HashMap<String, String> {
@@ -4015,6 +4337,7 @@ async fn send_following_with_jar(
     if_range: Option<&str>,
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
+    request_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
     let mut current = reqwest::Url::parse(url)
         .map_err(|e| redact_secrets(&format!("URL inválida: {e}")))?;
@@ -4089,6 +4412,11 @@ async fn send_following_with_jar(
         let mut req = client
             .request(method.clone(), current.clone())
             .headers(hop_headers);
+        if let Some(timeout) = request_timeout {
+            // Timeout total por requisição (probe): o cliente é
+            // compartilhado com o download, que não tem timeout total.
+            req = req.timeout(timeout);
+        }
         if let Some(range) = range {
             req = req.header(RANGE, range);
             // If-Range (A4) só para o host exato sem downgrade, como as
@@ -4158,7 +4486,10 @@ async fn send_following(
     if_range: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut jar: CookieJar = CookieJar::new();
-    send_following_with_jar(client, method, url, headers, range, if_range, &mut jar, None).await
+    send_following_with_jar(
+        client, method, url, headers, range, if_range, &mut jar, None, None,
+    )
+    .await
 }
 
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
@@ -4210,6 +4541,7 @@ async fn probe_remote_core(
         None,
         &mut *jar,
         provider,
+        Some(Duration::from_secs(30)),
     )
     .await
     {
@@ -4258,6 +4590,7 @@ async fn probe_remote_core(
         None,
         &mut *jar,
         provider,
+        Some(Duration::from_secs(30)),
     )
     .await
     {
@@ -4609,9 +4942,24 @@ mod cookie_tests {
         // Grade 3x100, DB diz tudo done, arquivo só tem 150 bytes:
         // segmento 0 provado, segmento 1 provado até o EOF, segmento 2 zero.
         let chunks = vec![
-            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 100 },
-            ChunkInfo { idx: 1, start_bytes: 100, end_bytes: 199, done_bytes: 100 },
-            ChunkInfo { idx: 2, start_bytes: 200, end_bytes: 299, done_bytes: 100 },
+            ChunkInfo {
+                idx: 0,
+                start_bytes: 0,
+                end_bytes: 99,
+                done_bytes: 100,
+            },
+            ChunkInfo {
+                idx: 1,
+                start_bytes: 100,
+                end_bytes: 199,
+                done_bytes: 100,
+            },
+            ChunkInfo {
+                idx: 2,
+                start_bytes: 200,
+                end_bytes: 299,
+                done_bytes: 100,
+            },
         ];
         let (proven, sum, demoted) = validate_resume_chunks(&chunks, 300, 150).unwrap();
         assert!(demoted);
@@ -4626,18 +4974,43 @@ mod cookie_tests {
         let (_, sum, demoted) = validate_resume_chunks(&chunks, 300, 300).unwrap();
         assert!(!demoted && sum == 300);
         // done além do segmento é limitado ao segmento.
-        let over = vec![ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 500 }];
+        let over = vec![ChunkInfo {
+            idx: 0,
+            start_bytes: 0,
+            end_bytes: 99,
+            done_bytes: 500,
+        }];
         let (proven, sum, demoted) = validate_resume_chunks(&over, 100, 100).unwrap();
         assert!(demoted && sum == 100 && proven[0].done_bytes == 100);
         // Grade inconsistente: buraco, sobreposição, fora do total, vazia.
         let gap = vec![
-            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 99, done_bytes: 0 },
-            ChunkInfo { idx: 1, start_bytes: 101, end_bytes: 199, done_bytes: 0 },
+            ChunkInfo {
+                idx: 0,
+                start_bytes: 0,
+                end_bytes: 99,
+                done_bytes: 0,
+            },
+            ChunkInfo {
+                idx: 1,
+                start_bytes: 101,
+                end_bytes: 199,
+                done_bytes: 0,
+            },
         ];
         assert!(validate_resume_chunks(&gap, 200, 200).is_none());
         let overlap = vec![
-            ChunkInfo { idx: 0, start_bytes: 0, end_bytes: 100, done_bytes: 0 },
-            ChunkInfo { idx: 1, start_bytes: 100, end_bytes: 199, done_bytes: 0 },
+            ChunkInfo {
+                idx: 0,
+                start_bytes: 0,
+                end_bytes: 100,
+                done_bytes: 0,
+            },
+            ChunkInfo {
+                idx: 1,
+                start_bytes: 100,
+                end_bytes: 199,
+                done_bytes: 0,
+            },
         ];
         assert!(validate_resume_chunks(&overlap, 200, 200).is_none());
         assert!(validate_resume_chunks(&chunks, 200, 200).is_none());
@@ -4851,6 +5224,138 @@ mod cookie_tests {
             "cancel demorou a acordar o cooldown: {:?}",
             cancelled_at.elapsed()
         );
+    }
+
+    #[test]
+    fn split_point_only_for_big_tail() {
+        // Restante pequeno: não compensa requisição nova.
+        assert_eq!(split_point(0, 0, 1024), None);
+        assert_eq!(split_point(0, 0, TAIL_SPLIT_MIN_REMAINING - 2), None);
+        // Cauda de 8 MiB com 2 MiB feitos: corta no meio do restante,
+        // sempre à frente do done e contíguo.
+        let (new_end, new_start) = split_point(0, 2 * 1024 * 1024, 10 * 1024 * 1024 - 1).unwrap();
+        assert_eq!(new_start, new_end + 1);
+        assert_eq!(new_end, 6 * 1024 * 1024 - 1);
+        assert!(new_end >= 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn account_chunk_bytes_caps_at_shrunk_end() {
+        let ctl = TaskCtl::new(0);
+        let chunk = ChunkState {
+            idx: 0,
+            start: 0,
+            end: AtomicI64::new(999),
+            done: AtomicI64::new(900),
+            running: Mutex::new(true),
+            account_lock: Mutex::new(()),
+        };
+        // Dono escreveu 200 bytes a partir de 900, mas a divisão
+        // encurtou o fim para 999: só 100 contam aqui.
+        assert_eq!(account_chunk_bytes(&ctl, &chunk, 900, 200), 100);
+        assert_eq!(chunk.done.load(Ordering::Relaxed), 1000);
+        assert_eq!(ctl.downloaded.load(Ordering::Relaxed), 100);
+        assert!(chunk.is_done());
+        // Além do fim: nada conta (novo dono conta ao reescrever).
+        assert_eq!(account_chunk_bytes(&ctl, &chunk, 1000, 50), 0);
+        assert_eq!(ctl.downloaded.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn shared_client_reuses_by_config_and_evicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdl-client-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = CoreEngine::new(dir.join("db.sqlite").to_str().unwrap(), None).unwrap();
+        let a = engine.shared_client(None).unwrap();
+        let b = engine.shared_client(None).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "mesma config reusa pool/TLS");
+        // Proxy diferente é cliente próprio: rota de um download nunca
+        // vaza para outro.
+        let proxied = engine
+            .shared_client(Some("http://127.0.0.1:18080"))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a, &proxied));
+        // Proxy inválido falha e não entra no cache.
+        assert!(engine.shared_client(Some("://invalido")).is_err());
+        // Teto do cache: configurações novas despejam as antigas.
+        for port in 18081..18090 {
+            engine
+                .shared_client(Some(&format!("http://127.0.0.1:{port}")))
+                .unwrap();
+        }
+        assert_eq!(engine.clients.lock().unwrap().len(), CLIENT_CACHE_MAX);
+        engine.shutdown();
+        assert!(
+            engine.clients.lock().unwrap().is_empty(),
+            "shutdown deve soltar o cache de clientes/pools"
+        );
+    }
+
+    #[test]
+    fn try_split_tail_persists_contiguous_grade() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdl-split-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = CoreEngine::new(dir.join("db.sqlite").to_str().unwrap(), None).unwrap();
+        let total = 16 * 1024 * 1024i64;
+        engine
+            .db
+            .replace_chunks(
+                "dl",
+                &[ChunkInfo {
+                    idx: 0,
+                    start_bytes: 0,
+                    end_bytes: total - 1,
+                    done_bytes: 0,
+                }],
+            )
+            .unwrap();
+        let owner = Arc::new(ChunkState {
+            idx: 0,
+            start: 0,
+            end: AtomicI64::new(total - 1),
+            done: AtomicI64::new(0),
+            running: Mutex::new(true),
+            account_lock: Mutex::new(()),
+        });
+        let states = Arc::new(Mutex::new(vec![owner.clone()]));
+        let ctl = TaskCtl::new(0);
+        let new = engine.try_split_tail("dl", &ctl, &states).unwrap();
+        assert_eq!(owner.end(), total / 2 - 1);
+        assert_eq!(new.start, total / 2);
+        assert_eq!(new.end(), total - 1);
+        assert!(*new.running.lock().unwrap(), "metade nova já reivindicada");
+        // Grade persistida contígua e ordenada por start (retomada).
+        let grade = engine.db.load_chunks("dl").unwrap();
+        assert_eq!(grade.len(), 2);
+        assert_eq!(grade[0].end_bytes + 1, grade[1].start_bytes);
+        assert_eq!(grade[1].end_bytes, total - 1);
+        // Restante de cada metade (8 MiB) ainda é divisível; depois de
+        // dividir até abaixo do mínimo, para.
+        let mut splits = 1;
+        while engine.try_split_tail("dl", &ctl, &states).is_some() {
+            splits += 1;
+            assert!(splits < 32, "divisão sem freio");
+        }
+        let grade = engine.db.load_chunks("dl").unwrap();
+        let mut expected = 0;
+        for c in &grade {
+            assert_eq!(c.start_bytes, expected, "grade com buraco/sobreposição");
+            expected = c.end_bytes + 1;
+        }
+        assert_eq!(expected, total);
+        engine.shutdown();
     }
 
     #[test]

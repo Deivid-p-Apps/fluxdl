@@ -424,7 +424,7 @@ impl Db {
     pub fn load_chunks(&self, id: &str) -> Result<Vec<ChunkInfo>, String> {
         let c = self.conn.lock().unwrap();
         let mut stmt = c
-            .prepare("SELECT idx,start_bytes,end_bytes,done_bytes FROM chunks WHERE download_id=?1 ORDER BY idx")
+            .prepare("SELECT idx,start_bytes,end_bytes,done_bytes FROM chunks WHERE download_id=?1 ORDER BY start_bytes, idx")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![id], |r| {
@@ -441,6 +441,42 @@ impl Db {
             out.push(r.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+
+    /// Divisão de cauda (ciclo 6) numa transação só: encurta o segmento
+    /// dono, insere a metade final como segmento novo e atualiza o
+    /// total de segmentos. Ou a grade nova inteira vale, ou a velha —
+    /// queda no meio nunca deixa buraco/sobreposição para a retomada.
+    pub fn split_chunk(
+        &self,
+        id: &str,
+        idx: i32,
+        new_end: i64,
+        new_chunk: &ChunkInfo,
+        segments_total: i32,
+    ) -> Result<(), String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let changed = tx
+            .execute(
+                "UPDATE chunks SET end_bytes=?1 WHERE download_id=?2 AND idx=?3 AND end_bytes>?1",
+                params![new_end, id, idx],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("segmento mudou durante a divisão".to_string());
+        }
+        tx.execute(
+            "INSERT INTO chunks(download_id,idx,start_bytes,end_bytes,done_bytes) VALUES(?1,?2,?3,?4,0)",
+            params![id, new_chunk.idx, new_chunk.start_bytes, new_chunk.end_bytes],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE downloads SET segments_total=?1 WHERE id=?2",
+            params![segments_total, id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn update_chunk_done(&self, id: &str, idx: i32, done: i64) -> Result<(), String> {

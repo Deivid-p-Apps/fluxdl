@@ -6,6 +6,7 @@ use fluxdl_core::model::DownloadSpec;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3132,7 +3133,6 @@ async fn retry_after_429_on_probe_waits_and_completes() {
     let out = dir.join("file.bin");
     let engine =
         CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
-    let started = std::time::Instant::now();
     let id = engine
         .add_download(spec(url, &out, 2, None), None)
         .unwrap();
@@ -3473,4 +3473,395 @@ async fn delete_during_sha_returns_promptly() {
     );
     assert!(engine.get_download(&id).is_none());
     assert!(!out.exists(), "arquivo deveria ter sido removido");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tail_split_helps_slow_last_segment() {
+    // Ciclo 6: 96 MiB em 2 conexões = 16 segmentos de 6 MiB. O último
+    // segmento pinga devagar (64 KiB a cada 50 ms ≈ 1,28 MiB/s); sem
+    // divisão, só ele levaria 4,8 s. Com divisão, o worker ocioso pega
+    // a metade final e o dono fecha ~3 MiB em ~2,3 s. No meio, pausa e
+    // retoma: a grade dividida persistida tem de continuar íntegra.
+    let total = 96 * 1024 * 1024usize;
+    let data = Arc::new(pattern(total, 7));
+    let slow_from = 90 * 1024 * 1024usize;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_data = data.clone();
+    let slow_started = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let server_slow_started = slow_started.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = server_data.clone();
+            let slow_started = server_slow_started.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(_) => return,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = request.starts_with("head ");
+                let range = parse_range(&request);
+                let (start, end, code) = if is_head {
+                    (0, 0, "200 OK")
+                } else if let Some((s, e)) = range {
+                    (s, e.min(total - 1), "206 Partial Content")
+                } else {
+                    (0, total - 1, "200 OK")
+                };
+                let body_len = if is_head { total } else { end - start + 1 };
+                let mut header = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n"
+                );
+                if code.starts_with("206") {
+                    header.push_str(&format!(
+                        "Content-Range: bytes {start}-{end}/{total}\r\n"
+                    ));
+                }
+                header.push_str("\r\n");
+                if socket.write_all(header.as_bytes()).await.is_err() || is_head {
+                    return;
+                }
+                let slow = start >= slow_from;
+                if start == slow_from {
+                    let mut slot = slow_started.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                }
+                let mut off = start;
+                while off <= end {
+                    let piece = (64 * 1024).min(end - off + 1);
+                    if socket.write_all(&data[off..off + piece]).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    off += piece;
+                    if slow {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let dir = test_dir("tail-split");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let started = std::time::Instant::now();
+    let id = engine
+        .add_download(
+            spec(format!("http://{addr}/file.bin"), &out, 2, None),
+            None,
+        )
+        .unwrap();
+    // Espera a divisão acontecer e pausa com a grade já dividida.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while engine.chunk_map(&id).len() <= 16 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cauda lenta não foi dividida"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    let paused_at = std::time::Instant::now();
+    let grade_paused = engine.chunk_map(&id);
+    assert!(grade_paused.len() > 16, "grade pausada perdeu a divisão");
+    let mut expected = 0i64;
+    let mut done_sum = 0i64;
+    for c in &grade_paused {
+        assert_eq!(c.start_bytes, expected, "grade pausada com buraco");
+        assert!(c.done_bytes >= 0 && c.done_bytes <= c.end_bytes - c.start_bytes + 1);
+        expected = c.end_bytes + 1;
+        done_sum += c.done_bytes;
+    }
+    assert_eq!(expected, total as i64);
+    // Persistência é throttled atrás de sync: grade e downloaded podem
+    // estar em snapshots vizinhos, mas nenhum passa do total.
+    assert!(done_sum <= total as i64);
+    assert!(paused.downloaded_bytes <= total as i64);
+    let resumed_at = std::time::Instant::now();
+    engine.resume_download(&id, None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 60).await;
+    let completed_at = std::time::Instant::now();
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, total as i64);
+    assert_file_eq(&out, &data);
+    let grade = engine.chunk_map(&id);
+    assert!(
+        grade.len() > 16,
+        "cauda lenta não foi dividida: {} segmentos",
+        grade.len()
+    );
+    let mut expected = 0i64;
+    for c in &grade {
+        assert_eq!(c.start_bytes, expected, "grade com buraco/sobreposição");
+        assert_eq!(c.done_bytes, c.end_bytes - c.start_bytes + 1);
+        expected = c.end_bytes + 1;
+    }
+    assert_eq!(expected, total as i64);
+    // Tempo ATIVO da fase lenta (pausa fora): sem divisão o último
+    // segmento sozinho impõe 4,8 s; com divisão o esperado é ~2,5 s.
+    // Teto de 3,6 s é ganho significativo com folga de ~1 s p/ CI.
+    let slow_started = slow_started
+        .lock()
+        .unwrap()
+        .expect("segmento lento nunca começou");
+    let active_slow = (paused_at - slow_started) + (completed_at - resumed_at);
+    assert!(
+        active_slow < Duration::from_millis(3600),
+        "fase lenta ativa demorou {active_slow:?} (sem divisão seria >= 4,8 s)"
+    );
+}
+
+/// Servidor que entrega só 64 KiB (< teto de coalescência) e segura a
+/// resposta aberta: o pedaço fica no buffer pendente do worker, sem
+/// flush. `fatal_start` faz um segmento específico responder 404 com
+/// atraso, depois que o outro já recebeu o pedaço pendente.
+async fn start_partial_hold_server(
+    total: usize,
+    ranges: bool,
+    fatal_start: Option<usize>,
+    partial_sent: Arc<AtomicUsize>,
+) -> String {
+    let data = Arc::new(pattern(total, 9));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = data.clone();
+            let partial_sent = partial_sent.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(n) => n,
+                    Err(_) => return,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = request.starts_with("head ");
+                let range = parse_range(&request);
+                if is_head {
+                    let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{accept}ETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                // Probe GET bytes=0-0 do modo single: responde headers e
+                // 1 byte; quem segura é o GET do download, sem Range.
+                if !ranges && range == Some((0, 0)) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&data[..1]).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                if let Some((start, _)) = range {
+                    if fatal_start == Some(start) {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                }
+                let (start, end, code, range_header) = match range {
+                    Some((s, e)) if ranges => {
+                        let end = e.min(total - 1);
+                        (
+                            s,
+                            end,
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {s}-{end}/{total}\r\n"),
+                        )
+                    }
+                    _ => (0, total - 1, "200 OK", String::new()),
+                };
+                let body_len = end - start + 1;
+                let header = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {body_len}\r\n{range_header}ETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let piece = (64 * 1024).min(body_len);
+                if socket
+                    .write_all(&data[start..start + piece])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = socket.flush().await;
+                partial_sent.fetch_add(1, Ordering::Relaxed);
+                // Segura a resposta: nenhum byte a mais, nenhum EOF.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+async fn wait_partial_sent(partial_sent: &Arc<AtomicUsize>, want: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while partial_sent.load(Ordering::Relaxed) < want {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "servidor não entregou o pedaço pendente"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Tempo do cliente consumir o pedaço para o buffer pendente.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_discards_pending_buffer_segmented_and_single() {
+    // Segmentado: 2 workers com 64 KiB pendentes cada; pausar não pode
+    // contar/flushar nenhum deles.
+    let partial_sent = Arc::new(AtomicUsize::new(0));
+    let url = start_partial_hold_server(8 * 1024 * 1024, true, None, partial_sent.clone()).await;
+    let dir = test_dir("pending-cancel-segmented");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    wait_partial_sent(&partial_sent, 2).await;
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    assert_eq!(
+        paused.downloaded_bytes, 0,
+        "buffer pendente segmentado foi contado no cancel"
+    );
+    assert!(
+        engine.chunk_map(&id).iter().all(|c| c.done_bytes == 0),
+        "grade segmentada contou buffer descartado"
+    );
+    engine.shutdown();
+
+    // Single: mesmo pedaço pendente, mesma regra no flush final.
+    let partial_sent = Arc::new(AtomicUsize::new(0));
+    let url = start_partial_hold_server(2 * 1024 * 1024, false, None, partial_sent.clone()).await;
+    let dir = test_dir("pending-cancel-single");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 1, None), None).unwrap();
+    wait_partial_sent(&partial_sent, 1).await;
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    assert!(!paused.supports_ranges, "deveria ter caído no single");
+    assert_eq!(
+        paused.downloaded_bytes, 0,
+        "buffer pendente single foi contado no cancel"
+    );
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fatal_discards_pending_buffer_segmented() {
+    // Segmento 0 recebe 64 KiB e fica pendente; segmento 1 (512 KiB)
+    // responde 404 atrasado. O fatal_stop tem de descartar o buffer do
+    // outro worker: FAILED com zero byte contado.
+    let partial_sent = Arc::new(AtomicUsize::new(0));
+    let url = start_partial_hold_server(
+        8 * 1024 * 1024,
+        true,
+        Some(512 * 1024),
+        partial_sent.clone(),
+    )
+    .await;
+    let dir = test_dir("pending-fatal-segmented");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    wait_partial_sent(&partial_sent, 1).await;
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "FAILED", "erro: {:?}", snap.error);
+    assert_eq!(
+        snap.downloaded_bytes, 0,
+        "buffer pendente foi contado após fatal de outro worker"
+    );
+    assert!(
+        engine.chunk_map(&id).iter().all(|c| c.done_bytes == 0),
+        "grade contou buffer descartado no fatal"
+    );
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_client_does_not_leak_cookie_or_headers_between_downloads() {
+    // Mesmo engine = mesmo cliente compartilhado (proxy None). O 1º
+    // download manda Authorization/Cookie/custom e recebe Set-Cookie
+    // no redirect; o 2º, sem headers, não pode herdar nada disso —
+    // nem pelo cookie_store do cliente nem por header grudado.
+    let data = pattern(600_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: Some("/file".to_string()),
+            redirect_on_path: Some("/start".to_string()),
+            redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+            require_cookie: None,
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("shared-client-isolation");
+    let out1 = dir.join("file1.bin");
+    let out2 = dir.join("file2.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let mut first = spec(format!("{base}/start"), &out1, 2, None);
+    first
+        .headers
+        .insert("Authorization".into(), "Bearer segredo".into());
+    first.headers.insert("Cookie".into(), "orig=abc".into());
+    first
+        .headers
+        .insert("X-Custom-Header".into(), "valor".into());
+    let id1 = engine.add_download(first, None).unwrap();
+    let snap1 = wait_for(&engine, &id1, is_terminal, 30).await;
+    assert_eq!(snap1.status, "COMPLETED", "erro: {:?}", snap1.error);
+    let seen_after_first = seen.lock().unwrap().len();
+    assert!(seen_after_first > 0);
+    assert!(
+        seen.lock().unwrap()[..seen_after_first]
+            .iter()
+            .any(|r| r.headers.get("authorization").is_some()),
+        "setup: Authorization do 1º download não chegou ao servidor"
+    );
+
+    let id2 = engine
+        .add_download(spec(format!("{base}/file"), &out2, 2, None), None)
+        .unwrap();
+    let snap2 = wait_for(&engine, &id2, is_terminal, 30).await;
+    assert_eq!(snap2.status, "COMPLETED", "erro: {:?}", snap2.error);
+    assert_file_eq(&out2, &data);
+    let reqs = seen.lock().unwrap().clone();
+    let second = &reqs[seen_after_first..];
+    assert!(!second.is_empty(), "2º download não fez requisição");
+    for r in second {
+        for leaked in ["authorization", "x-custom-header", "cookie"] {
+            assert!(
+                r.headers.get(leaked).is_none(),
+                "{leaked} vazou do 1º download para o 2º em {} {}: {:?}",
+                r.method,
+                r.path,
+                r.headers.get(leaked)
+            );
+        }
+    }
+    engine.shutdown();
 }
