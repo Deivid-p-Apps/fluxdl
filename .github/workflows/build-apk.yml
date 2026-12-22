@@ -160,7 +160,8 @@ jobs:
       - name: Compilar APK de debug (universal)
         run: |
           ./gradlew :app:clean
-          ./gradlew :app:assembleDebug --stacktrace 2>&1 | tee gradle-assemble.log
+          ./gradlew :app:assembleDebug --no-build-cache --no-configuration-cache --stacktrace 2>&1 | tee gradle-assemble.log
+          echo "assemble exit ok; outputs:"; ls -R app/build/outputs 2>/dev/null | head -n 40 || echo SEM_OUTPUTS
 
       - name: Resumir falha da compilacao do APK
         if: failure()
@@ -176,11 +177,11 @@ jobs:
           find app/build/outputs -name '*.apk' -exec ls -la {} \; || true
           if ! ls app/build/outputs/apk/debug/*.apk > /dev/null 2>&1; then
             echo "::error::assembleDebug terminou sem APK em app/build/outputs/apk/debug/"
-            { ls -R app/build/outputs 2>/dev/null | head -n 20; df -h . | tail -n 1
-              grep -E 'Task :app:(packageDebug|assembleDebug)($| )' gradle-assemble.log
-              tail -n 25 gradle-assemble.log
-            } \
-              | while IFS= read -r linha; do echo "::error::${linha//%/%25}"; done
+            RESUMO=$( { echo "PWD=$(pwd)"; ls app/build 2>&1 | head -n 5
+              find . -name '*.apk' -not -path './rust/*' 2>/dev/null | head -n 5
+              wc -l gradle-assemble.log 2>&1; tail -n 15 gradle-assemble.log 2>&1
+            } | tr '\n' '|' | cut -c1-900 )
+            echo "::error::DIAG ${RESUMO//%/%25}"
             exit 1
           fi
 
