@@ -78,8 +78,15 @@ jobs:
           cargo run --bin uniffi-bindgen -- generate \
             --library target/aarch64-linux-android/release/libfluxdl_core.so \
             --language kotlin \
-            --out-dir ../../app/src/main/java
-          ls -lh ../../app/src/main/java/
+            --out-dir "$GITHUB_WORKSPACE/app/src/main/java"
+          GEN=$(find "$GITHUB_WORKSPACE/app/src/main/java" -name "fluxdl_core.kt" | head -n 1)
+          echo "bindings gerados em: $GEN"
+          ls -R "$GITHUB_WORKSPACE/app/src/main/java/com/deividpapps/fluxdl" | head -40
+          head -30 "$GEN"
+          # Garante o pacote esperado pelo app (o bindgen pode ignorar o
+          # uniffi.toml no modo library e usar o pacote padrão).
+          sed -i "s/^package .*/package com.deividpapps.fluxdl.core/" "$GEN"
+          grep "^package" "$GEN"
 
       - name: Cache Gradle
         uses: actions/cache@v4
