@@ -206,6 +206,11 @@ fun FluxAppRoute(
 
         ModalNavigationDrawer(
             drawerState = drawerState,
+            // Gesto de borda só na Home: no navegador ele brigava com a
+            // rolagem da página e com o gesto de voltar do Android,
+            // arrastando o drawer pela metade sobre o site (vídeo do
+            // Deivid, 22/12/2026). Aberto, continua fechável por gesto.
+            gesturesEnabled = screen == Screen.Home || drawerState.isOpen,
             drawerContent = {
                 ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
                     DrawerContent(

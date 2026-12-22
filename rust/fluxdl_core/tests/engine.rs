@@ -156,7 +156,7 @@ fn test_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn spec(url: String, out_path: &PathBuf, connections: i32, expected_sha: Option<String>) -> DownloadSpec {
+fn spec(url: String, out_path: &PathBuf, connections: i32, expected_sha: Option<String>,) -> DownloadSpec {
     spec_speed(url, out_path, connections, expected_sha, 0)
 }
 
@@ -862,7 +862,8 @@ async fn probe_reports_content_type_and_disposition() {
     let probe = fluxdl_core::engine::probe_remote(
         &client,
         &format!("{base}/file.bin"),
-        &headers,
+        &headers
+
     )
     .await
     .unwrap();
@@ -977,7 +978,7 @@ async fn redirect_cookie_jar_survives_pause_and_resume() {
     let db = dir.join("fluxdl.db");
     let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
     let id = engine
-        .add_download(spec_speed(format!("{base}/start"), &out, 2, None, 400_000), None)
+        .add_download(spec_speed(format!("{base}/start"), &out, 2, None, 400_000), None,)
         .unwrap();
     let _ = wait_for(
         &engine,
@@ -1301,11 +1302,12 @@ fn probe_with_cookies_uses_provider_for_cdn_and_isolates_original_cookie() {
         Some(target.clone()),
         None,
         Vec::new(),
-        seen_a.clone(),
+        seen_a.clone()
+
     );
     let dir = test_dir("probe-provider-ok");
     let db = dir.join("fluxdl.db");
-    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener),).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = TestCookieProvider {
         cookie: Some("cdn=1".to_string()),
@@ -1354,11 +1356,12 @@ fn probe_with_cookies_returns_final_url_on_cdn_403() {
         Some(target.clone()),
         None,
         Vec::new(),
-        seen_a.clone(),
+        seen_a.clone()
+
     );
     let dir = test_dir("probe-provider-403");
     let db = dir.join("fluxdl.db");
-    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener),).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = TestCookieProvider {
         cookie: None,
@@ -1489,7 +1492,7 @@ fn probe_error_jar_cookie_flows_to_final_url_download() {
     let dir = test_dir("probe-challenge-flow");
     let out = dir.join("file.bin");
     let db = dir.join("fluxdl.db");
-    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener),).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = TestCookieProvider {
         cookie: None,
@@ -1532,4 +1535,452 @@ fn probe_error_jar_cookie_flows_to_final_url_download() {
     let reqs = seen.lock().unwrap().clone();
     assert!(reqs.iter().any(|(m, p, c)| m == "GET" && p == "/file"
         && c.as_deref().map(|v| v.contains("challenge=1")).unwrap_or(false)));
+}
+
+// ---------------------------------------------------------------------------
+// Integridade (ciclo 1): arquivo errado nunca vira COMPLETED.
+// Servidor que mente uma vez (trunca, excede, faixa errada, 200 chunked
+// maior que o segmento) e depois serve certo: o motor tem que detectar,
+// tentar de novo e concluir com o arquivo exato — antes das correções ele
+// concluía com o arquivo errado na primeira resposta.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum IntegrityMode {
+    TruncatedThenFullSingle,
+    ExcessThenFullSingle,
+    WrongRangeOnce,
+    Chunked200Excess,
+    ShortRangeUnknownTotal,
+    StaleEofConfirmation,
+    ShortRangeLearnedSupport,
+    ChunkShortRangeCap,
+    Chunked200WithinSegment,
+}
+
+async fn start_integrity_server(data: Vec<u8>, mode: IntegrityMode) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(Mutex::new(0usize));
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = data.clone();
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_head = request.starts_with("head ");
+                let range = parse_range(&request);
+                let total = data.len();
+                let segmented = matches!(
+                    mode,
+                    IntegrityMode::WrongRangeOnce
+                        | IntegrityMode::Chunked200Excess
+                        | IntegrityMode::ChunkShortRangeCap
+                        | IntegrityMode::Chunked200WithinSegment
+                );
+                let mut status = "200 OK";
+                let mut extra = String::new();
+                if segmented {
+                    extra.push_str("Accept-Ranges: bytes\r\n");
+                }
+                let mut body: Vec<u8> = Vec::new();
+                let mut chunked = false;
+                if is_head {
+                    // HEAD declara o total real; corpo vazio.
+                } else {
+                    match mode {
+                        IntegrityMode::TruncatedThenFullSingle
+                        | IntegrityMode::ExcessThenFullSingle => {
+                            if range.is_some() {
+                                // Probe GET Range 0-0: 200 com total no CL.
+                                body = data.clone();
+                            } else {
+                                let count = {
+                                    let mut c = counter.lock().unwrap();
+                                    *c += 1;
+                                    *c
+                                };
+                                body = if count == 1 {
+                                    match mode {
+                                        IntegrityMode::TruncatedThenFullSingle => {
+                                            data[..total / 2].to_vec()
+                                        }
+                                        _ => {
+                                            let mut b = data.clone();
+                                            b.extend(pattern(100_000, 77));
+                                            b
+                                        }
+                                    }
+                                } else {
+                                    data.clone()
+                                };
+                            }
+                        }
+                        IntegrityMode::WrongRangeOnce => match range {
+                            Some((start, end)) => {
+                                let end = end.min(total.saturating_sub(1));
+                                let len = end - start + 1;
+                                let count = {
+                                    let mut c = counter.lock().unwrap();
+                                    *c += 1;
+                                    *c
+                                };
+                                status = "206 Partial Content";
+                                if count == 1 {
+                                    // Faixa deslocada: corpo de outro offset.
+                                    let wrong_start = if start == 0 { 1 } else { 0 };
+                                    body = (0..len)
+                                        .map(|i| data.get(wrong_start + i).copied().unwrap_or(0))
+                                        .collect();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {}-{}/{}\r\n",
+                                        wrong_start,
+                                        wrong_start + len - 1,
+                                        total
+                                    ));
+                                } else {
+                                    body = data[start..=end].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {start}-{end}/{total}\r\n"
+                                    ));
+                                }
+                            }
+                            None => body = data.clone(),
+                        },
+                        IntegrityMode::Chunked200Excess => {
+                            if range.is_some() {
+                                // 200 chunked (sem Content-Length) com o
+                                // arquivo inteiro, maior que qualquer segmento.
+                                chunked = true;
+                                body = data.clone();
+                            } else {
+                                body = data.clone();
+                            }
+                        }
+                        IntegrityMode::ShortRangeUnknownTotal => match range {
+                            // Total sempre `*`: probe vira supports_ranges
+                            // com total -1. Faixa capada em 100 KiB; pedir
+                            // além do fim responde 416 bytes */total.
+                            Some((start, end)) => {
+                                if start >= total {
+                                    status = "416 Range Not Satisfiable";
+                                    extra.push_str(&format!("Content-Range: bytes */{total}\r\n"));
+                                } else {
+                                    let capped = end.min(start + 99_999).min(total - 1);
+                                    status = "206 Partial Content";
+                                    body = data[start..=capped].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {start}-{capped}/*\r\n"
+                                    ));
+                                }
+                            }
+                            None => body = data.clone(),
+                        },
+                        IntegrityMode::StaleEofConfirmation => {
+                            // Sequência que explorava a marca de EOF obsoleta:
+                            // 1) probe 206 0-0/*; 2) faixa curta 0-99999/*
+                            // (marca confirmação pendente); 3) faixa declarada
+                            // até o fim mas corpo truncado em 50 KiB (prova
+                            // que o arquivo vai além do offset parcial);
+                            // 4) 416 com total == offset parcial — NÃO pode
+                            // concluir; 5) restante certo; 6) 416 legítimo.
+                            let count = {
+                                let mut c = counter.lock().unwrap();
+                                *c += 1;
+                                *c
+                            };
+                            match range {
+                                Some((start, _)) if count == 4 => {
+                                    status = "416 Range Not Satisfiable";
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes */{start}\r\n"
+                                    ));
+                                }
+                                Some((start, _)) if count == 3 => {
+                                    status = "206 Partial Content";
+                                    body = data[start..start + 50_000].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {start}-{}/*\r\n",
+                                        total - 1
+                                    ));
+                                }
+                                Some((start, end)) => {
+                                    if start >= total {
+                                        status = "416 Range Not Satisfiable";
+                                        extra.push_str(&format!(
+                                            "Content-Range: bytes */{total}\r\n"
+                                        ));
+                                    } else if count <= 2 {
+                                        let capped =
+                                            end.min(start + 99_999).min(total - 1);
+                                        status = "206 Partial Content";
+                                        body = data[start..=capped].to_vec();
+                                        extra.push_str(&format!(
+                                            "Content-Range: bytes {start}-{capped}/*\r\n"
+                                        ));
+                                    } else {
+                                        status = "206 Partial Content";
+                                        body = data[start..].to_vec();
+                                        extra.push_str(&format!(
+                                            "Content-Range: bytes {start}-{}/*\r\n",
+                                            total - 1
+                                        ));
+                                    }
+                                }
+                                None => body = data.clone(),
+                            }
+                        }
+                        IntegrityMode::ShortRangeLearnedSupport => {
+                            // Probe GET 0-0 responde 200 (supports_ranges
+                            // false, total conhecido); o download sem Range
+                            // responde 206 curto e as continuações por
+                            // Range também são capadas em 100 KiB.
+                            let count = {
+                                let mut c = counter.lock().unwrap();
+                                *c += 1;
+                                *c
+                            };
+                            match range {
+                                Some((start, end)) if count > 1 => {
+                                    let capped = end.min(start + 99_999).min(total - 1);
+                                    status = "206 Partial Content";
+                                    body = data[start..=capped].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes {start}-{capped}/{total}\r\n"
+                                    ));
+                                }
+                                Some(_) => body = data.clone(),
+                                None => {
+                                    let capped = 99_999.min(total - 1);
+                                    status = "206 Partial Content";
+                                    body = data[..=capped].to_vec();
+                                    extra.push_str(&format!(
+                                        "Content-Range: bytes 0-{capped}/{total}\r\n"
+                                    ));
+                                }
+                            }
+                        }
+                        IntegrityMode::ChunkShortRangeCap => match range {
+                            // CDN que capa a faixa do segmento em 32 KiB:
+                            // segmento de 256 KiB vem em 8 respostas 206.
+                            Some((start, end)) => {
+                                let capped = end.min(start + 32_767).min(total - 1);
+                                status = "206 Partial Content";
+                                body = data[start..=capped].to_vec();
+                                extra.push_str(&format!(
+                                    "Content-Range: bytes {start}-{capped}/{total}\r\n"
+                                ));
+                            }
+                            None => body = data.clone(),
+                        },
+                        IntegrityMode::Chunked200WithinSegment => {
+                            if range.is_some() {
+                                // 200 chunked sem Content-Length, mas o
+                                // corpo cabe no segmento único: tem que
+                                // concluir segmentado, sem fallback single.
+                                chunked = true;
+                                body = data.clone();
+                            } else {
+                                body = data.clone();
+                            }
+                        }
+                    }
+                }
+                let header = if chunked {
+                    format!(
+                        "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n{extra}Connection: close\r\n\r\n"
+                    )
+                } else {
+                    let content_length = if is_head { total } else { body.len() };
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {content_length}\r\n{extra}Connection: close\r\n\r\n"
+                    )
+                };
+                let _ = socket.write_all(header.as_bytes()).await;
+                if chunked {
+                    for part in body.chunks(64 * 1024) {
+                        let _ = socket
+                            .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                            .await;
+                        let _ = socket.write_all(part).await;
+                        let _ = socket.write_all(b"\r\n").await;
+                    }
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                } else if !body.is_empty() {
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_truncated_body_never_completes_wrong() {
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::TruncatedThenFullSingle).await;
+    let dir = test_dir("single-truncated");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, snap.total_bytes);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_excess_body_never_completes_wrong() {
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::ExcessThenFullSingle).await;
+    let dir = test_dir("single-excess");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, snap.total_bytes);
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_wrong_content_range_never_corrupts() {
+    let data = pattern(700_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::WrongRangeOnce).await;
+    let dir = test_dir("wrong-range");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 4, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_200_chunked_excess_falls_back_without_invading() {
+    let data = pattern(700_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::Chunked200Excess).await;
+    let dir = test_dir("chunk200-excess");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 4, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(
+        !snap.supports_ranges,
+        "excesso no 200 do segmento deve cair para o fallback single"
+    );
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_short_range_unknown_total_continues_until_416() {
+    // Probe: 206 bytes 0-0/* (supports_ranges, total -1). Servidor capa a
+    // faixa em 100 KiB e fecha exato na faixa: sem continuação, o motor
+    // declarava COMPLETED truncado. Agora continua por Range até o 416
+    // confirmar offset == total.
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::ShortRangeUnknownTotal).await;
+    let dir = test_dir("short-range-unknown-total");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, data.len() as i64);
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_stale_eof_confirmation_never_completes_truncated() {
+    // Faixa curta com total `*` marca confirmação de EOF pendente; a faixa
+    // seguinte declara ir até o fim mas entrega corpo truncado, e depois o
+    // servidor manda 416 com total == offset parcial. A marca obsoleta não
+    // pode aceitar esse 416 (a faixa anterior provou bytes além): o motor
+    // trata como erro recuperável, pede o restante e conclui exato.
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::StaleEofConfirmation).await;
+    let dir = test_dir("stale-eof-confirmation");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, data.len() as i64);
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_short_range_learns_support_and_continues() {
+    // Probe diz supports_ranges=false (200), mas o download responde 206
+    // curto com total conhecido: o motor aprende o suporte e continua por
+    // Range em vez de zerar/repetir até FAILED.
+    let data = pattern(400_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::ShortRangeLearnedSupport).await;
+    let dir = test_dir("short-range-learned");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_eq!(snap.downloaded_bytes, data.len() as i64);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_short_range_cap_does_not_burn_attempts() {
+    // Faixa do segmento capada em 32 KiB: 8 respostas curtas por segmento
+    // de 256 KiB. Com progresso, attempt não é gasto; antes o segmentado
+    // morria após 5 faixas curtas.
+    let data = pattern(700_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::ChunkShortRangeCap).await;
+    let dir = test_dir("chunk-short-range-cap");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 2, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(snap.supports_ranges);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_200_chunked_within_segment_stays_segmented() {
+    // Distingue o A6 do código antigo: 200 chunked sem Content-Length com
+    // corpo que cabe no segmento único conclui segmentado (supports_ranges
+    // continua true); antes caía para o fallback single.
+    let data = pattern(200_000, 0);
+    let url = start_integrity_server(data.clone(), IntegrityMode::Chunked200WithinSegment).await;
+    let dir = test_dir("chunk200-within-segment");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url, &out, 1, None), None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(
+        snap.supports_ranges,
+        "200 chunked dentro do segmento não pode cair para o fallback single"
+    );
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), data.len() as u64);
+    assert_file_eq(&out, &data);
 }

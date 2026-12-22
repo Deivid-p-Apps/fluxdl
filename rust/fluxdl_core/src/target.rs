@@ -57,9 +57,11 @@ impl Target {
     }
 
     pub fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), String> {
-        self.file()
-            .write_at(buf, offset)
-            .map(|_| ())
+        let file =
+        self.file();
+        write_all_at_with(|b, o| file
+            .write_at(b, o),buf, offset
+)
             .map_err(|e| format!("escrita: {e}"))
     }
 
@@ -98,6 +100,46 @@ impl Target {
     }
 }
 
+/// Escreve o buffer inteiro a partir de `offset`, repetindo a escrita
+/// posicional até completar. `write_at` pode escrever menos que o buffer
+/// (disco cheio, quota SAF, interrupção): ignorar o retorno criava buraco
+/// de zeros silencioso num arquivo dado como concluído. `Ok(0)` com buffer
+/// restante é erro (`WriteZero`), nunca loop infinito; `Interrupted` repete.
+pub(crate) fn write_all_at_with<F>(mut write_at: F, buf: &[u8], offset: u64) -> io::Result<()>
+where
+    F: FnMut(&[u8], u64) -> io::Result<usize>,
+{
+    let mut written = 0usize;
+    while written < buf.len() {
+        // checked_add: offset perto de u64::MAX nunca pode wrappar para o
+        // início do arquivo e sobrescrever bytes já baixados.
+        let pos = offset.checked_add(written as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset de escrita além do endereçável",
+            )
+        })?;
+        match write_at(&buf[written..], pos) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "escrita posicional não avançou",
+                ));
+            }
+            Ok(n) if n <= buf.len() - written => written += n,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "escrita posicional relatou mais bytes que o buffer",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn free_space_for_path(path: &Path) -> i64 {
     let cstr = match std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()) {
         Ok(c) => c,
@@ -118,4 +160,80 @@ pub fn free_space_for_fd(fd: i32) -> i64 {
         return -1;
     }
     (st.f_bavail as i64).saturating_mul(st.f_frsize as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_all_at_completes_partial_writes() {
+        // Writer falso que só aceita 3 bytes por chamada (escrita parcial):
+        // o loop tem que insistir nos offsets certos até completar o buffer.
+        let mut sink = vec![0u8; 16];
+        let mut calls = 0usize;
+        write_all_at_with(
+            |buf, offset| {
+                calls += 1;
+                let n = buf.len().min(3);
+                sink[offset as usize..offset as usize + n].copy_from_slice(&buf[..n]);
+                Ok(n)
+            },
+            b"0123456789",
+            4,
+        )
+        .unwrap();
+        assert_eq!(&sink[4..14], b"0123456789");
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn write_all_at_zero_progress_is_error_not_infinite_loop() {
+        let err = write_all_at_with(|_, _| Ok(0), b"abc", 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn write_all_at_retries_interrupted_and_propagates_errors() {
+        let mut calls = 0usize;
+        write_all_at_with(
+            |buf, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "sinal"))
+                } else {
+                    Ok(buf.len())
+                }
+            },
+            b"abc",
+            0,
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+
+        let err = write_all_at_with(
+            |_, _| Err(io::Error::new(io::ErrorKind::StorageFull, "disco cheio")),
+            b"abc",
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn write_all_at_offset_overflow_is_error_not_wrap() {
+        // Writer aceita 1 byte; o próximo offset estouraria u64::MAX e tem
+        // que virar erro, nunca escrita wrapada no início do arquivo.
+        let mut calls = 0usize;
+        let result = write_all_at_with(
+            |buf, _offset| {
+                calls += 1;
+                Ok(buf.len().min(1))
+            },
+            b"ab",
+            u64::MAX,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
 }

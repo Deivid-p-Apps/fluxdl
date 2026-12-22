@@ -733,7 +733,7 @@ impl CoreEngine {
             Some(downloaded),
             Some(probe.supports_ranges),
             Some(probe.etag.clone().or_else(|| row.etag.clone())),
-            Some(probe.last_modified.clone().or_else(|| row.last_modified.clone())),
+            Some(probe.last_modified.clone().or_else(|| row.last_modified.clone()),),
             None,
             if downloaded > 0 && changed {
                 Some(Some("arquivo do servidor mudou: recomeçado".to_string()))
@@ -792,7 +792,8 @@ impl CoreEngine {
             &original_scheme,
             &original_host,
             &final_scheme,
-            &final_host,
+            &final_host
+
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
             && final_scheme.eq_ignore_ascii_case("http");
@@ -828,8 +829,13 @@ impl CoreEngine {
         }
 
         if probe.total_bytes == 0 {
-            target.set_len(0)?;
-            self.db.set_fields(id, None, None, Some(0), None, None, None, None, None, None, None, None)?;
+            // Só truncar se houver cauda: provider SAF que recusa ftruncate
+            // não derruba arquivo já vazio (mesmo cuidado dos outros caminhos).
+            if target.len() != 0 {
+                target.set_len(0)?;
+            }
+            ctl.downloaded.store(0, Ordering::Relaxed);
+            self.db.set_fields(id, None, None, Some(0), None, None, None, None, None, None, None, None,)?;
         } else if probe.supports_ranges && probe.total_bytes > 0 {
             match self
                 .download_segmented(
@@ -881,9 +887,19 @@ impl CoreEngine {
         if ctl.cancel.load(Ordering::Relaxed) {
             // Pausa/cancelamento já gravaram o estado definitivo.
             let dl = ctl.downloaded.load(Ordering::Relaxed);
-            let _ = self.db.set_fields(id, None, None, Some(dl), None, None, None, None, None, None, None, None);
+            let _ = self.db.set_fields(id, None, None, Some(dl), None, None, None, None, None, None, None, None,);
             self.emit_force(id);
             return Ok(());
+        }
+
+        if probe.total_bytes > 0 {
+            // Segmentos/single já conferiram os bytes; aqui só remove uma
+            // eventual cauda antiga além do total antes de verificar/concluir,
+            // para o arquivo final ter exatamente total_bytes.
+            if target.len() != probe.total_bytes {
+                target.set_len(probe.total_bytes as u64)?;
+            }
+            ctl.downloaded.store(probe.total_bytes, Ordering::Relaxed);
         }
 
         // Conferência opcional de SHA-256.
@@ -987,6 +1003,7 @@ impl CoreEngine {
             handles.push(tokio::spawn(async move {
                 me.worker_loop(
                     &id_owned, &ctl, &client, &headers, &target, &per_item, &states, &first_error,
+                    total,
                     &url_owned,
                 )
                 .await;
@@ -1020,6 +1037,7 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         states: &[Arc<ChunkState>],
         first_error: &Arc<Mutex<Option<String>>>,
+        total: i64,
         final_url: &str,
     ) {
         loop {
@@ -1059,7 +1077,7 @@ impl CoreEngine {
             };
             ctl.active_conns.fetch_add(1, Ordering::Relaxed);
             let res = self
-                .download_chunk(id, ctl, client, headers, target, per_item, &chunk, final_url)
+                .download_chunk(id, ctl, client, headers, target, per_item, &chunk, total, final_url,)
                 .await;
             ctl.active_conns.fetch_sub(1, Ordering::Relaxed);
             *chunk.running.lock().unwrap() = false;
@@ -1073,6 +1091,8 @@ impl CoreEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+
     async fn download_chunk(
         self: &Arc<Self>,
         id: &str,
@@ -1082,6 +1102,7 @@ impl CoreEngine {
         target: &Arc<Target>,
         per_item: &Arc<RateLimiter>,
         chunk: &ChunkState,
+        total: i64,
         final_url: &str,
     ) -> Result<(), String> {
         let mut attempt: u32 = 0;
@@ -1093,17 +1114,29 @@ impl CoreEngine {
             if done >= chunk.len() {
                 return Ok(());
             }
-            match self
+            let result = self
                 .download_chunk_once(
-                    id, ctl, client, headers, target, per_item, chunk, done, final_url,
+                    id, ctl, client, headers, target, per_item, chunk, done, total, final_url,
                 )
-                .await
+                .await;
+            // Progresso na tentativa não gasta attempt: CDN que capa a faixa
+            // (206 curto respeitado) entrega o segmento em várias respostas e
+            // não pode derrubar o download após 5 faixas curtas. O teto de 5
+            // continua valendo para tentativas SEM progresso.
+            let gained = chunk.done.load(Ordering::Relaxed) - done;
+            match result
             {
                 Ok(()) => {
                     if chunk.is_done() || ctl.cancel.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    // O stream terminou antes do fim: tenta de novo (queda).
+                    if gained > 0 {
+                        attempt = 0;
+                        // Freio anti-flood para faixa curtíssima repetida.
+                        sleep_ms_cancellable(ctl, tiny_progress_delay_ms(gained)).await;
+                        continue;
+                    }
+                    // O stream terminou antes do fim e sem progresso (queda).
                     attempt += 1;
                 }
                 Err(e) => {
@@ -1112,6 +1145,11 @@ impl CoreEngine {
                     }
                     if is_fatal_http(&e) {
                         return Err(e);
+                    }
+                    if gained > 0 {
+                        attempt = 0;
+                        sleep_ms_cancellable(ctl, 250).await;
+                        continue;
                     }
                     attempt += 1;
                     if attempt >= 5 {
@@ -1145,6 +1183,7 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         chunk: &ChunkState,
         done_at_start: i64,
+        total: i64,
         final_url: &str,
     ) -> Result<(), String> {
         let from = chunk.start + done_at_start;
@@ -1154,29 +1193,101 @@ impl CoreEngine {
             Method::GET,
             final_url,
             headers,
-            Some(&range_value),
+            Some(&range_value)
+
         )
         .await?;
         if resp.status() == reqwest::StatusCode::OK {
-            if from > chunk.start {
+            // Servidor respondeu 200 ao Range: o corpo é o arquivo desde o
+            // byte 0. Só serve como segmento se este for o primeiro segmento
+            // e nada dele tiver sido baixado; em qualquer outro caso é Range
+            // ignorado e o run_inner refaz em modo single.
+            if from > chunk.start || chunk.start != 0 {
                 return Err("RANGE_IGNORED".to_string());
             }
-            // Servidor respondeu 200 ao Range inicial: só aceita como segmento
-            // se o corpo inteiro couber nele (arquivo pequeno). Caso contrário
-            // é Range ignorado e o run_inner refaz em modo single.
-            let len = resp.content_length().unwrap_or(0) as i64;
-            if done_at_start == 0 && len > 0 && len <= chunk.len() {
-                let body = resp.bytes().await.map_err(|e| e.to_string())?;
-                target.write_at(&body, chunk.start as u64)?;
-                chunk.done.store(body.len() as i64, Ordering::Relaxed);
-                ctl.downloaded.fetch_add(body.len() as i64, Ordering::Relaxed);
-                self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))?;
-                return Ok(());
+            if
+            let Some( len) = resp.content_length() {
+            if len == 0 || len >
+ chunk.len() as u64 {
+                    return Err("RANGE_IGNORED".to_string());
+                }
             }
-            return Err("RANGE_IGNORED".to_string());
+            // Stream com teto = tamanho do segmento (nunca o corpo inteiro
+            // na memória), respeitando rate limit e cancelamento como o 206.
+            // Se o corpo passar do segmento (Content-Length mentiroso ou
+            // chunked sem tamanho), o excesso não é escrito nem contado:
+            // vira RANGE_IGNORED e o fallback single refaz do zero.
+                let mut stream = resp.bytes_stream();
+            let mut since_flush: i64 = 0;
+            while let Some(item) = stream.next().await {
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let bytes = item.map_err(|e| format!("rede: {e}"))?;
+                self.global_limiter.acquire(bytes.len()).await;
+                per_item.acquire(bytes.len()).await;
+                if ctl.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
+                let remaining = (chunk.end - offset + 1).max(0) as usize;
+                let writable = remaining.min(bytes.len());
+                if writable > 0 {
+                target.write_at(&bytes[..writable], offset as u64)?;
+                    let n = writable as i64;
+                chunk.done.fetch_add(n, Ordering::Relaxed);
+                ctl.downloaded.fetch_add(n, Ordering::Relaxed);
+                    since_flush += n;
+                    if since_flush >= 256 * 1024 {
+                        since_flush = 0;
+                        let _ = self.db.update_chunk_done(
+                            id,
+                            chunk.idx,
+                            chunk.done.load(Ordering::Relaxed),
+                        );
+                        let _ = self.db.set_fields(
+                            id,
+                            None,
+                            None,
+                            Some(ctl.downloaded.load(Ordering::Relaxed)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        self.emit_throttled(ctl, id);
+                    }
+                }
+                if bytes.len() > writable {
+                    let _ = self.db.update_chunk_done(
+                        id,
+                        chunk.idx,
+                        chunk.done.load(Ordering::Relaxed),
+                    );
+                    return Err("RANGE_IGNORED".to_string());
+                }
+            }
+            let _ =
+                self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))
+;
+                return Ok(
+());
         }
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        // 206 só é aceito se a faixa declarada for exatamente a pedida:
+        // faixa errada é erro recuperável, nenhum byte é escrito.
+        let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))?;
+        if range_end > chunk.end {
+            return Err(format!(
+                "Content-Range além do segmento: faixa {from}-{range_end}, \
+                 segmento termina em {}",
+                chunk.end));
         }
         let mut stream = resp.bytes_stream();
         let mut since_flush: i64 = 0;
@@ -1191,10 +1302,11 @@ impl CoreEngine {
                 break;
             }
             let offset = chunk.start + chunk.done.load(Ordering::Relaxed);
-            if offset > chunk.end {
+            if offset > range_end {
                 break;
             }
-            let slice = &bytes[..(((chunk.end - offset + 1) as usize).min(bytes.len()))];
+            // Nunca escreve além da faixa declarada no Content-Range.
+            let slice = &bytes[..(((range_end - offset + 1) as usize).min(bytes.len()))];
             target.write_at(slice, offset as u64)?;
             let n = slice.len() as i64;
             chunk.done.fetch_add(n, Ordering::Relaxed);
@@ -1227,16 +1339,37 @@ impl CoreEngine {
         final_url: &str,
     ) -> Result<(), String> {
         let mut attempt: u32 = 0;
+        // Suporte a Range pode ser aprendido no caminho: probe sem suporte,
+        // mas download respondendo 206 curto, passa a continuar por Range.
+        let mut range_supported = row.supports_ranges;
+        // Total pode ser aprendido do Content-Range quando o probe não sabia.
+        let mut known_total: Option<i64> = (row.total_bytes > 0).then_some(row.total_bytes);
+        // Verdadeiro quando a próxima requisição é a continuação de uma faixa
+        // curta com total desconhecido: aí, e só aí, um 416 confirmando
+        // offset == total é a prova de EOF (não erro fatal). Qualquer
+        // resposta recebida que não seja esse 416 limpa a marca (erro de
+        // envio sem resposta preserva): sem isso, uma faixa maior truncada
+        // no meio deixava a marca obsoleta e um 416 posterior com total ==
+        // offset parcial concluía o arquivo truncado.
+        let mut eof_confirmation_pending = false;
+        // Tamanho mínimo já provado por um Content-Range válido
+        // (max de range_end + 1): um 416 declarando total menor que isso
+        // contradiz bytes que o próprio servidor já declarou existir, então
+        // nunca confirma EOF — é erro recuperável.
+        let mut proven_min_total: i64 = 0;
         loop {
             if ctl.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let start = if row.supports_ranges {
+            let start = if range_supported {
                 ctl.downloaded.load(Ordering::Relaxed)
             } else {
                 0
             };
-            let range_value = if start > 0 && row.supports_ranges {
+            // Com suporte conhecido pede Range mesmo do zero: servidor que
+            // capa a faixa responde 206 curto e a continuação abaixo pede o
+            // restante, em vez de aceitar a faixa como arquivo inteiro.
+            let range_value = if range_supported {
                 Some(format!("bytes={start}-"))
             } else {
                 None
@@ -1261,16 +1394,90 @@ impl CoreEngine {
                 }
             };
             let status = resp.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_value.is_some() {
+                // Continuação de faixa curta com total desconhecido: 416 com
+                // `Content-Range: bytes */total`, total == offset pedido e
+                // total >= tamanho mínimo já provado prova que já temos o
+                // arquivo inteiro. Fora desse contexto exato, 416 continua
+                // erro — recuperável quando contradiz o já provado ou quando
+                // era a confirmação esperada e veio errada; fatal nos demais
+                // casos (ex.: offset além do total real).
+                let declared_total = header_str(resp.headers(), CONTENT_RANGE.as_str())
+                    .and_then(|v| parse_unsatisfiable_total(&v));
+                if eof_confirmation_pending
+                    && declared_total == Some(start)
+                    && start >= proven_min_total
+                    && ctl.downloaded.load(Ordering::Relaxed) == start
+                {
+                    if target.len() != start {
+                        target.set_len(start as u64)?;
+                    }
+                    return Ok(());
+                }
+                let contradicts_proven =
+                    declared_total.is_some_and(|total| total < proven_min_total);
+                if eof_confirmation_pending || contradicts_proven {
+                    eof_confirmation_pending = false;
+                    let e = format!(
+                        "HTTP 416 inesperado ao continuar download em {start} bytes \
+                         (total declarado: {declared_total:?}, mínimo já provado: \
+                         {proven_min_total})"
+                    );
+                    attempt += 1;
+                    if attempt >= 5 {
+                        return Err(e);
+                    }
+                    sleep_cancellable(ctl, attempt).await;
+                    continue;
+                }
+            }
             if is_fatal_status(status) {
                 return Err(format!("HTTP {}", status.as_u16()));
             }
             if status == reqwest::StatusCode::PARTIAL_CONTENT
                 || status == reqwest::StatusCode::OK
             {
+                // Resposta recebida que não é o 416 esperado: a confirmação
+                // de EOF pendente morre aqui. Só uma nova faixa curta
+                // respeitada (abaixo) marca de novo — faixa maior truncada,
+                // excesso, Content-Range inválido ou queda no stream não
+                // podem deixar a marca viva para um 416 posterior concluir
+                // o arquivo parcial.
+                eof_confirmation_pending = false;
+                // 206 só é aceito se a faixa declarada começar exatamente no
+                // offset pedido (e o total bater com o do probe, quando
+                // conhecido): faixa errada é erro recuperável, sem escrever.
+                let mut range_end: Option<i64> = None;
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    match validate_content_range(resp.headers(), start, known_total) {
+                        Ok((end, declared_total)) => {
+                            range_end = Some(end);
+                            // Faixa válida prova que o arquivo tem pelo menos
+                            // end + 1 bytes (end < i64::MAX no parser).
+                            proven_min_total = proven_min_total.max(end + 1);
+                            // 206 válido prova suporte a Range mesmo se o
+                            // probe disse que não; total declarado vira
+                            // conhecido para conferir o tamanho final.
+                            range_supported = true;
+                            if known_total.is_none() {
+                                known_total = declared_total;
+                            }
+                        }
+                        Err(e) => {
+                            attempt += 1;
+                            if attempt >= 5 {
+                                return Err(e);
+                            }
+                            sleep_cancellable(ctl, attempt).await;
+                            continue;
+                        }
+                    }
+                }
                 if status == reqwest::StatusCode::OK && start > 0 {
                     // Servidor ignorou o Range: recomeça do zero neste arquivo.
                     let _ = target.set_len(0);
                     ctl.downloaded.store(0, Ordering::Relaxed);
+                    eof_confirmation_pending = false;
                 }
                 let mut offset = if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     start
@@ -1280,6 +1487,7 @@ impl CoreEngine {
                 let mut stream = resp.bytes_stream();
                 let mut since_flush: i64 = 0;
                 let mut stream_err: Option<String> = None;
+                let mut excess = false;
                 ctl.active_conns.store(1, Ordering::Relaxed);
                 while let Some(item) = stream.next().await {
                     if ctl.cancel.load(Ordering::Relaxed) {
@@ -1292,10 +1500,25 @@ impl CoreEngine {
                             if ctl.cancel.load(Ordering::Relaxed) {
                                 break;
                             }
-                            target.write_at(&bytes, offset as u64)?;
-                            offset += bytes.len() as i64;
-                            ctl.downloaded.store(offset, Ordering::Relaxed);
-                            since_flush += bytes.len() as i64;
+                            // Teto de escrita: nunca além do fim da faixa
+                            // declarada (206) nem do total conhecido (200).
+                            // Excesso é detectado, não escrito nem contado.
+                            let cap = match range_end {
+                                Some(end) => end + 1,
+                                None => known_total.unwrap_or(i64::MAX),
+                            };
+                            let remaining = (cap - offset).max(0) as usize;
+                            let writable = remaining.min(bytes.len());
+                            if writable > 0 {
+                                target.write_at(&bytes[..writable], offset as u64)?;
+                                offset += writable as i64;
+                                ctl.downloaded.store(offset, Ordering::Relaxed);
+                                since_flush += writable as i64;
+                            }
+                            if bytes.len() > writable {
+                                excess = true;
+                                break;
+                            }
                             if since_flush >= 256 * 1024 {
                                 since_flush = 0;
                                 let _ = self.db.set_fields(
@@ -1320,6 +1543,13 @@ impl CoreEngine {
                     return Ok(());
                 }
                 if let Some(e) = stream_err {
+                    // Queda após progresso não gasta tentativa (retoma do
+                    // offset); sem progresso, teto de 5 como antes.
+                    if offset > start {
+                        attempt = 0;
+                        sleep_ms_cancellable(ctl, 250).await;
+                        continue;
+                    }
                     attempt += 1;
                     if attempt >= 5 {
                         return Err(e);
@@ -1327,14 +1557,117 @@ impl CoreEngine {
                     sleep_cancellable(ctl, attempt).await;
                     continue;
                 }
+                // Faixa 206 respeitada mas curta: continua pedindo o
+                // restante a partir do offset, sem gastar tentativa — houve
+                // progresso garantido (offset avançou). Vale com total
+                // conhecido (offset < total), com total desconhecido (a
+                // próxima resposta é mais faixa ou o 416 que confirma EOF)
+                // e mesmo se o probe não tinha detectado suporte a Range.
+                // Sem isto, faixa capada com total `*` virava COMPLETED
+                // truncado.
+                let short_range_respected = !excess
+                    && range_end == Some(offset - 1)
+                    && offset > start
+                    && known_total.map_or(true, |total| offset < total);
+                if short_range_respected {
+                    attempt = 0;
+                    eof_confirmation_pending = known_total.is_none();
+                    // Freio anti-flood: faixa curtíssima repetida (ex. 1
+                    // byte/resposta) não vira loop apertado de requisições.
+                    sleep_ms_cancellable(ctl, tiny_progress_delay_ms(offset - start)).await;
+                    continue;
+                }
+                // Tamanho final conferido quando o total é conhecido: stream
+                // que fecha limpo entregando menos (truncado) ou mais
+                // (excesso) que o total é erro recuperável pelo retry, nunca
+                // um download "concluído" com arquivo errado. Idem para corpo
+                // que não fecha a faixa declarada no Content-Range.
+                let size_err = if excess {
+                    Some(
+                        "servidor entregou bytes além do esperado (total ou \
+                         faixa declarada)"
+                            .to_string(),
+                    )
+                } else if offset < proven_min_total {
+                    // Um Content-Range anterior já provou que o arquivo vai
+                    // além daqui: fechar limpo antes disso é truncado, mesmo
+                    // com total desconhecido (ex.: 200 curto após faixa).
+                    Some(format!(
+                        "download truncado: servidor entregou {offset} bytes, \
+                         mas faixa anterior provou pelo menos {proven_min_total}"
+                    ))
+                } else if known_total.is_some_and(|total| offset != total) {
+                    Some(format!(
+                        "download truncado: servidor entregou {offset} de {} bytes",
+                        known_total.unwrap_or(-1)
+                    ))
+                } else if let Some(end) = range_end {
+                    (offset != end + 1).then(|| {
+                        format!(
+                            "download truncado: faixa declarada terminava em {end}, \
+                             vieram bytes até {offset}"
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(e) = size_err {
+                    if excess || !range_supported {
+                        // Sem retomada confiável a partir daqui: zera para a
+                        // próxima tentativa não herdar cauda do corpo errado.
+                        let _ = target.set_len(0);
+                        ctl.downloaded.store(0, Ordering::Relaxed);
+                    }
+                    attempt += 1;
+                    if attempt >= 5 {
+                        return Err(e);
+                    }
+                    self.db.log(id, &format!("{e}; tentando de novo"));
+                    sleep_cancellable(ctl, attempt).await;
+                    continue;
+                }
+                // Remove qualquer cauda antiga além do tamanho final: o
+                // arquivo concluído tem exatamente `offset` bytes. Só chama
+                // set_len se o tamanho difere — provider SAF que recusa
+                // ftruncate não derruba download já exato.
+                if target.len() != offset {
+                    target.set_len(offset as u64)?;
+                }
                 return Ok(());
             }
+            // Qualquer outra resposta também mata a confirmação pendente:
+            // ela só vale para a requisição imediatamente seguinte à faixa
+            // curta que a marcou.
+            eof_confirmation_pending = false;
             attempt += 1;
             if attempt >= 5 {
                 return Err(format!("HTTP {}", status.as_u16()));
             }
             sleep_cancellable(ctl, attempt).await;
         }
+    }
+}
+
+/// Delay curto cancelável (freio anti-flood / retry após progresso).
+async fn sleep_ms_cancellable(ctl: &TaskCtl, ms: u64) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(ms) {
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Piso de progresso por resposta: abaixo de 16 KiB de avanço, espera 50 ms
+/// antes da próxima requisição. Servidor legítimo que capa a faixa em
+/// dezenas/centenas de KiB não é atrasado; faixa de 1 byte repetida não vira
+/// flood de requisições em loop apertado.
+fn tiny_progress_delay_ms(gained: i64) -> u64 {
+    if gained < 16 * 1024 {
+        50
+    } else {
+        0
     }
 }
 
@@ -1410,6 +1743,89 @@ fn is_fatal_http(err: &str) -> bool {
         }
     }
     false
+}
+
+/// Parseia `Content-Range: bytes <start>-<end>/<total|*>`.
+/// Retorna (start, end, total) com total `None` quando o servidor manda `*`.
+fn parse_content_range(value: &str) -> Option<(i64, i64, Option<i64>)> {
+    let value = value.trim();
+    // Unidade de faixa é case-insensitive no HTTP.
+    let spec = value
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .map(|_| value[6..].trim_start())?;
+    let (range, total) = spec.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: i64 = start.trim().parse().ok()?;
+    let end: i64 = end.trim().parse().ok()?;
+    // end == i64::MAX é rejeitado: tetos do tipo end+1 estourariam
+    // (panic em debug, wrap em release) e nenhum arquivo real chega lá.
+    if start < 0 || end < start || end == i64::MAX {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        t => {
+            let total: i64 = t.parse().ok()?;
+            if total <= end {
+                return None;
+            }
+            Some(total)
+        }
+    };
+    Some((start, end, total))
+}
+
+/// Parseia `Content-Range: bytes */<total>` de uma resposta 416.
+/// Retorna o total declarado, ou `None` se ausente/malformado.
+fn parse_unsatisfiable_total(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let spec = value
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .map(|_| value[6..].trim_start())?;
+    let total = spec.strip_prefix("*/")?.trim();
+    let total: i64 = total.parse().ok()?;
+    (total >= 0).then_some(total)
+}
+
+/// Valida o `Content-Range` de uma resposta 206 antes de escrever qualquer
+/// byte: ausente/malformado, faixa começando em outro offset ou total
+/// incompatível com o esperado é erro recuperável (retry) — nunca escrever
+/// no offset assumido, que era como uma faixa errada corrompia o arquivo
+/// sem erro nenhum. Retorna (fim inclusivo da faixa, total declarado).
+fn validate_content_range(
+    headers: &HeaderMap,
+    expected_start: i64,
+    expected_total: Option<i64>,
+) -> Result<(i64, Option<i64>), String> {
+    let raw = header_str(headers, CONTENT_RANGE.as_str())
+        .ok_or_else(|| "resposta 206 sem Content-Range".to_string())?;
+    let (start, end, total) =
+        parse_content_range(&raw).ok_or_else(|| format!("Content-Range inválido: {raw}"))?;
+    if start != expected_start {
+        return Err(format!(
+            "Content-Range inesperado: servidor mandou bytes {start}-{end}, \
+             esperado a partir de {expected_start}"
+        ));
+    }
+    if let (Some(expected), Some(actual)) = (expected_total, total) {
+        if expected > 0 && actual != expected {
+            return Err(format!(
+                "Content-Range com total incompatível: servidor declarou {actual} \
+                 bytes, esperado {expected}"
+            ));
+        }
+    }
+    if let Some(expected) = expected_total {
+        if expected > 0 && end >= expected {
+            return Err(format!(
+                "Content-Range além do total: faixa {start}-{end} para arquivo \
+                 de {expected} bytes"
+            ));
+        }
+    }
+    Ok((end, total))
 }
 
 fn build_client_inner(
@@ -1688,7 +2104,7 @@ fn jar_cookie_pairs_for_request(
         return out;
     };
     for (name, cookie) in host_jar {
-        if cookie_applies(scheme, path, cookie.secure, &cookie.path, cookie.expires_at, now_secs)
+        if cookie_applies(scheme, path, cookie.secure, &cookie.path, cookie.expires_at, now_secs,)
         {
             out.insert(name.clone(), cookie.value.clone());
         }
@@ -1816,7 +2232,8 @@ async fn send_following_with_jar(
             &original_scheme,
             &original_host,
             &scheme,
-            &host,
+            &host
+
         );
         let downgrade = original_scheme.eq_ignore_ascii_case("https")
             && scheme.eq_ignore_ascii_case("http");
@@ -2001,7 +2418,8 @@ async fn probe_remote_core(
     let final_url = resp.url().to_string();
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
         let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
-            .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
+            .and_then(|v| { v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok())
+            })
             .unwrap_or(-1);
         let probe = ProbeResult {
             total_bytes: total,
@@ -2017,7 +2435,8 @@ async fn probe_remote_core(
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Recurso vazio: Content-Range: bytes */0
         let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
-            .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
+            .and_then(|v| { v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok())
+            })
             .unwrap_or(0);
         let probe = ProbeResult {
             total_bytes: total,
@@ -2150,7 +2569,8 @@ mod cookie_tests {
         let (_, c2) = parse_set_cookie(
             "a=b; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
             false,
-            1000,
+            1000
+
         )
         .unwrap();
         assert_eq!(c2.expires_at, Some(1445412480));
@@ -2159,6 +2579,57 @@ mod cookie_tests {
         // Recebido via HTTPS sem atributo Secure => marcado secure (conservador).
         let (_, c3) = parse_set_cookie("x=1", true, 1000).unwrap();
         assert!(c3.secure);
+    }
+
+    #[test]
+    fn content_range_parse_and_validate() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, 19, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("bytes 19-10/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("lixo"), None);
+        // end == i64::MAX: rejeitado antes de qualquer end+1 estourar.
+        assert_eq!(
+            parse_content_range(&format!("bytes 0-{}/ *", i64::MAX).replace(' ', "")),
+            None
+        );
+        assert_eq!(parse_unsatisfiable_total("bytes */400000"), Some(400000));
+        assert_eq!(parse_unsatisfiable_total("bytes */0"), Some(0));
+        assert_eq!(parse_unsatisfiable_total("bytes 0-9/100"), None);
+        assert_eq!(parse_unsatisfiable_total("bytes */*"), None);
+        assert_eq!(tiny_progress_delay_ms(1), 50);
+        assert_eq!(tiny_progress_delay_ms(16 * 1024 - 1), 50);
+        assert_eq!(tiny_progress_delay_ms(16 * 1024), 0);
+        assert_eq!(tiny_progress_delay_ms(1_000_000), 0);
+
+        let mut headers = HeaderMap::new();
+        // Ausente: erro, nunca aceitar 206 no escuro.
+        assert!(validate_content_range(&headers, 0, Some(100)).is_err());
+        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 10-19/100"));
+        assert_eq!(
+            validate_content_range(&headers, 10, Some(100)).unwrap(),
+            (19, Some(100))
+        );
+        // Faixa de outro offset: erro.
+        assert!(validate_content_range(&headers, 0, Some(100)).is_err());
+        // Total incompatível com o probe: erro.
+        assert!(validate_content_range(&headers, 10, Some(200)).is_err());
+        // Sem total esperado, faixa válida passa e o total declarado volta.
+        assert_eq!(
+            validate_content_range(&headers, 10, None).unwrap(),
+            (19, Some(100))
+        );
+        // Faixa com end == i64::MAX é erro, nunca teto estourado.
+        let mut huge = HeaderMap::new();
+        huge.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes 0-{}/ *", i64::MAX).replace(' ', "")).unwrap(),
+        );
+        assert!(validate_content_range(&huge, 0, None).is_err());
     }
 
     #[test]
