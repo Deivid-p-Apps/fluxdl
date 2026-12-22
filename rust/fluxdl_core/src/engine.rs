@@ -360,6 +360,13 @@ impl CoreEngine {
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
             ctl.cancel.store(true, Ordering::Relaxed);
+            // Grava o progresso já alcançado (o worker confirma ao sair).
+            let dl = ctl.downloaded.load(Ordering::Relaxed);
+            if dl > row.downloaded_bytes {
+                let _ = self.db.set_fields(
+                    id, None, None, Some(dl), None, None, None, None, None, None, None, None,
+                );
+            }
         }
         self.db.set_fields(
             id, Some(st::PAUSED), None, None, None, None, None, None, None, None, None, None,
@@ -389,8 +396,14 @@ impl CoreEngine {
             self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
         }
         let ctl = self.ctl_for(id, row.downloaded_bytes);
-        ctl.cancel.store(false, Ordering::Relaxed);
-        ctl.downloaded.store(row.downloaded_bytes, Ordering::Relaxed);
+        // Se o worker anterior ainda está parando (pausa recém-pedida), NÃO
+        // limpamos o cancel dele: deixaríamos a execução velha continuar com
+        // o conteúdo antigo. O agendador religa o cancel ao disparar a nova
+        // execução — que reprova Range/ETag antes de escrever qualquer byte.
+        if !ctl.running.load(Ordering::Relaxed) {
+            ctl.cancel.store(false, Ordering::Relaxed);
+            ctl.downloaded.store(row.downloaded_bytes, Ordering::Relaxed);
+        }
         let now = now_ms();
         let status = if row.scheduled_at_ms > now {
             st::SCHEDULED
@@ -415,7 +428,9 @@ impl CoreEngine {
             self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
         }
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            ctl.cancel.store(false, Ordering::Relaxed);
+            // Para a execução atual (se houver): a nova só começa no agendador,
+            // já com a URL nova e a validação de ETag/tamanho da retomada.
+            ctl.cancel.store(true, Ordering::Relaxed);
         }
         // O progresso é mantido: quem valida ETag/tamanho é a retomada.
         self.db.set_fields(
