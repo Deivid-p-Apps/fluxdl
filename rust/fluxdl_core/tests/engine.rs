@@ -1305,7 +1305,7 @@ fn probe_with_cookies_uses_provider_for_cdn_and_isolates_original_cookie() {
     );
     let dir = test_dir("probe-provider-ok");
     let db = dir.join("fluxdl.db");
-    let engine = Engine::new(db.to_str().unwrap(), Box::new(NoopDownloadListener)).unwrap();
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = TestCookieProvider {
         cookie: Some("cdn=1".to_string()),
@@ -1358,7 +1358,7 @@ fn probe_with_cookies_returns_final_url_on_cdn_403() {
     );
     let dir = test_dir("probe-provider-403");
     let db = dir.join("fluxdl.db");
-    let engine = Engine::new(db.to_str().unwrap(), Box::new(NoopDownloadListener)).unwrap();
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = TestCookieProvider {
         cookie: None,
