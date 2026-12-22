@@ -55,6 +55,7 @@ import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.mergeProbeJarCookies
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
@@ -148,30 +149,36 @@ fun NewDownloadSheet(
         info: ProbeResult,
         cookiesJson: String,
         probedUrl: String,
-        headersStart: String
+        headersStart: String,
+        carryCookiesJson: String = ""
     ) {
         if (!shouldApplyProbeResult(url, probedUrl)) return
         val finalUrl = info.finalUrl.trim().takeIf { it.isNotEmpty() } ?: probedUrl
         val nowSecs = System.currentTimeMillis() / 1000
+        // Jar da 1ª fase (carry) + 2ª fase, ambos filtrados pela URL final;
+        // precedência: jar 2º probe > jar 1º probe > CookieManager > existente.
+        val mergedProbeCookies = mergeProbeJarCookies(
+            firstCookiesJson = carryCookiesJson,
+            secondCookiesJson = cookiesJson.ifBlank { info.cookiesJson },
+            targetUrl = finalUrl,
+            nowEpochSeconds = nowSecs
+        )
+        // Se o usuário editou headers durante o probe, aplica a resolução
+        // sobre os headers atuais (mescla cookies e mantém a edição).
+        val headersBase = if (headersText == headersStart) headersStart else headersText
         val resolution = resolveProbeOutcome(
             initialUrl = probedUrl,
             currentFileName = fileName,
             userEditedName = userEditedName,
-            currentHeadersText = headersStart,
+            currentHeadersText = headersBase,
             finalUrl = finalUrl,
             contentDisposition = info.contentDisposition,
             cookieForFinalHost = safeCookieFor(finalUrl),
-            probeCookies = parseProbeCookiesForUrl(
-                cookiesJson.ifBlank { info.cookiesJson },
-                finalUrl,
-                nowSecs
-            ),
+            probeCookies = mergedProbeCookies,
             nameFromDisposition = initialNameFromDisposition
         )
         url = resolution.url
-        if (headersText == headersStart) {
-            headersText = resolution.headersText
-        }
+        headersText = resolution.headersText
         if (!userEditedName) {
             fileName = resolution.fileName
             // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
@@ -262,10 +269,11 @@ fun NewDownloadSheet(
                                 val secondProbe = secondOutcome.probe
                                 if (secondProbe != null) {
                                     applyProbeSuccess(
-                                        secondProbe,
-                                        secondOutcome.cookiesJson,
-                                        trimmed,
-                                        headersAtStart
+                                        info = secondProbe,
+                                        cookiesJson = secondOutcome.cookiesJson,
+                                        probedUrl = trimmed,
+                                        headersStart = headersAtStart,
+                                        carryCookiesJson = firstOutcome.cookiesJson
                                     )
                                 } else {
                                     reportError(

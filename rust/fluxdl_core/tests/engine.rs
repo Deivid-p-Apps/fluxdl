@@ -1377,3 +1377,159 @@ fn probe_with_cookies_returns_final_url_on_cdn_403() {
         assert!(cookie.is_none(), "Cookie não deveria ir para B sem provider: {cookie:?}");
     }
 }
+
+fn start_std_challenge_server(
+    data: Vec<u8>,
+    seen: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut buf = [0u8; 8192];
+            let n = match stream.read(&mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut lines = req.split("\r\n");
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let mut cookie: Option<String> = None;
+            let mut range: Option<String> = None;
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("cookie") {
+                        cookie = Some(v.trim().to_string());
+                    } else if k.trim().eq_ignore_ascii_case("range") {
+                        range = Some(v.trim().to_string());
+                    }
+                }
+            }
+            seen.lock().unwrap().push((method.clone(), path.clone(), cookie.clone()));
+            if path == "/start" {
+                let resp = "HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            }
+            let has_challenge = cookie
+                .as_deref()
+                .map(|c| c.split(';').any(|p| p.trim() == "challenge=1"))
+                .unwrap_or(false);
+            if !has_challenge {
+                // HEAD 403 sem cookie; GET 403 com Set-Cookie challenge=1.
+                let set_cookie = if method == "GET" {
+                    "Set-Cookie: challenge=1; Path=/\r\n"
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\n{set_cookie}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                continue;
+            }
+            let total = data.len();
+            let (code, body, extra) = if let Some(rv) = range {
+                let spec = rv.strip_prefix("bytes=").unwrap_or("");
+                let mut sp = spec.split('-');
+                let start: usize = sp.next().unwrap_or("0").trim().parse().unwrap_or(0);
+                let end_s = sp.next().unwrap_or("").trim();
+                let end: usize = if end_s.is_empty() {
+                    total.saturating_sub(1)
+                } else {
+                    end_s.parse().unwrap_or(total.saturating_sub(1))
+                };
+                if start >= total {
+                    (
+                        "416 Range Not Satisfiable".to_string(),
+                        Vec::new(),
+                        format!("Content-Range: bytes */{total}\r\n"),
+                    )
+                } else {
+                    let end = end.min(total.saturating_sub(1));
+                    (
+                        "206 Partial Content".to_string(),
+                        data[start..=end].to_vec(),
+                        format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
+                    )
+                }
+            } else {
+                ("200 OK".to_string(), data.clone(), String::new())
+            };
+            let content_length = if method == "HEAD" { total } else { body.len() };
+            let head = format!(
+                "HTTP/1.1 {code}\r\nContent-Length: {content_length}\r\nAccept-Ranges: bytes\r\n{extra}Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[test]
+fn probe_error_jar_cookie_flows_to_final_url_download() {
+    use fluxdl_core::ffi::Engine;
+    let data = pattern(150_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_std_challenge_server(data.clone(), seen.clone());
+    let dir = test_dir("probe-challenge-flow");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = Engine::new(db.to_str().unwrap().to_string(), Box::new(NoopDownloadListener)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = TestCookieProvider {
+        cookie: None,
+        url_marker: String::new(),
+        calls: calls.clone(),
+    };
+    let first = spec(format!("{base}/start"), &out, 2, None);
+    let outcome = engine.probe_with_cookies(first, Box::new(provider));
+    assert!(outcome.probe.is_none());
+    assert_eq!(outcome.error.as_deref(), Some("HTTP 403"));
+    assert_eq!(outcome.final_url, format!("{base}/file"));
+    let jar: serde_json::Value = serde_json::from_str(&outcome.cookies_json).unwrap();
+    let challenge = jar["127.0.0.1"]["challenge"]["value"]
+        .as_str()
+        .expect("challenge ausente no jar do primeiro probe")
+        .to_string();
+    assert_eq!(challenge, "1");
+
+    // Fluxo do sheet após a 2ª fase: baixa direto no final_url com o cookie do jar.
+    let mut s = spec(outcome.final_url.clone(), &out, 2, None);
+    s.headers.insert("Cookie".into(), format!("challenge={challenge}"));
+    let id = engine.add_download(s, -1).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    let snap = loop {
+        if let Some(snap) = engine.get_download(id.clone()) {
+            last = format!(
+                "status={} downloaded={} total={} erro={:?}",
+                snap.status, snap.downloaded_bytes, snap.total_bytes, snap.error
+            );
+            if is_terminal(&snap) {
+                break snap;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "timeout: {last}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs.iter().any(|(m, p, c)| m == "GET" && p == "/file"
+        && c.as_deref().map(|v| v.contains("challenge=1")).unwrap_or(false)));
+}

@@ -34,6 +34,8 @@ import com.deividpapps.fluxdl.data.isValidHeaderName
 import com.deividpapps.fluxdl.data.extractDomCandidates
 import com.deividpapps.fluxdl.data.isSameHostNoDowngrade
 import com.deividpapps.fluxdl.data.maskSensitiveHeaders
+import com.deividpapps.fluxdl.data.mergeProbeCookiesIntoEditedHeaders
+import com.deividpapps.fluxdl.data.mergeProbeJarCookies
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
@@ -900,6 +902,96 @@ class BrowserUtilsTest {
         )
         assertTrue(same.headers.containsKey("Authorization"))
         assertEquals("hop=1; sid=new; site=1", same.headers["Cookie"])
+    }
+
+    @Test
+    fun mergeProbeJarCookies_carriesFirstPhaseAndSecondOverrides() {
+        val target = "https://cdn.example/file"
+        val now = 500L
+        val first = "{\"cdn.example\":{" +
+            "\"challenge\":{\"value\":\"1\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}," +
+            "\"hop\":{\"value\":\"h\",\"secure\":false,\"path\":\"/\",\"expires_at\":0}," +
+            "\"sec\":{\"value\":\"s\",\"secure\":true,\"path\":\"/\",\"expires_at\":null}," +
+            "\"adm\":{\"value\":\"a\",\"secure\":false,\"path\":\"/admin\",\"expires_at\":null}," +
+            "\"exp\":{\"value\":\"e\",\"secure\":false,\"path\":\"/\",\"expires_at\":100}," +
+            "\"dup\":{\"value\":\"1\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}" +
+            "}," +
+            "\"other.example\":{" +
+            "\"evil\":{\"value\":\"x\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}" +
+            "}}"
+        // 2ª fase sem cookies: o jar da 1ª fase sobrevive (filtrado por URL final).
+        val carried = mergeProbeJarCookies(first, "{}", target, now)
+        assertEquals("1", carried["challenge"])
+        assertEquals("h", carried["hop"])
+        assertEquals("s", carried["sec"])
+        assertEquals("1", carried["dup"])
+        assertFalse(carried.containsKey("adm"))
+        assertFalse(carried.containsKey("exp"))
+        assertFalse(carried.containsKey("evil"))
+
+        // Conflito: 2º probe sobrescreve o 1º.
+        val second = "{\"cdn.example\":{" +
+            "\"dup\":{\"value\":\"2\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}," +
+            "\"novo\":{\"value\":\"n\",\"secure\":false,\"path\":\"/\",\"expires_at\":null}" +
+            "}}"
+        val merged = mergeProbeJarCookies(first, second, target, now)
+        assertEquals("2", merged["dup"])
+        assertEquals("n", merged["novo"])
+        assertEquals("1", merged["challenge"])
+
+        // HttpClient http: cookie Secure do carry não entra.
+        val httpTarget = "http://cdn.example/file"
+        val carriedHttp = mergeProbeJarCookies(first, "{}", httpTarget, now)
+        assertFalse(carriedHttp.containsKey("sec"))
+        assertTrue(carriedHttp.containsKey("challenge"))
+
+        // Resolução final: Cookie final contém o carry + Manager + existente,
+        // sem Authorization/Cookie original em cross-host.
+        val headers = "User-Agent: UA\nCookie: site=1\nAuthorization: Bearer x\n" +
+            "Referer: https://site.example/start"
+        val resolution = resolveProbeOutcome(
+            initialUrl = "https://site.example/start",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = target,
+            contentDisposition = null,
+            cookieForFinalHost = "mgr=1; challenge=mgr",
+            probeCookies = carried,
+            nameFromDisposition = false
+        )
+        assertFalse(resolution.headersText.contains("Authorization"))
+        assertFalse(resolution.headersText.contains("site=1"))
+        val cookieLine = resolution.headersText.lines().first { it.startsWith("Cookie:") }
+        assertTrue(cookieLine.contains("challenge=1"), "Cookie final: $cookieLine")
+        assertTrue(cookieLine.contains("hop=h"), "Cookie final: $cookieLine")
+        assertTrue(cookieLine.contains("mgr=1"), "Cookie final: $cookieLine")
+        assertEquals(1, resolution.headersText.lines().count { it.startsWith("Cookie:") })
+
+        // Headers editados pelo usuário: preserva X-Custom e Authorization em
+        // mesmo host, mesclando só os cookies.
+        val edited = mergeProbeCookiesIntoEditedHeaders(
+            currentHeadersText = "X-Custom: editado\nCookie: old=1\nAuthorization: Bearer x",
+            initialUrl = "https://cdn.example/start",
+            finalUrl = "https://cdn.example/file",
+            cookieForFinalHost = "mgr=1",
+            probeCookies = mapOf("challenge" to "1")
+        )
+        assertTrue(edited.contains("X-Custom: editado"))
+        assertTrue(edited.contains("Authorization: Bearer x"))
+        assertTrue(edited.contains("Cookie: challenge=1; mgr=1; old=1"))
+        // Cross-host em headers editados remove credenciais originais.
+        val editedCross = mergeProbeCookiesIntoEditedHeaders(
+            currentHeadersText = "X-Custom: editado\nCookie: old=1\nAuthorization: Bearer x",
+            initialUrl = "https://site.example/start",
+            finalUrl = "https://cdn.example/file",
+            cookieForFinalHost = "mgr=1",
+            probeCookies = mapOf("challenge" to "1")
+        )
+        assertTrue(editedCross.contains("X-Custom: editado"))
+        assertFalse(editedCross.contains("Authorization"))
+        assertFalse(editedCross.contains("old=1"))
+        assertTrue(editedCross.contains("Cookie: challenge=1; mgr=1"))
     }
 
 }

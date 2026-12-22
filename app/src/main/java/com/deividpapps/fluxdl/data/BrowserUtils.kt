@@ -583,6 +583,23 @@ fun parseProbeCookiesForUrl(
     return out
 }
 
+/**
+ * Combina os jars de cookies da 1ª e 2ª fase do probe para a URL final.
+ * Ambos são filtrados por targetUrl (host exato, Secure/Path/expiração);
+ * em conflito de nome o 2º probe sobrescreve o 1º.
+ */
+fun mergeProbeJarCookies(
+    firstCookiesJson: String,
+    secondCookiesJson: String,
+    targetUrl: String,
+    nowEpochSeconds: Long
+): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    out.putAll(parseProbeCookiesForUrl(firstCookiesJson, targetUrl, nowEpochSeconds))
+    out.putAll(parseProbeCookiesForUrl(secondCookiesJson, targetUrl, nowEpochSeconds))
+    return out
+}
+
 data class ProbeResolution(
     val url: String,
     val fileName: String,
@@ -644,41 +661,45 @@ fun replaceCookieHeader(headersText: String, cookie: String?): String {
 }
 
 /**
- * Lógica pura do sucesso do probe no sheet:
- * - URL passa a ser o final_url (se não vazio);
- * - em mudança de host/subdomínio ou downgrade https->http, remove
- *   Cookie/Authorization/Proxy-Authorization originais;
- * - Cookie final é a mescla, por nome, com precedência:
- *   jar do probe > CookieManager (cookieForFinalHost) > Cookie existente
- *   (Cookie existente só é mantido se o host for o mesmo e sem downgrade);
- * - nome: se o usuário editou, mantém; senão Content-Disposition do probe >
- *   nome vindo de Content-Disposition do listener > fileNameFromUrl(finalUrl)
- *   quando o nome atual é genérico (vazio/"download"/igual ao da URL inicial).
+ * Mescla cookies (CookieManager + jar do probe) nos headers atuais sem
+ * descartar edições do usuário. Em cross-host/downgrade remove antes os
+ * headers sensíveis originais (Cookie/Authorization/Proxy-Authorization).
+ * Precedência: probeCookies (jar) > cookieForFinalHost > Cookie existente.
  */
+fun mergeProbeCookiesIntoEditedHeaders(
+    currentHeadersText: String,
+    initialUrl: String,
+    finalUrl: String,
+    cookieForFinalHost: String?,
+    probeCookies: Map<String, String>
+): String {
+    val start = initialUrl.trim()
+    val target = finalUrl.trim().ifBlank { start }
+    val sameHostSafe = isSameHostNoDowngrade(start, target)
+    val base = if (sameHostSafe) {
+        currentHeadersText
+    } else {
+        stripSensitiveHeadersForHostChange(currentHeadersText, null)
+    }
+    val existing = extractCookieHeaderValue(base)
+    val merged = LinkedHashMap<String, String>()
+    merged.putAll(parseCookieHeaderPairs(existing))
+    merged.putAll(parseCookieHeaderPairs(cookieForFinalHost))
+    for ((k, v) in probeCookies) {
+        if (k.isNotBlank()) merged[k] = v
+    }
+    return replaceCookieHeader(base, formatCookieHeaderValue(merged))
+}
+
 private fun resolveProbeHeaders(
     currentUrl: String,
     currentHeadersText: String,
     finalUrl: String,
     cookieForFinalHost: String?,
     probeCookies: Map<String, String>
-): String {
-    val start = currentUrl.trim()
-    val target = finalUrl.trim().ifBlank { start }
-    val sameHostSafe = isSameHostNoDowngrade(start, target)
-    val existingCookie = if (sameHostSafe) extractCookieHeaderValue(currentHeadersText) else null
-    val merged = LinkedHashMap<String, String>()
-    merged.putAll(parseCookieHeaderPairs(existingCookie))
-    merged.putAll(parseCookieHeaderPairs(cookieForFinalHost))
-    for ((k, v) in probeCookies) {
-        if (k.isNotBlank()) merged[k] = v
-    }
-    val headers = if (sameHostSafe) {
-        currentHeadersText
-    } else {
-        stripSensitiveHeadersForHostChange(currentHeadersText, null)
-    }
-    return replaceCookieHeader(headers, formatCookieHeaderValue(merged))
-}
+): String = mergeProbeCookiesIntoEditedHeaders(
+    currentHeadersText, currentUrl, finalUrl, cookieForFinalHost, probeCookies
+)
 
 data class ProbeRetry(
     val url: String,
@@ -705,6 +726,19 @@ fun buildRetryAfterProbeRedirect(
     return ProbeRetry(target, parseHeadersText(headerText))
 }
 
+/**
+ * Lógica pura do sucesso do probe no sheet:
+ * - URL passa a ser o final_url (se não vazio);
+ * - em mudança de host/subdomínio ou downgrade https->http, remove
+ *   Cookie/Authorization/Proxy-Authorization originais;
+ * - Cookie final é a mescla, por nome, com precedência:
+ *   jar do 2º probe > jar do 1º probe (carry) > CookieManager
+ *   (cookieForFinalHost) > Cookie existente (Cookie existente só é mantido
+ *   se o host for o mesmo e sem downgrade);
+ * - nome: se o usuário editou, mantém; senão Content-Disposition do probe >
+ *   nome vindo de Content-Disposition do listener > fileNameFromUrl(finalUrl)
+ *   quando o nome atual é genérico (vazio/"download"/igual ao da URL inicial).
+ */
 fun resolveProbeOutcome(
     initialUrl: String,
     currentFileName: String,
