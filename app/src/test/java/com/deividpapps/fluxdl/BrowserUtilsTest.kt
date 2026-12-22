@@ -15,11 +15,18 @@ import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
+import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.invalidHeaderLine
+import com.deividpapps.fluxdl.data.isAttachmentDisposition
+import com.deividpapps.fluxdl.data.isDownloadableContentType
 import com.deividpapps.fluxdl.data.isDownloadableUrl
+import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
+import com.deividpapps.fluxdl.data.isValidHeaderName
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
+import com.deividpapps.fluxdl.data.parseHeadersText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -59,6 +66,15 @@ class BrowserUtilsTest {
             BROWSER_SEARCH_URL_PREFIX + "not%C3%ADcias",
             normalizeBrowserInput("notícias")
         )
+        assertEquals(
+            "https://Example.com/Path",
+            normalizeBrowserInput("HTTPS://Example.com/Path")
+        )
+        assertTrue(isHttpUrl("HTTPS://Example.com/a"))
+        assertTrue(isHttpUrl("http://example.com"))
+        assertFalse(isHttpUrl("blob:https://example.com/abc"))
+        assertFalse(isHttpUrl("data:video/mp4;base64,AAAA"))
+        assertFalse(isHttpUrl("ftp://example.com/a"))
     }
 
     @Test
@@ -82,11 +98,50 @@ class BrowserUtilsTest {
         assertTrue(isDownloadableUrl("https://example.com/video.mp4"))
         assertTrue(isDownloadableUrl("HTTPS://EXAMPLE.COM/VIDEO.MP4"))
         assertTrue(isDownloadableUrl("https://example.com/a.m3u8?x=1"))
+        assertTrue(isDownloadableUrl("https://example.com/stream.mpd"))
+        assertTrue(isDownloadableUrl("https://example.com/seg.m4s"))
+        assertTrue(isDownloadableUrl("https://example.com/video.flv"))
+        assertTrue(isDownloadableUrl("https://example.com/video.m4v"))
+        assertTrue(isDownloadableUrl("https://example.com/video.wmv"))
+        assertTrue(isDownloadableUrl("https://example.com/backup.tgz"))
+        assertTrue(isDownloadableUrl("https://example.com/data.zst"))
         assertTrue(isDownloadableUrl("http://example.com/app.apk"))
+        assertFalse(isDownloadableUrl("https://example.com/api/data.json"))
+        assertFalse(isDownloadableUrl("https://example.com/stream.ts"))
         assertFalse(isDownloadableUrl("https://example.com/page.html"))
         assertFalse(isDownloadableUrl("https://example.com/"))
         assertFalse(isDownloadableUrl("ftp://example.com/a.mp4"))
         assertFalse(isDownloadableUrl("magnet:?xt=urn:btih:abc"))
+    }
+
+    @Test
+    fun contentTypeAndDispositionHelpers() {
+        assertTrue(isDownloadableContentType("video/mp4; charset=binary"))
+        assertTrue(isDownloadableContentType("AUDIO/mpeg"))
+        assertTrue(isDownloadableContentType("application/pdf"))
+        assertTrue(isDownloadableContentType("application/zip"))
+        assertTrue(isDownloadableContentType("application/octet-stream"))
+        assertTrue(isDownloadableContentType("application/vnd.android.package-archive"))
+        assertFalse(isDownloadableContentType("text/html; charset=utf-8"))
+        assertFalse(isDownloadableContentType("application/json"))
+        assertFalse(isDownloadableContentType(null))
+        assertFalse(isDownloadableContentType(""))
+
+        assertTrue(isAttachmentDisposition("attachment"))
+        assertTrue(isAttachmentDisposition("  ATTACHMENT; filename=\"a.bin\""))
+        assertFalse(isAttachmentDisposition("inline; filename=\"a.bin\""))
+        assertFalse(isAttachmentDisposition(null))
+        assertFalse(isAttachmentDisposition(""))
+    }
+
+    @Test
+    fun fileNameFromUrl_keepsPlusAndDecodesPercent() {
+        assertEquals("a+b.mp4", fileNameFromUrl("https://example.com/a+b.mp4?x=1"))
+        assertEquals(
+            "relatório final.pdf",
+            fileNameFromUrl("https://example.com/relat%C3%B3rio%20final.pdf#pag=2")
+        )
+        assertEquals("download", fileNameFromUrl("https://example.com/"))
     }
 
     @Test
@@ -256,6 +311,48 @@ class BrowserUtilsTest {
     }
 
     @Test
+    fun parseHeadersText_roundTripAndValidation() {
+        val headers = linkedMapOf(
+            "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36",
+            "Cookie" to "sid=abc; tema=escuro",
+            "Referer" to "https://example.com/pagina?x=1"
+        )
+        assertEquals(headers, parseHeadersText(headersToText(headers)))
+
+        val parsed = parseHeadersText(
+            "Authorization: Bearer a:b:c\r\n" +
+                "X-Test: valor\r\n" +
+                "\r\n" +
+                "linha sem dois pontos\r\n" +
+                "Bad Name: x\r\n" +
+                ": valor sem nome\r\n" +
+                "  X-Espacos :  ok  "
+        )
+        assertEquals(
+            mapOf(
+                "Authorization" to "Bearer a:b:c",
+                "X-Test" to "valor",
+                "X-Espacos" to "ok"
+            ),
+            parsed
+        )
+
+        assertTrue(isValidHeaderName("User-Agent"))
+        assertTrue(isValidHeaderName("X_Custom.1"))
+        assertTrue(isValidHeaderName("x-ok!#\$%&'*+.^_`|~"))
+        assertFalse(isValidHeaderName(""))
+        assertFalse(isValidHeaderName("Bad Name"))
+        assertFalse(isValidHeaderName("Bad:Name"))
+        assertFalse(isValidHeaderName("Linha"))
+
+        assertNull(invalidHeaderLine("User-Agent: ok\nX-Test: a:b"))
+        assertEquals("Bad Name", invalidHeaderLine("Bad Name: x"))
+        assertEquals("linha solta", invalidHeaderLine("User-Agent: ok\nlinha solta"))
+        assertEquals("X-Nul", invalidHeaderLine("X-Nul: a\u0000b"))
+        assertTrue(parseHeadersText("").isEmpty())
+    }
+
+    @Test
     fun userAgentHelpers() {
         val mobile =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019.A1; wv) " +
@@ -340,31 +437,58 @@ class BrowserUtilsTest {
         assertEquals(empty, addSniffCandidate(empty, "ftp://example.com/a.mp4"))
         assertEquals(empty, addSniffCandidate(empty, "javascript:alert(1)"))
 
-        val added = addSniffCandidate(empty, "  https://cdn.example.com/video.mp4?token=1  ")
+        val added = addSniffCandidate(
+            empty,
+            "  https://cdn.example.com/video.mp4?token=1  ",
+            "  https://site.example/watch/1  "
+        )
         assertEquals(
-            listOf(SniffedLink("https://cdn.example.com/video.mp4?token=1", "video.mp4")),
+            listOf(
+                SniffedLink(
+                    "https://cdn.example.com/video.mp4?token=1",
+                    "video.mp4",
+                    "https://site.example/watch/1"
+                )
+            ),
             added
         )
-        assertEquals(added, addSniffCandidate(added, "https://cdn.example.com/video.mp4?token=1"))
         assertEquals(
             added,
-            addSniffCandidate(added, "  https://cdn.example.com/video.mp4?token=1  ")
+            addSniffCandidate(
+                added,
+                "https://cdn.example.com/video.mp4?token=1",
+                "https://site.example/outra"
+            )
+        )
+        assertEquals(
+            added,
+            addSniffCandidate(
+                added,
+                "  https://cdn.example.com/video.mp4?token=1  ",
+                "https://site.example/watch/1"
+            )
         )
 
-        val two = addSniffCandidate(added, "https://cdn.example.com/musica.mp3")
+        val two = addSniffCandidate(
+            added,
+            "https://cdn.example.com/musica.mp3",
+            "https://site.example/watch/1"
+        )
         assertEquals(
             listOf("https://cdn.example.com/video.mp4?token=1", "https://cdn.example.com/musica.mp3"),
             two.map { it.url }
         )
         assertEquals("musica.mp3", two[1].fileName)
+        assertEquals("https://site.example/watch/1", two[1].pageUrl)
 
         val full = (1..BROWSER_MAX_SNIFFED).map {
-            SniffedLink("https://e.com/$it.mp4", "$it.mp4")
+            SniffedLink("https://e.com/$it.mp4", "$it.mp4", "https://site.example/")
         }
-        val capped = addSniffCandidate(full, "https://e.com/101.mp4")
+        val capped = addSniffCandidate(full, "https://e.com/101.mp4", "https://site.example/")
         assertEquals(BROWSER_MAX_SNIFFED, capped.size)
         assertEquals("https://e.com/2.mp4", capped.first().url)
         assertEquals("https://e.com/101.mp4", capped.last().url)
+        assertEquals("https://site.example/", capped.last().pageUrl)
         assertFalse(capped.any { it.url == "https://e.com/1.mp4" })
     }
 }

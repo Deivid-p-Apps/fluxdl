@@ -120,6 +120,8 @@ object DownloadRuntime {
         }
         if (snapshot.status == "COMPLETED") {
             targets?.markComplete(snapshot.outputUri)
+        } else if (snapshot.status == "FAILED") {
+            targets?.markFailed(snapshot.outputUri)
         }
         ensureBackground(context)
     }

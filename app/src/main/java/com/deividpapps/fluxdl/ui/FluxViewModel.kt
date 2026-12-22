@@ -16,6 +16,7 @@ import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.applyFilters
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
+import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.toUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -179,7 +180,7 @@ class FluxViewModel(
     /** Registra visita no histórico do navegador (máx. 50, deduplicado por URL). */
     fun recordBrowserHistory(url: String, title: String) {
         val cleanUrl = url.trim()
-        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
+        if (!isHttpUrl(cleanUrl)) return
         store.update { s ->
             val entry = BrowserHistoryEntry(
                 url = cleanUrl,
@@ -224,14 +225,57 @@ class FluxViewModel(
         }
     }
 
-    suspend fun probe(url: String, headers: Map<String, String>): ProbeResult? {
+    suspend fun probeResult(url: String, headers: Map<String, String>): Result<ProbeResult> {
         return try {
-            withContext(Dispatchers.IO) {
-                repo.probe(url, headers, store.current.proxy.ifBlank { null })
-            }
+            Result.success(
+                withContext(Dispatchers.IO) {
+                    repo.probe(url, headers, store.current.proxy.ifBlank { null })
+                }
+            )
         } catch (t: Throwable) {
-            _state.update { it.copy(message = t.message) }
-            null
+            Result.failure<ProbeResult>(t)
+        }
+    }
+
+    suspend fun probe(url: String, headers: Map<String, String>): ProbeResult? {
+        return probeResult(url, headers)
+            .onFailure { t ->
+                _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
+            }
+            .getOrNull()
+    }
+
+    suspend fun addDownloadResult(
+        url: String,
+        fileName: String,
+        connections: Int,
+        priority: Int,
+        perItemSpeedBps: Long,
+        expectedSha256: String?,
+        headers: Map<String, String>,
+        scheduledAtMs: Long,
+        proxy: String?
+    ): Result<String> {
+        return try {
+            val s = store.current
+            Result.success(
+                withContext(Dispatchers.IO) {
+                    repo.add(
+                        url = url,
+                        fileName = fileName,
+                        connections = connections,
+                        priority = priority,
+                        perItemSpeedBps = perItemSpeedBps,
+                        expectedSha256 = expectedSha256,
+                        headers = headers,
+                        scheduledAtMs = scheduledAtMs,
+                        proxy = proxy ?: s.proxy.ifBlank { null },
+                        safTreeUri = s.safTreeUri
+                    )
+                }
+            )
+        } catch (t: Throwable) {
+            Result.failure<String>(t)
         }
     }
 
@@ -246,25 +290,11 @@ class FluxViewModel(
         scheduledAtMs: Long,
         proxy: String?
     ): String? {
-        return try {
-            val s = store.current
-            withContext(Dispatchers.IO) {
-                repo.add(
-                    url = url,
-                    fileName = fileName,
-                    connections = connections,
-                    priority = priority,
-                    perItemSpeedBps = perItemSpeedBps,
-                    expectedSha256 = expectedSha256,
-                    headers = headers,
-                    scheduledAtMs = scheduledAtMs,
-                    proxy = proxy ?: s.proxy.ifBlank { null },
-                    safTreeUri = s.safTreeUri
-                )
-            }
-        } catch (t: Throwable) {
+        return addDownloadResult(
+            url, fileName, connections, priority, perItemSpeedBps, expectedSha256,
+            headers, scheduledAtMs, proxy
+        ).onFailure { t ->
             _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
-            null
-        }
+        }.getOrNull()
     }
 }

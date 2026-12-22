@@ -44,6 +44,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -120,6 +121,8 @@ fun FluxAppRoute(
 
         var screen by remember { mutableStateOf<Screen>(Screen.Home) }
         var browserTitle by remember { mutableStateOf("") }
+        var browserCanGoBack by remember { mutableStateOf(false) }
+        var browserBackRequest by remember { mutableIntStateOf(0) }
         var showNew by remember { mutableStateOf(false) }
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -168,6 +171,7 @@ fun FluxAppRoute(
         }
 
         BackHandler(enabled = screen !is Screen.Home) {
+            browserCanGoBack = false
             screen = Screen.Home
         }
 
@@ -189,6 +193,8 @@ fun FluxAppRoute(
                         },
                         onBrowser = {
                             browserTitle = ""
+                            browserCanGoBack = false
+                            browserBackRequest = 0
                             screen = Screen.Browser
                             scope.launch { drawerState.close() }
                         },
@@ -219,6 +225,8 @@ fun FluxAppRoute(
                                 IconButton(
                                     onClick = {
                                         browserTitle = ""
+                                        browserCanGoBack = false
+                                        browserBackRequest = 0
                                         screen = Screen.Browser
                                     }
                                 ) {
@@ -246,10 +254,22 @@ fun FluxAppRoute(
                                 )
                             },
                             navigationIcon = {
-                                IconButton(onClick = { screen = Screen.Home }) {
+                                IconButton(
+                                    onClick = {
+                                        if (browserCanGoBack) {
+                                            browserBackRequest++
+                                        } else {
+                                            screen = Screen.Home
+                                        }
+                                    }
+                                ) {
                                     Icon(
                                         Icons.Filled.ArrowBack,
-                                        contentDescription = stringResource(R.string.home)
+                                        contentDescription = if (browserCanGoBack) {
+                                            stringResource(R.string.browser_back)
+                                        } else {
+                                            stringResource(R.string.home)
+                                        }
                                     )
                                 }
                             }
@@ -296,6 +316,8 @@ fun FluxAppRoute(
                         is Screen.Browser -> BrowserScreen(
                             vm = vm,
                             settings = state.settings,
+                            backRequest = browserBackRequest,
+                            onCanGoBackChange = { browserCanGoBack = it },
                             onPageTitleChange = { browserTitle = it }
                         )
                         is Screen.Settings -> SettingsScreen(

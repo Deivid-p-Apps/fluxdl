@@ -1,5 +1,6 @@
 package com.deividpapps.fluxdl.data
 
+import android.os.ParcelFileDescriptor
 import com.deividpapps.fluxdl.core.ChunkInfo
 import com.deividpapps.fluxdl.core.DownloadSnapshot
 import com.deividpapps.fluxdl.core.DownloadSpec
@@ -92,12 +93,26 @@ class EngineRepository(
         proxy: String?,
         safTreeUri: String
     ): String {
-        val created = targets.create(sanitizeFileName(fileName), safTreeUri)
+        val safeName = sanitizeFileName(fileName)
+        val created = targets.create(safeName, safTreeUri)
         val spec = spec(
-            url, sanitizeFileName(fileName), connections, priority, perItemSpeedBps,
+            url, safeName, connections, priority, perItemSpeedBps,
             expectedSha256, headers, scheduledAtMs, proxy, created.uri, created.path
         )
-        return engine.addDownload(spec, created.fd)
+        return try {
+            engine.addDownload(spec, created.fd)
+        } catch (t: Throwable) {
+            // O Rust pode ter recusado antes de assumir o fd (URL/headers inválidos):
+            // fecha o fd e apaga o destino criado para não deixar lixo pendente.
+            if (created.fd >= 0) {
+                try {
+                    ParcelFileDescriptor.adoptFd(created.fd).close()
+                } catch (_: Exception) {
+                }
+            }
+            targets.deleteOutput(created.uri, created.path)
+            throw t
+        }
     }
 
     override fun pause(id: String) {

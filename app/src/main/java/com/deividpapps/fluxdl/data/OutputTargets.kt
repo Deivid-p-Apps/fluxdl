@@ -45,29 +45,41 @@ class OutputTargets(private val context: Context) {
         return candidate
     }
 
+    private fun deleteUriQuietly(uri: Uri?) {
+        if (uri == null) return
+        try {
+            context.contentResolver.delete(uri, null, null)
+        } catch (_: Exception) {
+        }
+    }
+
     fun create(fileName: String, safTreeUri: String): Created {
         // 1) Pasta SAF escolhida pelo usuário.
         if (safTreeUri.isNotBlank()) {
+            var createdUri: Uri? = null
             try {
                 val treeUri = Uri.parse(safTreeUri)
                 val parent = DocumentsContract.buildDocumentUriUsingTree(
                     treeUri, DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                val docUri = DocumentsContract.createDocument(
+                createdUri = DocumentsContract.createDocument(
                     context.contentResolver, parent, mimeFor(fileName), fileName
                 )
-                if (docUri != null) {
-                    val fd = context.contentResolver.openFileDescriptor(docUri, "rw")
+                if (createdUri != null) {
+                    val fd = context.contentResolver.openFileDescriptor(createdUri, "rw")
                         ?.detachFd() ?: -1
-                    if (fd >= 0) return Created(docUri.toString(), null, fd)
+                    if (fd >= 0) return Created(createdUri.toString(), null, fd)
+                    deleteUriQuietly(createdUri)
                 }
             } catch (_: Exception) {
+                deleteUriQuietly(createdUri)
                 // cai para o padrão abaixo
             }
         }
 
         // 2) MediaStore (Downloads/FluxDL), Android 10+.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var pendingUri: Uri? = null
             try {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -75,14 +87,17 @@ class OutputTargets(private val context: Context) {
                     put(MediaStore.Downloads.RELATIVE_PATH, "Download/FluxDL")
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri = context.contentResolver.insert(
+                pendingUri = context.contentResolver.insert(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
                 )
-                if (uri != null) {
-                    val fd = context.contentResolver.openFileDescriptor(uri, "rw")?.detachFd() ?: -1
-                    if (fd >= 0) return Created(uri.toString(), null, fd)
+                if (pendingUri != null) {
+                    val fd = context.contentResolver.openFileDescriptor(pendingUri, "rw")
+                        ?.detachFd() ?: -1
+                    if (fd >= 0) return Created(pendingUri.toString(), null, fd)
+                    deleteUriQuietly(pendingUri)
                 }
             } catch (_: Exception) {
+                deleteUriQuietly(pendingUri)
                 // cai para arquivo comum
             }
         }
@@ -113,6 +128,11 @@ class OutputTargets(private val context: Context) {
         } catch (_: Exception) {
             // URI pode ser SAF: nada a marcar.
         }
+    }
+
+    /** Em falha, não deixa a entrada do MediaStore presa em IS_PENDING. */
+    fun markFailed(outputUri: String?) {
+        markComplete(outputUri)
     }
 
     fun deleteOutput(outputUri: String?, outputPath: String?) {

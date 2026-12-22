@@ -22,12 +22,12 @@ const val FALLBACK_DESKTOP_USER_AGENT: String =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 val BROWSER_DOWNLOADABLE_EXTENSIONS: Set<String> = setOf(
-    "mp4", "mkv", "webm", "avi", "mov", "3gp", "ts", "m3u8",
+    "mp4", "mkv", "webm", "avi", "mov", "3gp", "m4v", "wmv", "flv", "m3u8", "mpd", "m4s",
     "mp3", "m4a", "ogg", "wav", "flac", "opus", "aac",
-    "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+    "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst",
     "apk", "xapk", "apks",
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
-    "txt", "csv", "json", "md", "epub", "dmg", "iso", "img", "bin", "exe"
+    "txt", "csv", "md", "epub", "dmg", "iso", "img", "bin", "exe"
 )
 
 private val SCHEME_REGEX = Regex("^(https?)://", RegexOption.IGNORE_CASE)
@@ -103,9 +103,13 @@ fun extensionFromUrl(url: String): String? {
     return ext.ifBlank { null }
 }
 
+fun isHttpUrl(url: String): Boolean {
+    val lower = url.trim().lowercase(Locale.ROOT)
+    return lower.startsWith("http://") || lower.startsWith("https://")
+}
+
 fun isDownloadableUrl(url: String): Boolean {
-    val lower = url.lowercase(Locale.ROOT)
-    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    if (!isHttpUrl(url)) return false
     return extensionFromUrl(url) in BROWSER_DOWNLOADABLE_EXTENSIONS
 }
 
@@ -139,8 +143,7 @@ fun isLikelyDownload(
     contentDisposition: String? = null,
     contentType: String? = null
 ): Boolean {
-    val lower = url.lowercase(Locale.ROOT)
-    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+    if (!isHttpUrl(url)) return false
     if (isAttachmentDisposition(contentDisposition)) return true
     if (isDownloadableContentType(contentType)) return true
     return isDownloadableUrl(url)
@@ -228,6 +231,45 @@ fun buildBrowserHeaders(
 fun headersToText(headers: Map<String, String>): String =
     headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
 
+private val HEADER_NAME_REGEX = Regex("^[A-Za-z0-9!#\$%&'*+.^_`|~-]+\$")
+
+/** Nome de header HTTP válido (token RFC 7230, sem ':' nem espaços). */
+fun isValidHeaderName(name: String): Boolean =
+    name.isNotEmpty() && HEADER_NAME_REGEX.matches(name)
+
+/**
+ * Converte o texto "Chave: valor" (um por linha) em mapa, ignorando linhas
+ * inválidas. O split é no primeiro ':' (valores podem conter ':').
+ */
+fun parseHeadersText(text: String): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    for (raw in text.lineSequence()) {
+        val line = raw.trimEnd('\r')
+        if (line.isBlank()) continue
+        val idx = line.indexOf(':')
+        if (idx <= 0) continue
+        val name = line.substring(0, idx).trim()
+        if (!isValidHeaderName(name)) continue
+        out[name] = line.substring(idx + 1).trim()
+    }
+    return out
+}
+
+/** Retorna a primeira linha/nome de header inválido, ou null se tudo válido. */
+fun invalidHeaderLine(text: String): String? {
+    for (raw in text.lineSequence()) {
+        val line = raw.trimEnd('\r')
+        if (line.isBlank()) continue
+        val idx = line.indexOf(':')
+        if (idx <= 0) return line.trim()
+        val name = line.substring(0, idx).trim()
+        if (!isValidHeaderName(name)) return name
+        val value = line.substring(idx + 1)
+        if (value.any { it == '\r' || it == '\n' || it == '\u0000' }) return name
+    }
+    return null
+}
+
 /** Remove o marcador "; wv" do UA padrão do WebView (páginas tratam como app). */
 fun mobileUserAgentFrom(webViewUserAgent: String): String =
     webViewUserAgent.replace("; wv", "").trim().ifBlank { webViewUserAgent }
@@ -302,16 +344,25 @@ fun addBrowserHistoryEntry(
 // Sniff de links encontrados na página
 // ---------------------------------------------------------------------------
 
-data class SniffedLink(val url: String, val fileName: String)
+data class SniffedLink(
+    val url: String,
+    val fileName: String,
+    val pageUrl: String = ""
+)
 
-/** Acrescenta candidato distinto (por URL), preservando ordem e o teto de tamanho. */
-fun addSniffCandidate(current: List<SniffedLink>, url: String): List<SniffedLink> {
+/**
+ * Acrescenta candidato distinto (por URL), preservando ordem, a página de
+ * origem (`pageUrl`, usada como Referer) e o teto de tamanho.
+ */
+fun addSniffCandidate(
+    current: List<SniffedLink>,
+    url: String,
+    pageUrl: String = ""
+): List<SniffedLink> {
     val trimmed = url.trim()
-    if (trimmed.isBlank()) return current
-    val lower = trimmed.lowercase(Locale.ROOT)
-    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return current
+    if (!isHttpUrl(trimmed)) return current
     if (current.any { it.url == trimmed }) return current
     // Mantém os candidatos mais recentes quando atinge o teto.
-    return (current + SniffedLink(trimmed, deriveDownloadFileName(trimmed, null)))
+    return (current + SniffedLink(trimmed, deriveDownloadFileName(trimmed, null), pageUrl.trim()))
         .takeLast(BROWSER_MAX_SNIFFED)
 }

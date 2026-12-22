@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -18,6 +20,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -47,6 +50,9 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.invalidHeaderLine
+import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.parseHeadersText
 import kotlinx.coroutines.launch
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
@@ -68,6 +74,7 @@ fun NewDownloadSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
 
     var url by remember(initialUrl, initialFileName) { mutableStateOf(initialUrl) }
     var fileName by remember(initialUrl, initialFileName) {
@@ -88,15 +95,26 @@ fun NewDownloadSheet(
     var probing by remember { mutableStateOf(false) }
     var probeInfo by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var adding by remember { mutableStateOf(false) }
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
     val invalidUrlMsg = stringResource(R.string.invalid_url)
+    val searchingMsg = stringResource(R.string.searching)
+    val probeFailedFmt = stringResource(R.string.probe_failed)
+    val addFailedFmt = stringResource(R.string.add_failed)
+    val invalidHeaderFmt = stringResource(R.string.invalid_header)
 
     LaunchedEffect(url) {
         if (!nameEdited && url.isNotBlank()) {
             fileName = fileNameFromUrl(url)
         }
+    }
+
+    fun reportError(message: String) {
+        localError = message
+        probeInfo = null
+        scope.launch { scrollState.animateScrollTo(0) }
     }
 
     fun pasteFromClipboard() {
@@ -112,20 +130,6 @@ fun NewDownloadSheet(
         }
     }
 
-    fun parseHeaders(): Map<String, String> {
-        val out = mutableMapOf<String, String>()
-        for (line in headersText.lineSequence()) {
-            val idx = line.indexOf(':')
-            if (idx > 0) {
-                val key = line.substring(0, idx).trim()
-                if (key.isNotEmpty()) {
-                    out[key] = line.substring(idx + 1).trim()
-                }
-            }
-        }
-        return out
-    }
-
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -134,7 +138,7 @@ fun NewDownloadSheet(
         Column(
             Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
@@ -180,21 +184,40 @@ fun NewDownloadSheet(
             TextButton(
                 enabled = !probing && url.isNotBlank(),
                 onClick = {
+                    val trimmed = url.trim()
+                    if (!isHttpUrl(trimmed)) {
+                        reportError(invalidUrlMsg)
+                        return@TextButton
+                    }
+                    val badHeader = invalidHeaderLine(headersText)
+                    if (badHeader != null) {
+                        reportError(invalidHeaderFmt.format(badHeader))
+                        return@TextButton
+                    }
+                    localError = null
+                    probeInfo = null
                     probing = true
                     scope.launch {
-                        val result = vm.probe(url.trim(), parseHeaders())
+                        val result = vm.probeResult(trimmed, parseHeadersText(headersText))
                         probing = false
-                        probeInfo = if (result != null) {
-                            val size = formatBytes(result.totalBytes)
-                            val ranges = if (result.supportsRanges) rangesYes else rangesNo
-                            sizeDetectedFmt.format(size, ranges)
-                        } else {
-                            null
+                        result.onSuccess { info ->
+                            val size = formatBytes(info.totalBytes)
+                            val ranges = if (info.supportsRanges) rangesYes else rangesNo
+                            probeInfo = sizeDetectedFmt.format(size, ranges)
+                        }.onFailure { t ->
+                            reportError(probeFailedFmt.format(t.message ?: t.javaClass.simpleName))
                         }
                     }
                 }
             ) {
-                Text(if (probing) "…" else stringResource(R.string.fetch_info))
+                if (probing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (probing) searchingMsg else stringResource(R.string.fetch_info))
             }
 
             OutlinedTextField(
@@ -293,30 +316,41 @@ fun NewDownloadSheet(
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
+                    enabled = !adding,
                     onClick = {
                         val trimmed = url.trim()
-                        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-                            localError = invalidUrlMsg
+                        if (!isHttpUrl(trimmed)) {
+                            reportError(invalidUrlMsg)
                             return@Button
                         }
+                        val badHeader = invalidHeaderLine(headersText)
+                        if (badHeader != null) {
+                            reportError(invalidHeaderFmt.format(badHeader))
+                            return@Button
+                        }
+                        localError = null
+                        adding = true
                         scope.launch {
                             val scheduledAt = if (schedule.delayMs > 0) {
                                 System.currentTimeMillis() + schedule.delayMs
                             } else {
                                 0L
                             }
-                            val id = vm.addDownload(
+                            val result = vm.addDownloadResult(
                                 url = trimmed,
                                 fileName = fileName.ifBlank { fileNameFromUrl(trimmed) },
                                 connections = connections.toInt().coerceIn(1, 32),
                                 priority = priority,
                                 perItemSpeedBps = 0L,
                                 expectedSha256 = sha.ifBlank { null },
-                                headers = parseHeaders(),
+                                headers = parseHeadersText(headersText),
                                 scheduledAtMs = scheduledAt,
                                 proxy = null
                             )
-                            if (id != null) onDismiss()
+                            adding = false
+                            result.onSuccess { onDismiss() }.onFailure { t ->
+                                reportError(addFailedFmt.format(t.message ?: t.javaClass.simpleName))
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f)

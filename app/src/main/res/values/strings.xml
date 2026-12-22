@@ -48,6 +48,9 @@
     <string name="ranges_no">sem retomada (1 conexão)</string>
     <string name="probe_failed">Não foi possível sondar o servidor: %1$s</string>
     <string name="invalid_url">Cole um link http:// ou https:// válido</string>
+    <string name="searching">Buscando…</string>
+    <string name="add_failed">Não foi possível adicionar: %1$s</string>
+    <string name="invalid_header">Cabeçalho inválido: %1$s</string>
 
     <string name="details">Detalhes</string>
     <string name="pause">Pausar</string>
@@ -173,4 +176,7 @@
     <string name="browser_load_error">Não foi possível carregar a página. Verifique sua conexão e tente de novo.</string>
     <string name="browser_invalid_address">Digite um endereço válido ou um termo de busca.</string>
     <string name="browser_http_error">A página retornou um erro HTTP.</string>
+    <string name="browser_blob_unsupported">Downloads blob:/data: não são suportados pelo navegador; use o link direto do arquivo.</string>
+    <string name="browser_renderer_gone">O processo de renderização da página foi encerrado. Recarregue para continuar.</string>
+    <string name="browser_download_current">Baixar URL atual</string>
 </resources>

@@ -3,7 +3,8 @@
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, LAST_MODIFIED,
+    LOCATION, RANGE,
 };
 use reqwest::{Client, Method, Proxy};
 use sha2::{Digest, Sha256};
@@ -79,7 +80,7 @@ impl TaskCtl {
 pub struct CoreEngine {
     db: Db,
     sink: Option<Arc<dyn ProgressSink>>,
-    runtime: Mutex<Option<Runtime>>,
+    runtime: Arc<Runtime>,
     tasks: Mutex<HashMap<String, Arc<TaskCtl>>>,
     pending_targets: Mutex<HashMap<String, Arc<Target>>>,
     limits: Mutex<Limits>,
@@ -103,15 +104,17 @@ impl CoreEngine {
                 }
             }
         }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("runtime tokio: {e}"))?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("runtime tokio: {e}"))?,
+        );
         let engine = Arc::new(CoreEngine {
             db,
             sink,
-            runtime: Mutex::new(Some(runtime)),
+            runtime,
             tasks: Mutex::new(HashMap::new()),
             pending_targets: Mutex::new(HashMap::new()),
             limits: Mutex::new(Limits {
@@ -125,11 +128,8 @@ impl CoreEngine {
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
         // Agendador: ocupa slots livres respeitando prioridade.
-        if let (Some(rt), Some(me)) = (
-            engine.runtime.lock().unwrap().as_ref(),
-            engine.self_weak.get().and_then(|w| w.upgrade()),
-        ) {
-            rt.spawn(async move {
+        if let Some(me) = engine.self_weak.get().and_then(|w| w.upgrade()) {
+            engine.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     me.tick().await;
@@ -145,11 +145,9 @@ impl CoreEngine {
 
     fn spawn_tick(&self) {
         if let Some(me) = self.me() {
-            if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
-                rt.spawn(async move {
-                    me.tick().await;
-                });
-            }
+            self.runtime.spawn(async move {
+                me.tick().await;
+            });
         }
     }
 
@@ -254,11 +252,9 @@ impl CoreEngine {
                 None => return,
             };
             let id = row.id.clone();
-            if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
-                rt.spawn(async move {
-                    me.run_download(id).await;
-                });
-            }
+            self.runtime.spawn(async move {
+                me.run_download(id).await;
+            });
             slots -= 1;
         }
     }
@@ -294,8 +290,15 @@ impl CoreEngine {
     }
 
     pub fn add_download(&self, spec: DownloadSpec, fd: Option<i32>) -> Result<String, String> {
-        if !spec.url.starts_with("http://") && !spec.url.starts_with("https://") {
+        // Validação antes de qualquer efeito (fd, arquivo de destino, linha no DB).
+        if !is_http_url(&spec.url) {
             return Err("URL inválida: use http:// ou https://".to_string());
+        }
+        build_headers(&spec.headers)?;
+        let headers_json =
+            serde_json::to_string(&spec.headers).map_err(|e| format!("cabeçalhos: {e}"))?;
+        if fd.is_none() && spec.output_path.is_none() {
+            return Err("sem destino: informe output_path ou um fd válido".to_string());
         }
         let file_name = {
             let raw = if spec.file_name.trim().is_empty() {
@@ -305,25 +308,21 @@ impl CoreEngine {
             };
             sanitize_file_name(&raw)
         };
-        let id = self.new_id();
         // Destino: fd destacado do Kotlin tem prioridade; senão o caminho.
-        if let Some(fd) = fd {
-            let target = Target::take_fd(fd)?;
-            self.pending_targets.lock().unwrap().insert(id.clone(), Arc::new(target));
-        } else if let Some(path) = &spec.output_path {
-            let target = Target::open_path(std::path::Path::new(path))
-                .map_err(|e| format!("destino: {e}"))?;
-            self.pending_targets.lock().unwrap().insert(id.clone(), Arc::new(target));
+        let target = if let Some(fd) = fd {
+            Target::take_fd(fd)?
         } else {
-            return Err("sem destino: informe output_path ou um fd válido".to_string());
-        }
+            let path = spec.output_path.as_ref().ok_or("sem destino")?;
+            Target::open_path(std::path::Path::new(path))
+                .map_err(|e| format!("destino: {e}"))?
+        };
+        let id = self.new_id();
         let now = now_ms();
         let status = if spec.scheduled_at_ms > now {
             st::SCHEDULED
         } else {
             st::QUEUED
         };
-        let headers_json = serde_json::to_string(&spec.headers).unwrap_or_else(|_| "{}".into());
         let row = DownloadRow {
             id: id.clone(),
             url: spec.url.clone(),
@@ -349,7 +348,14 @@ impl CoreEngine {
             created_at_ms: now,
             segments_total: 0,
         };
-        self.db.insert_download(&row)?;
+        if let Err(e) = self.db.insert_download(&row) {
+            // `target` é descartado aqui (fecha o fd/arquivo) sem deixar pendência.
+            return Err(e);
+        }
+        self.pending_targets
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::new(target));
         self.db.log(&id, "download criado");
         self.emit_force(&id);
         self.spawn_tick();
@@ -419,7 +425,7 @@ impl CoreEngine {
     }
 
     pub fn update_url(&self, id: &str, new_url: &str, fd: Option<i32>) -> Result<(), String> {
-        if !new_url.starts_with("http://") && !new_url.starts_with("https://") {
+        if !is_http_url(new_url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
         self.db.get(id)?.ok_or("download não encontrado")?;
@@ -488,24 +494,23 @@ impl CoreEngine {
     }
 
     pub fn probe_spec(&self, spec: &DownloadSpec) -> Result<ProbeResult, String> {
+        if !is_http_url(&spec.url) {
+            return Err("URL inválida: use http:// ou https://".to_string());
+        }
         let proxy = spec
             .proxy
             .clone()
             .or_else(|| self.limits.lock().unwrap().proxy.clone());
-        let client = build_client(proxy.as_deref())?;
+        let client = build_probe_client(proxy.as_deref())?;
         let headers = spec.headers.clone();
         let url = spec.url.clone();
-        let guard = self.runtime.lock().unwrap();
-        let runtime = guard.as_ref().ok_or("motor encerrado")?;
+        let runtime = self.runtime.clone();
         runtime.block_on(async move { probe_remote(&client, &url, &headers).await })
     }
 
     pub fn shutdown(&self) {
         for ctl in self.tasks.lock().unwrap().values() {
             ctl.cancel.store(true, Ordering::Relaxed);
-        }
-        if let Some(rt) = self.runtime.lock().unwrap().take() {
-            drop(rt);
         }
     }
 
@@ -573,6 +578,11 @@ impl CoreEngine {
 
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
         let probe = probe_remote(&client, &row.url, &headers).await?;
+        let final_url = if probe.final_url.is_empty() {
+            row.url.clone()
+        } else {
+            probe.final_url.clone()
+        };
         let mut downloaded = row.downloaded_bytes.max(0);
         let changed = validator_changed(&row, &probe);
         if downloaded > 0 && changed {
@@ -634,11 +644,51 @@ impl CoreEngine {
             target.set_len(0)?;
             self.db.set_fields(id, None, None, Some(0), None, None, None, None, None, None, None, None)?;
         } else if probe.supports_ranges && probe.total_bytes > 0 {
-            self.download_segmented(id, ctl, &client, &header_map, &target, &per_item, &row, probe.total_bytes)
-                .await?;
+            match self
+                .download_segmented(
+                    id,
+                    ctl,
+                    &client,
+                    &header_map,
+                    &target,
+                    &per_item,
+                    &row,
+                    probe.total_bytes,
+                    &final_url,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.starts_with("RANGE_IGNORED") => {
+                    if ctl.cancel.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    // Fallback: servidor ignorou o Range no meio do download.
+                    // Zera o destino e refaz em modo single (1 conexão).
+                    self.db.replace_chunks(id, &[])?;
+                    *ctl.chunks.lock().unwrap() = None;
+                    target.set_len(0)?;
+                    ctl.downloaded.store(0, Ordering::Relaxed);
+                    let msg = "servidor ignorou Range no meio: recomeçando em 1 conexão";
+                    self.db.set_fields(
+                        id, None, None, Some(0), Some(false), None, None, None,
+                        Some(Some(msg.to_string())), None, Some(0), None,
+                    )?;
+                    self.db.log(id, msg);
+                    row.supports_ranges = false;
+                    row.downloaded_bytes = 0;
+                    self.download_single(
+                        id, ctl, &client, &header_map, &target, &per_item, &row, &final_url,
+                    )
+                    .await?;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
-            self.download_single(id, ctl, &client, &headers, &header_map, &target, &per_item, &row)
-                .await?;
+            self.download_single(
+                id, ctl, &client, &header_map, &target, &per_item, &row, &final_url,
+            )
+            .await?;
         }
 
         if ctl.cancel.load(Ordering::Relaxed) {
@@ -698,6 +748,7 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         row: &DownloadRow,
         total: i64,
+        final_url: &str,
     ) -> Result<(), String> {
         // Grade de segmentos reutilizada na retomada; refeita se mudou o arquivo.
         let mut chunks = if row.downloaded_bytes > 0 {
@@ -745,9 +796,11 @@ impl CoreEngine {
             let states = states.clone();
             let first_error = first_error.clone();
             let id_owned = id.to_string();
+            let url_owned = final_url.to_string();
             handles.push(tokio::spawn(async move {
                 me.worker_loop(
                     &id_owned, &ctl, &client, &headers, &target, &per_item, &states, &first_error,
+                    &url_owned,
                 )
                 .await;
             }));
@@ -780,9 +833,13 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         states: &[Arc<ChunkState>],
         first_error: &Arc<Mutex<Option<String>>>,
+        final_url: &str,
     ) {
         loop {
             if ctl.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if first_error.lock().unwrap().is_some() {
                 return;
             }
             // Roubo de trabalho: pega o próximo segmento livre. A conexão mais
@@ -815,7 +872,7 @@ impl CoreEngine {
             };
             ctl.active_conns.fetch_add(1, Ordering::Relaxed);
             let res = self
-                .download_chunk(id, ctl, client, headers, target, per_item, &chunk)
+                .download_chunk(id, ctl, client, headers, target, per_item, &chunk, final_url)
                 .await;
             ctl.active_conns.fetch_sub(1, Ordering::Relaxed);
             *chunk.running.lock().unwrap() = false;
@@ -838,6 +895,7 @@ impl CoreEngine {
         target: &Arc<Target>,
         per_item: &Arc<RateLimiter>,
         chunk: &ChunkState,
+        final_url: &str,
     ) -> Result<(), String> {
         let mut attempt: u32 = 0;
         loop {
@@ -849,7 +907,9 @@ impl CoreEngine {
                 return Ok(());
             }
             match self
-                .download_chunk_once(id, ctl, client, headers, target, per_item, chunk, done)
+                .download_chunk_once(
+                    id, ctl, client, headers, target, per_item, chunk, done, final_url,
+                )
                 .await
             {
                 Ok(()) => {
@@ -861,7 +921,10 @@ impl CoreEngine {
                 }
                 Err(e) => {
                     if e.starts_with("RANGE_IGNORED") {
-                        return Err("o servidor ignorou o Range no meio do download".to_string());
+                        return Err(e);
+                    }
+                    if is_fatal_http(&e) {
+                        return Err(e);
                     }
                     attempt += 1;
                     if attempt >= 5 {
@@ -895,33 +958,37 @@ impl CoreEngine {
         per_item: &Arc<RateLimiter>,
         chunk: &ChunkState,
         done_at_start: i64,
+        final_url: &str,
     ) -> Result<(), String> {
         let from = chunk.start + done_at_start;
         let range_value = format!("bytes={from}-{}", chunk.end);
-        let resp = client
-            .get(&self.db.get(id).map_err(|e| e)?.ok_or("sumiu")?.url)
-            .headers(headers.clone())
-            .header(RANGE, HeaderValue::from_str(&range_value).map_err(|e| e.to_string())?)
-            .send()
-            .await
-            .map_err(|e| format!("rede: {e}"))?;
-        if resp.status() == reqwest::StatusCode::OK && from > chunk.start {
+        let resp = send_following(
+            client,
+            Method::GET,
+            final_url,
+            headers,
+            Some(&range_value),
+        )
+        .await?;
+        if resp.status() == reqwest::StatusCode::OK {
+            if from > chunk.start {
+                return Err("RANGE_IGNORED".to_string());
+            }
+            // Servidor respondeu 200 ao Range inicial: só aceita como segmento
+            // se o corpo inteiro couber nele (arquivo pequeno). Caso contrário
+            // é Range ignorado e o run_inner refaz em modo single.
+            let len = resp.content_length().unwrap_or(0) as i64;
+            if done_at_start == 0 && len > 0 && len <= chunk.len() {
+                let body = resp.bytes().await.map_err(|e| e.to_string())?;
+                target.write_at(&body, chunk.start as u64)?;
+                chunk.done.store(body.len() as i64, Ordering::Relaxed);
+                ctl.downloaded.fetch_add(body.len() as i64, Ordering::Relaxed);
+                self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))?;
+                return Ok(());
+            }
             return Err("RANGE_IGNORED".to_string());
         }
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            if resp.status() == reqwest::StatusCode::OK && done_at_start == 0 {
-                // Servidor respondeu 200 ao Range inicial: trata como segmento válido
-                // apenas se o corpo inteiro couber neste segmento (arquivo pequeno).
-                let len = resp.content_length().unwrap_or(0) as i64;
-                if len > 0 && len <= chunk.len() {
-                    let body = resp.bytes().await.map_err(|e| e.to_string())?;
-                    target.write_at(&body, chunk.start as u64)?;
-                    chunk.done.store(body.len() as i64, Ordering::Relaxed);
-                    ctl.downloaded.fetch_add(body.len() as i64, Ordering::Relaxed);
-                    self.db.update_chunk_done(id, chunk.idx, chunk.done.load(Ordering::Relaxed))?;
-                    return Ok(());
-                }
-            }
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
         let mut stream = resp.bytes_stream();
@@ -966,13 +1033,12 @@ impl CoreEngine {
         id: &str,
         ctl: &Arc<TaskCtl>,
         client: &Client,
-        headers: &HashMap<String, String>,
         header_map: &HeaderMap,
         target: &Arc<Target>,
         per_item: &Arc<RateLimiter>,
         row: &DownloadRow,
+        final_url: &str,
     ) -> Result<(), String> {
-        let url = row.url.clone();
         let mut attempt: u32 = 0;
         loop {
             if ctl.cancel.load(Ordering::Relaxed) {
@@ -983,33 +1049,43 @@ impl CoreEngine {
             } else {
                 0
             };
-            let mut req = client.get(&url).headers(header_map.clone());
-            if start > 0 && row.supports_ranges {
-                req = req.header(
-                    RANGE,
-                    HeaderValue::from_str(&format!("bytes={start}-")).map_err(|e| e.to_string())?,
-                );
-            }
-            let resp = match req.send().await {
+            let range_value = if start > 0 && row.supports_ranges {
+                Some(format!("bytes={start}-"))
+            } else {
+                None
+            };
+            let resp = match send_following(
+                client,
+                Method::GET,
+                final_url,
+                header_map,
+                range_value.as_deref(),
+            )
+            .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     attempt += 1;
                     if attempt >= 5 {
-                        return Err(format!("rede: {e}"));
+                        return Err(e);
                     }
                     sleep_cancellable(ctl, attempt).await;
                     continue;
                 }
             };
-            if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                || (resp.status() == reqwest::StatusCode::OK && start == 0)
+            let status = resp.status();
+            if is_fatal_status(status) {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+            if status == reqwest::StatusCode::PARTIAL_CONTENT
+                || status == reqwest::StatusCode::OK
             {
-                if resp.status() == reqwest::StatusCode::OK && start > 0 {
+                if status == reqwest::StatusCode::OK && start > 0 {
                     // Servidor ignorou o Range: recomeça do zero neste arquivo.
                     let _ = target.set_len(0);
                     ctl.downloaded.store(0, Ordering::Relaxed);
                 }
-                let mut offset = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                let mut offset = if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     start
                 } else {
                     0
@@ -1068,10 +1144,9 @@ impl CoreEngine {
             }
             attempt += 1;
             if attempt >= 5 {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
+                return Err(format!("HTTP {}", status.as_u16()));
             }
             sleep_cancellable(ctl, attempt).await;
-            let _ = headers;
         }
     }
 }
@@ -1128,13 +1203,39 @@ fn validator_changed(row: &DownloadRow, probe: &ProbeResult) -> bool {
     etag_changed || modified_changed || size_changed
 }
 
-fn build_client(proxy: Option<&str>) -> Result<Client, String> {
+fn is_http_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_fatal_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429
+}
+
+fn is_fatal_http(err: &str) -> bool {
+    if let Some(rest) = err.strip_prefix("HTTP ") {
+        if let Ok(code) = rest.trim().parse::<u16>() {
+            return (400..500).contains(&code) && code != 408 && code != 429;
+        }
+    }
+    false
+}
+
+fn build_client_inner(
+    proxy: Option<&str>,
+    total_timeout: Option<Duration>,
+) -> Result<Client, String> {
+    // Sem timeout total para downloads longos: apenas connect + read timeout.
+    // Redirects são seguidos manualmente em `send_following` para preservar
+    // o header Cookie também em redirecionamentos cross-host.
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .cookie_store(true)
+        .read_timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("FluxDL/0.1 (Android; Rust)");
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
     if let Some(p) = proxy {
         let p = p.trim();
         if !p.is_empty() {
@@ -1142,6 +1243,56 @@ fn build_client(proxy: Option<&str>) -> Result<Client, String> {
         }
     }
     builder.build().map_err(|e| format!("cliente HTTP: {e}"))
+}
+
+fn build_client(proxy: Option<&str>) -> Result<Client, String> {
+    build_client_inner(proxy, None)
+}
+
+fn build_probe_client(proxy: Option<&str>) -> Result<Client, String> {
+    build_client_inner(proxy, Some(Duration::from_secs(30)))
+}
+
+/// Envia a requisição seguindo redirects manualmente (até 10), preservando
+/// todos os headers originais (inclusive Cookie) mesmo ao mudar de host.
+async fn send_following(
+    client: &Client,
+    method: Method,
+    url: &str,
+    headers: &HeaderMap,
+    range: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
+    let mut method = method;
+    for _ in 0..=10 {
+        let mut req = client
+            .request(method.clone(), current.clone())
+            .headers(headers.clone());
+        if let Some(range) = range {
+            req = req.header(RANGE, range);
+        }
+        let resp = req.send().await.map_err(|e| format!("rede: {e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            if let Some(loc) = loc {
+                let next = current
+                    .join(&loc)
+                    .map_err(|e| format!("redirect inválido: {e}"))?;
+                current = next;
+                if status == reqwest::StatusCode::SEE_OTHER {
+                    method = Method::GET;
+                }
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err("muitos redirecionamentos".to_string())
 }
 
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
@@ -1167,8 +1318,9 @@ pub async fn probe_remote(
 ) -> Result<ProbeResult, String> {
     let header_map = build_headers(headers)?;
     // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
-    // para um GET com Range de 1 byte.
-    if let Ok(resp) = client.request(Method::HEAD, url).headers(header_map.clone()).send().await {
+    // para um GET com Range de 1 byte. Se o HEAD declarar tamanho mas não
+    // declarar Accept-Ranges, confirmamos com GET Range (não confiamos só no HEAD).
+    if let Ok(resp) = send_following(client, Method::HEAD, url, &header_map, None).await {
         if resp.status().is_success() {
             // Em respostas HEAD o corpo é vazio por definição: o tamanho vem do
             // cabeçalho Content-Length, não do size-hint do corpo.
@@ -1178,26 +1330,26 @@ pub async fn probe_remote(
             let ranges = header_str(resp.headers(), ACCEPT_RANGES.as_str())
                 .map(|v| v.to_lowercase().contains("bytes"))
                 .unwrap_or(false);
-            if total > 0 {
+            if total > 0 && ranges {
                 return Ok(ProbeResult {
                     total_bytes: total,
-                    supports_ranges: ranges,
+                    supports_ranges: true,
                     etag: header_str(resp.headers(), ETAG.as_str()),
                     last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
                     final_url: resp.url().to_string(),
                 });
             }
-            // total 0/ausente no HEAD: confirma com um GET Range de 1 byte abaixo
-            // (arquivo realmente vazio volta como 416 com total 0).
+            // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
         }
     }
-    let resp = client
-        .request(Method::GET, url)
-        .headers(header_map)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .map_err(|e| format!("rede: {e}"))?;
+    let resp = send_following(
+        client,
+        Method::GET,
+        url,
+        &header_map,
+        Some("bytes=0-0"),
+    )
+    .await?;
     let status = resp.status();
     let headers_resp = resp.headers().clone();
     let final_url = resp.url().to_string();

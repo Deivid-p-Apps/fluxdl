@@ -58,9 +58,16 @@ fun categoryOf(fileName: String): DownloadCategory {
 
 fun fileNameFromUrl(url: String): String {
     val path = url.substringBefore('?').substringBefore('#')
-    val last = path.substringAfterLast('/').ifBlank { "download" }
+    val schemeEnd = path.indexOf("://")
+    val afterScheme = if (schemeEnd >= 0) path.substring(schemeEnd + 3) else path
+    val slash = afterScheme.indexOf('/')
+    // URL sem caminho (ex.: https://example.com) não tem nome de arquivo: o
+    // host não pode virar nome do download.
+    if (slash < 0) return "download"
+    val last = afterScheme.substring(slash + 1).substringAfterLast('/').ifBlank { "download" }
     return try {
-        java.net.URLDecoder.decode(last, "UTF-8")
+        // '+' em caminho de URL é literal; URLDecoder o trataria como espaço.
+        java.net.URLDecoder.decode(last.replace("+", "%2B"), "UTF-8")
     } catch (_: Exception) {
         last
     }

@@ -10,6 +10,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -22,6 +24,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +32,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -60,18 +64,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -85,6 +96,7 @@ import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.deriveDownloadFileName
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.isDownloadableUrl
+import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
@@ -104,6 +116,9 @@ private class WebViewHolder {
     var webView: WebView? = null
     var mobileUserAgent: String = ""
     var desktopUserAgent: String = ""
+
+    @Volatile
+    var pageUrl: String = ""
 }
 
 /**
@@ -116,11 +131,14 @@ private class WebViewHolder {
  * enfileira no motor Rust via [FluxViewModel.addDownload].
  */
 @SuppressLint("SetJavaScriptEnabled")
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun BrowserScreen(
     vm: FluxViewModel,
     settings: AppSettings,
     initialUrl: String? = null,
+    backRequest: Int = 0,
+    onCanGoBackChange: (Boolean) -> Unit = {},
     onPageTitleChange: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -128,8 +146,13 @@ fun BrowserScreen(
     val loadErrorMsg = stringResource(R.string.browser_load_error)
     val httpErrorMsg = stringResource(R.string.browser_http_error)
     val invalidAddressMsg = stringResource(R.string.browser_invalid_address)
+    val blobUnsupportedMsg = stringResource(R.string.browser_blob_unsupported)
+    val rendererGoneMsg = stringResource(R.string.browser_renderer_gone)
 
     val currentOnTitle by rememberUpdatedState(onPageTitleChange)
+    val currentOnCanGoBack by rememberUpdatedState(onCanGoBackChange)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val webViewHolder = remember { WebViewHolder() }
     val fileChooserHolder = remember { FileChooserHolder() }
@@ -143,26 +166,50 @@ fun BrowserScreen(
     val sniffedState = remember { mutableStateOf<List<SniffedLink>>(emptyList()) }
     val pendingState = remember { mutableStateOf<PendingBrowserDownload?>(null) }
 
-    var addressText by remember {
-        mutableStateOf(normalizeBrowserInput(initialUrl.orEmpty()) ?: BROWSER_HOME_URL)
+    var addressField by remember {
+        mutableStateOf(
+            TextFieldValue(normalizeBrowserInput(initialUrl.orEmpty()) ?: BROWSER_HOME_URL)
+        )
     }
     var isAddressFocused by remember { mutableStateOf(false) }
     var showLinks by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    var rendererGone by remember { mutableStateOf(false) }
+    var webViewGeneration by remember { mutableIntStateOf(0) }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
     }
 
-    val fileChooserLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
+    fun deliverFileChooser(uris: Array<Uri>?) {
         val callback = fileChooserHolder.callback
         fileChooserHolder.callback = null
         try {
-            callback?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+            callback?.onReceiveValue(uris)
         } catch (_: Exception) {
+        }
+    }
+
+    val fileChooserSingleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        deliverFileChooser(if (uri == null) null else arrayOf(uri))
+    }
+
+    val fileChooserMultipleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        deliverFileChooser(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    LaunchedEffect(canGoBackState.value) {
+        currentOnCanGoBack(canGoBackState.value)
+    }
+
+    LaunchedEffect(backRequest) {
+        if (backRequest > 0) {
+            webViewHolder.webView?.goBack()
         }
     }
 
@@ -173,8 +220,16 @@ fun BrowserScreen(
             return
         }
         errorState.value = null
-        addressText = normalized
-        webViewHolder.webView?.loadUrl(normalized)
+        addressField = TextFieldValue(normalized)
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        if (rendererGone) {
+            currentUrlState.value = normalized
+            rendererGone = false
+            webViewGeneration++
+        } else {
+            webViewHolder.webView?.loadUrl(normalized)
+        }
     }
 
     fun applyUserAgent(desktop: Boolean, reload: Boolean) {
@@ -186,9 +241,12 @@ fun BrowserScreen(
         if (reload) webView.reload()
     }
 
-    fun buildHeadersFor(url: String): Map<String, String> {
+    fun buildHeadersFor(
+        url: String,
+        referer: String? = currentUrlState.value
+    ): Map<String, String> {
         val webView = webViewHolder.webView
-        val referer = currentUrlState.value.takeIf { it.isNotBlank() && it != url }
+        val ref = referer?.takeIf { it.isNotBlank() && it != url }
         return buildBrowserHeaders(
             userAgent = webView?.settings?.userAgentString,
             cookie = try {
@@ -196,33 +254,31 @@ fun BrowserScreen(
             } catch (_: Exception) {
                 null
             },
-            referer = referer
+            referer = ref
         )
     }
 
     fun onDownloadButton() {
         val url = currentUrlState.value
-        if (url.isNotBlank() && isDownloadableUrl(url)) {
-            pendingState.value = PendingBrowserDownload(
+        when {
+            url.isBlank() || url.startsWith("about:") -> showLinks = true
+            !isHttpUrl(url) -> errorState.value = blobUnsupportedMsg
+            isDownloadableUrl(url) -> pendingState.value = PendingBrowserDownload(
                 url = url,
                 fileName = deriveDownloadFileName(url, null),
                 headers = buildHeadersFor(url)
             )
-        } else {
-            showLinks = true
+            else -> showLinks = true
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             mainHandler.removeCallbacksAndMessages(null)
-            try {
-                fileChooserHolder.callback?.onReceiveValue(null)
-            } catch (_: Exception) {
-            }
-            fileChooserHolder.callback = null
+            deliverFileChooser(null)
             val webView = webViewHolder.webView
             webViewHolder.webView = null
+            webViewHolder.pageUrl = ""
             if (webView != null) {
                 try {
                     webView.stopLoading()
@@ -269,18 +325,25 @@ fun BrowserScreen(
             }
 
             OutlinedTextField(
-                value = addressText,
-                onValueChange = { addressText = it },
+                value = addressField,
+                onValueChange = { addressField = it },
                 placeholder = { Text(stringResource(R.string.browser_address_hint)) },
                 leadingIcon = {
                     Icon(Icons.Filled.Language, contentDescription = stringResource(R.string.browser))
                 },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { navigateTo(addressText) }),
+                keyboardActions = KeyboardActions(onGo = { navigateTo(addressField.text) }),
                 modifier = Modifier
                     .weight(1f)
-                    .onFocusChanged { isAddressFocused = it.isFocused }
+                    .onFocusChanged { state ->
+                        val gained = state.isFocused && !isAddressFocused
+                        isAddressFocused = state.isFocused
+                        if (gained) {
+                            val len = addressField.text.length
+                            addressField = addressField.copy(selection = TextRange(0, len))
+                        }
+                    }
             )
 
             IconButton(onClick = { onDownloadButton() }) {
@@ -303,6 +366,22 @@ fun BrowserScreen(
                         onClick = {
                             menuOpen = false
                             showLinks = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.browser_download_current)) },
+                        onClick = {
+                            menuOpen = false
+                            val url = currentUrlState.value
+                            when {
+                                url.isBlank() || url.startsWith("about:") -> showLinks = true
+                                !isHttpUrl(url) -> errorState.value = blobUnsupportedMsg
+                                else -> pendingState.value = PendingBrowserDownload(
+                                    url = url,
+                                    fileName = deriveDownloadFileName(url, null),
+                                    headers = buildHeadersFor(url)
+                                )
+                            }
                         }
                     )
                     DropdownMenuItem(
@@ -352,19 +431,6 @@ fun BrowserScreen(
             )
         }
 
-        val shownTitle = pageTitleState.value.takeIf { it.isNotBlank() }
-            ?: currentUrlState.value
-        if (shownTitle.isNotBlank()) {
-            Text(
-                text = shownTitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-            )
-        }
-
         errorState.value?.let { message ->
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
@@ -392,247 +458,374 @@ fun BrowserScreen(
         }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                factory = { ctx ->
-                    val webView = WebView(ctx)
-                    webViewHolder.webView = webView
-
-                    val defaultUa = webView.settings.userAgentString.orEmpty()
-                    webViewHolder.mobileUserAgent = mobileUserAgentFrom(defaultUa)
-                    webViewHolder.desktopUserAgent =
-                        desktopUserAgentFrom(webViewHolder.mobileUserAgent)
-
-                    val ws = webView.settings
-                    ws.javaScriptEnabled = true
-                    ws.domStorageEnabled = true
-                    ws.setSupportZoom(true)
-                    ws.builtInZoomControls = true
-                    ws.displayZoomControls = false
-                    ws.useWideViewPort = true
-                    ws.loadWithOverviewMode = true
-                    ws.allowContentAccess = true
-                    ws.allowFileAccess = true
-                    ws.setAllowFileAccessFromFileURLs(false)
-                    ws.setAllowUniversalAccessFromFileURLs(false)
-                    ws.cacheMode = WebSettings.LOAD_DEFAULT
-                    ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    ws.setGeolocationEnabled(false)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        ws.setSafeBrowsingEnabled(true)
+            if (rendererGone) {
+                Column(
+                    Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = rendererGoneMsg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            rendererGone = false
+                            errorState.value = null
+                            progressState.value = 0
+                            canGoBackState.value = false
+                            canGoForwardState.value = false
+                            webViewGeneration++
+                        }
+                    ) {
+                        Text(stringResource(R.string.browser_reload))
                     }
-                    ws.userAgentString = if (settings.browserDesktopMode) {
-                        webViewHolder.desktopUserAgent
-                    } else {
-                        webViewHolder.mobileUserAgent
-                    }
+                }
+            } else {
+                key(webViewGeneration) {
+                    AndroidView(
+                        factory = { ctx ->
+                            val webView = WebView(ctx)
+                            webViewHolder.webView = webView
 
-                    webView.webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            val uri = request?.url ?: return true
-                            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-                            if (scheme == "http" || scheme == "https" ||
-                                scheme == "about" || scheme == "data" || scheme == "blob"
-                            ) {
-                                return false
+                            val defaultUa = webView.settings.userAgentString.orEmpty()
+                            webViewHolder.mobileUserAgent = mobileUserAgentFrom(defaultUa)
+                            webViewHolder.desktopUserAgent =
+                                desktopUserAgentFrom(webViewHolder.mobileUserAgent)
+
+                            val ws = webView.settings
+                            ws.javaScriptEnabled = true
+                            ws.domStorageEnabled = true
+                            ws.setSupportZoom(true)
+                            ws.builtInZoomControls = true
+                            ws.displayZoomControls = false
+                            ws.useWideViewPort = true
+                            ws.loadWithOverviewMode = true
+                            ws.allowContentAccess = false
+                            ws.allowFileAccess = false
+                            ws.cacheMode = WebSettings.LOAD_DEFAULT
+                            ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            ws.setGeolocationEnabled(false)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                ws.setSafeBrowsingEnabled(true)
                             }
-                            return try {
-                                view?.context?.startActivity(
-                                    Intent(Intent.ACTION_VIEW, uri)
-                                )
-                                true
-                            } catch (_: Exception) {
-                                errorState.value = loadErrorMsg
-                                true
+                            ws.userAgentString = if (settings.browserDesktopMode) {
+                                webViewHolder.desktopUserAgent
+                            } else {
+                                webViewHolder.mobileUserAgent
                             }
-                        }
-
-                        override fun onPageStarted(
-                            view: WebView?,
-                            url: String?,
-                            favicon: Bitmap?
-                        ) {
-                            super.onPageStarted(view, url, favicon)
-                            val pageUrl = url.orEmpty()
-                            if (pageUrl.isNotBlank()) {
-                                val changed = pageUrl != currentUrlState.value
-                                currentUrlState.value = pageUrl
-                                if (changed) {
-                                    pageTitleState.value = ""
-                                    currentOnTitle("")
-                                }
-                                if (!isAddressFocused) addressText = pageUrl
-                                canGoBackState.value = view?.canGoBack() == true
-                                canGoForwardState.value = view?.canGoForward() == true
-                                errorState.value = null
-                            }
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            val pageUrl = url.orEmpty()
-                            if (pageUrl.startsWith("http://") || pageUrl.startsWith("https://")) {
-                                val title = view?.title?.trim().orEmpty()
-                                    .ifBlank { pageTitleState.value }
-                                val shown = title.ifBlank { pageUrl }
-                                currentUrlState.value = pageUrl
-                                pageTitleState.value = shown
-                                currentOnTitle(shown)
-                                if (!isAddressFocused) addressText = pageUrl
-                                canGoBackState.value = view?.canGoBack() == true
-                                canGoForwardState.value = view?.canGoForward() == true
-                                progressState.value = 100
-                                if (errorState.value == null) {
-                                    vm.recordBrowserHistory(pageUrl, shown)
-                                }
-                            }
-                        }
-
-                        override fun onReceivedSslError(
-                            view: WebView?,
-                            handler: SslErrorHandler?,
-                            error: SslError?
-                        ) {
-                            handler?.cancel()
-                            errorState.value = sslErrorMsg
-                            progressState.value = 100
-                        }
-
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?
-                        ) {
-                            super.onReceivedError(view, request, error)
-                            if (request?.isForMainFrame == true) {
-                                errorState.value = loadErrorMsg
-                                progressState.value = 100
-                            }
-                        }
-
-                        override fun onReceivedHttpError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            errorResponse: WebResourceResponse?
-                        ) {
-                            super.onReceivedHttpError(view, request, errorResponse)
-                            val reqUrl = request?.url?.toString().orEmpty()
-                            // WebResourceResponse não expõe cabeçalhos publicamente:
-                            // usamos só o MIME para decidir se o link parece baixável.
-                            if (reqUrl.isNotBlank() &&
-                                isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
-                            ) {
-                                mainHandler.post {
-                                    sniffedState.value =
-                                        addSniffCandidate(sniffedState.value, reqUrl)
-                                }
-                            }
-                            if (request?.isForMainFrame == true) {
-                                errorState.value = httpErrorMsg
-                            }
-                        }
-
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): WebResourceResponse? {
-                            // Thread de fundo: apenas observa, nunca bloqueia (retorna null).
-                            val reqUrl = request?.url?.toString().orEmpty()
-                            val isGet = request?.method.equals("GET", ignoreCase = true)
-                            if (isGet && reqUrl.isNotBlank() && isLikelyDownload(reqUrl)) {
-                                mainHandler.post {
-                                    sniffedState.value =
-                                        addSniffCandidate(sniffedState.value, reqUrl)
-                                }
-                            }
-                            return null
-                        }
-                    }
-
-                    webView.webChromeClient = object : WebChromeClient() {
-                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            super.onProgressChanged(view, newProgress)
-                            progressState.value = newProgress
-                        }
-
-                        override fun onReceivedTitle(view: WebView?, title: String?) {
-                            super.onReceivedTitle(view, title)
-                            val newTitle = title?.trim().orEmpty()
-                            if (newTitle.isNotBlank()) {
-                                pageTitleState.value = newTitle
-                                currentOnTitle(newTitle)
-                            }
-                        }
-
-                        override fun onShowFileChooser(
-                            webView: WebView?,
-                            filePathCallback: ValueCallback<Array<Uri>>?,
-                            fileChooserParams: FileChooserParams?
-                        ): Boolean {
-                            val callback = filePathCallback ?: return false
+                            // Cookies de terceiros habilitados para compatibilidade de
+                            // players/embeds; o download ainda envia apenas o Cookie do
+                            // host da URL baixada.
                             try {
-                                fileChooserHolder.callback?.onReceiveValue(null)
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
                             } catch (_: Exception) {
                             }
-                            fileChooserHolder.callback = callback
-                            val accepted = fileChooserParams?.acceptTypes
-                                ?.toList()
-                                ?.filter { it.isNotBlank() }
-                                ?.takeIf { it.isNotEmpty() }
-                                ?: listOf("*/*")
-                            val mimeTypes = accepted.map { type ->
-                                if (type.contains('/')) type else "*/*"
-                            }.toTypedArray()
-                            return try {
-                                fileChooserLauncher.launch(mimeTypes)
-                                true
-                            } catch (_: Exception) {
-                                fileChooserHolder.callback = null
-                                try {
-                                    callback.onReceiveValue(null)
-                                } catch (_: Exception) {
+
+                            webView.webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val uri = request?.url ?: return true
+                                    val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                                    if (scheme == "http" || scheme == "https" ||
+                                        scheme == "about" || scheme == "data" || scheme == "blob"
+                                    ) {
+                                        return false
+                                    }
+                                    return try {
+                                        view?.context?.startActivity(
+                                            Intent(Intent.ACTION_VIEW, uri)
+                                        )
+                                        true
+                                    } catch (_: Exception) {
+                                        errorState.value = loadErrorMsg
+                                        true
+                                    }
                                 }
-                                true
+
+                                override fun onPageStarted(
+                                    view: WebView?,
+                                    url: String?,
+                                    favicon: Bitmap?
+                                ) {
+                                    super.onPageStarted(view, url, favicon)
+                                    val pageUrl = url.orEmpty()
+                                    if (pageUrl.isNotBlank()) {
+                                        val changed = pageUrl != currentUrlState.value
+                                        currentUrlState.value = pageUrl
+                                        webViewHolder.pageUrl = pageUrl
+                                        sniffedState.value = emptyList()
+                                        if (changed) {
+                                            pageTitleState.value = ""
+                                            currentOnTitle("")
+                                        }
+                                        if (!isAddressFocused) {
+                                            addressField = TextFieldValue(pageUrl)
+                                        }
+                                        canGoBackState.value = view?.canGoBack() == true
+                                        canGoForwardState.value = view?.canGoForward() == true
+                                        errorState.value = null
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    val pageUrl = url.orEmpty()
+                                    if (isHttpUrl(pageUrl)) {
+                                        val title = view?.title?.trim().orEmpty()
+                                            .ifBlank { pageTitleState.value }
+                                        val shown = title.ifBlank { pageUrl }
+                                        currentUrlState.value = pageUrl
+                                        webViewHolder.pageUrl = pageUrl
+                                        pageTitleState.value = shown
+                                        currentOnTitle(shown)
+                                        if (!isAddressFocused) {
+                                            addressField = TextFieldValue(pageUrl)
+                                        }
+                                        canGoBackState.value = view?.canGoBack() == true
+                                        canGoForwardState.value = view?.canGoForward() == true
+                                        progressState.value = 100
+                                        if (errorState.value == null) {
+                                            vm.recordBrowserHistory(pageUrl, shown)
+                                        }
+                                    }
+                                }
+
+                                override fun doUpdateVisitedHistory(
+                                    view: WebView?,
+                                    url: String?,
+                                    isReload: Boolean
+                                ) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    val pageUrl = url.orEmpty()
+                                    if (isHttpUrl(pageUrl)) {
+                                        currentUrlState.value = pageUrl
+                                        webViewHolder.pageUrl = pageUrl
+                                        if (!isAddressFocused) {
+                                            addressField = TextFieldValue(pageUrl)
+                                        }
+                                        canGoBackState.value = view?.canGoBack() == true
+                                        canGoForwardState.value = view?.canGoForward() == true
+                                    }
+                                }
+
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    handler?.cancel()
+                                    errorState.value = sslErrorMsg
+                                    progressState.value = 100
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    if (request?.isForMainFrame == true) {
+                                        errorState.value = loadErrorMsg
+                                        progressState.value = 100
+                                    }
+                                }
+
+                                override fun onReceivedHttpError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    errorResponse: WebResourceResponse?
+                                ) {
+                                    super.onReceivedHttpError(view, request, errorResponse)
+                                    val reqUrl = request?.url?.toString().orEmpty()
+                                    // WebResourceResponse não expõe cabeçalhos publicamente:
+                                    // usamos só o MIME para decidir se o link parece baixável.
+                                    val pageUrl = webViewHolder.pageUrl
+                                    if (reqUrl.isNotBlank() &&
+                                        isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
+                                    ) {
+                                        mainHandler.post {
+                                            sniffedState.value = addSniffCandidate(
+                                                sniffedState.value, reqUrl, pageUrl
+                                            )
+                                        }
+                                    }
+                                    if (request?.isForMainFrame == true) {
+                                        errorState.value = httpErrorMsg
+                                    }
+                                }
+
+                                override fun onLoadResource(view: WebView?, url: String?) {
+                                    super.onLoadResource(view, url)
+                                    val resUrl = url?.trim().orEmpty()
+                                    if (resUrl.isNotEmpty() && isDownloadableUrl(resUrl)) {
+                                        sniffedState.value = addSniffCandidate(
+                                            sniffedState.value, resUrl, webViewHolder.pageUrl
+                                        )
+                                    }
+                                }
+
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    // Thread de fundo: apenas observa, nunca bloqueia.
+                                    val reqUrl = request?.url?.toString().orEmpty()
+                                    val isGet = request?.method.equals("GET", ignoreCase = true)
+                                    if (isGet && reqUrl.isNotBlank() &&
+                                        isDownloadableUrl(reqUrl)
+                                    ) {
+                                        val pageUrl = webViewHolder.pageUrl
+                                        mainHandler.post {
+                                            sniffedState.value = addSniffCandidate(
+                                                sniffedState.value, reqUrl, pageUrl
+                                            )
+                                        }
+                                    }
+                                    return null
+                                }
+
+                                @RequiresApi(Build.VERSION_CODES.O)
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
+                                    val dead = view
+                                    mainHandler.post {
+                                        rendererGone = true
+                                        errorState.value = null
+                                        progressState.value = 100
+                                        webViewHolder.webView = null
+                                        try {
+                                            dead?.stopLoading()
+                                            dead?.setDownloadListener(null)
+                                            dead?.webViewClient = WebViewClient()
+                                            (dead?.parent as? ViewGroup)?.removeView(dead)
+                                            dead?.removeAllViews()
+                                            dead?.destroy()
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    return true
+                                }
                             }
-                        }
-                    }
 
-                    webView.setDownloadListener { url, userAgent, contentDisposition, _, _ ->
-                        val fileName = deriveDownloadFileName(url, contentDisposition)
-                        val referer = currentUrlState.value
-                            .takeIf { it.isNotBlank() && it != url }
-                        val headers = buildBrowserHeaders(
-                            userAgent = userAgent ?: webView.settings.userAgentString,
-                            cookie = try {
-                                CookieManager.getInstance().getCookie(url)
-                            } catch (_: Exception) {
-                                null
-                            },
-                            referer = referer
-                        )
-                        pendingState.value = PendingBrowserDownload(url, fileName, headers)
-                    }
+                            webView.webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    super.onProgressChanged(view, newProgress)
+                                    progressState.value = newProgress
+                                }
 
-                    val startUrl = normalizeBrowserInput(initialUrl.orEmpty())
-                        ?: BROWSER_HOME_URL
-                    webView.loadUrl(startUrl)
-                    webView
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                                override fun onReceivedTitle(view: WebView?, title: String?) {
+                                    super.onReceivedTitle(view, title)
+                                    val newTitle = title?.trim().orEmpty()
+                                    if (newTitle.isNotBlank()) {
+                                        pageTitleState.value = newTitle
+                                        currentOnTitle(newTitle)
+                                    }
+                                }
 
-            val sniffCount = sniffedState.value.size
-            if (sniffCount > 0) {
-                ExtendedFloatingActionButton(
-                    onClick = { showLinks = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(16.dp),
-                    icon = { Icon(Icons.Filled.Download, contentDescription = null) },
-                    text = { Text(stringResource(R.string.browser_found_count, sniffCount)) }
-                )
+                                override fun onShowFileChooser(
+                                    webView: WebView?,
+                                    filePathCallback: ValueCallback<Array<Uri>>?,
+                                    fileChooserParams: FileChooserParams?
+                                ): Boolean {
+                                    val callback = filePathCallback ?: return false
+                                    try {
+                                        fileChooserHolder.callback?.onReceiveValue(null)
+                                    } catch (_: Exception) {
+                                    }
+                                    fileChooserHolder.callback = callback
+                                    val rawTypes = fileChooserParams?.acceptTypes
+                                        ?.toList()
+                                        ?.filter { it.isNotBlank() }
+                                        ?: emptyList()
+                                    val mapped = rawTypes.mapNotNull { type ->
+                                        if (type.contains('/')) {
+                                            type
+                                        } else {
+                                            val ext = type.trimStart('.')
+                                                .lowercase(Locale.ROOT)
+                                            if (ext.isEmpty()) {
+                                                null
+                                            } else {
+                                                MimeTypeMap.getSingleton()
+                                                    .getMimeTypeFromExtension(ext) ?: "*/*"
+                                            }
+                                        }
+                                    }.distinct()
+                                    val mimeTypes = if (mapped.isEmpty()) {
+                                        arrayOf("*/*")
+                                    } else {
+                                        mapped.toTypedArray()
+                                    }
+                                    val multiple =
+                                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                                    return try {
+                                        if (multiple) {
+                                            fileChooserMultipleLauncher.launch(mimeTypes)
+                                        } else {
+                                            fileChooserSingleLauncher.launch(mimeTypes.first())
+                                        }
+                                        true
+                                    } catch (_: Exception) {
+                                        fileChooserHolder.callback = null
+                                        try {
+                                            callback.onReceiveValue(null)
+                                        } catch (_: Exception) {
+                                        }
+                                        true
+                                    }
+                                }
+                            }
+
+                            webView.setDownloadListener { url, userAgent, contentDisposition, _, _ ->
+                                if (!isHttpUrl(url)) {
+                                    errorState.value = blobUnsupportedMsg
+                                } else {
+                                    val fileName = deriveDownloadFileName(url, contentDisposition)
+                                    val referer = currentUrlState.value
+                                        .takeIf { it.isNotBlank() && it != url }
+                                    val headers = buildBrowserHeaders(
+                                        userAgent = userAgent ?: webView.settings.userAgentString,
+                                        cookie = try {
+                                            CookieManager.getInstance().getCookie(url)
+                                        } catch (_: Exception) {
+                                            null
+                                        },
+                                        referer = referer
+                                    )
+                                    pendingState.value =
+                                        PendingBrowserDownload(url, fileName, headers)
+                                }
+                            }
+
+                            val startUrl = currentUrlState.value.takeIf { isHttpUrl(it) }
+                                ?: normalizeBrowserInput(initialUrl.orEmpty())
+                                ?: BROWSER_HOME_URL
+                            webView.loadUrl(startUrl)
+                            webView
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                val sniffCount = sniffedState.value.size
+                if (sniffCount > 0) {
+                    ExtendedFloatingActionButton(
+                        onClick = { showLinks = true },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(16.dp),
+                        icon = { Icon(Icons.Filled.Download, contentDescription = null) },
+                        text = { Text(stringResource(R.string.browser_found_count, sniffCount)) }
+                    )
+                }
             }
         }
     }
@@ -677,7 +870,12 @@ fun BrowserScreen(
                                         pendingState.value = PendingBrowserDownload(
                                             url = link.url,
                                             fileName = link.fileName,
-                                            headers = buildHeadersFor(link.url)
+                                            headers = buildHeadersFor(
+                                                link.url,
+                                                referer = link.pageUrl.ifBlank {
+                                                    currentUrlState.value
+                                                }
+                                            )
                                         )
                                         showLinks = false
                                     }

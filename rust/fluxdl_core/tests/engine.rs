@@ -378,3 +378,334 @@ async fn hash_mismatch_fails() {
     let err = snap.error.unwrap_or_default();
     assert!(err.contains("SHA-256"), "erro inesperado: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// Servidor de comportamento configurável para os testes de headers/redirect/
+// Range e validação de entrada.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum RangeMode {
+    Honor,
+    Ignore,
+    ProbeOnly,
+}
+
+#[derive(Clone)]
+struct TestServerConfig {
+    data: Vec<u8>,
+    head_ranges: bool,
+    range_mode: RangeMode,
+    redirect_to: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CapturedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+}
+
+fn parse_capture_request(text: &str) -> Option<(String, String, HashMap<String, String>)> {
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Some((method, path, headers))
+}
+
+fn parse_range_header_value(value: &str) -> Option<(usize, usize)> {
+    let lower = value.trim().to_ascii_lowercase();
+    let spec = lower.strip_prefix("bytes=")?;
+    let mut parts = spec.split('-');
+    let start: usize = parts.next()?.trim().parse().ok()?;
+    let end_str = parts.next().unwrap_or("").trim();
+    let end: usize = if end_str.is_empty() {
+        usize::MAX / 2
+    } else {
+        end_str.parse().ok()?
+    };
+    Some((start, end))
+}
+
+async fn start_behavior_server(
+    config: TestServerConfig,
+    seen: Arc<Mutex<Vec<CapturedRequest>>>,
+) -> String {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let cfg = config.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let n = match socket.read(&mut buf).await {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(_) => return,
+                };
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (method, path, headers) = match parse_capture_request(&text) {
+                    Some(v) => v,
+                    None => return,
+                };
+                seen.lock().unwrap().push(CapturedRequest {
+                    method: method.clone(),
+                    path,
+                    headers: headers.clone(),
+                });
+                if let Some(target) = &cfg.redirect_to {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                let total = cfg.data.len();
+                let mut status_line = "200 OK";
+                let mut extra = String::new();
+                let body: Vec<u8>;
+                if method == "HEAD" {
+                    if cfg.head_ranges {
+                        extra.push_str("Accept-Ranges: bytes\r\n");
+                    }
+                    body = Vec::new();
+                } else {
+                    let range = headers
+                        .get("range")
+                        .and_then(|v| parse_range_header_value(v));
+                    let honor = match (cfg.range_mode, range) {
+                        (RangeMode::Ignore, _) => false,
+                        (RangeMode::Honor, Some(_)) => true,
+                        (RangeMode::ProbeOnly, Some((0, 0))) => true,
+                        _ => false,
+                    };
+                    if honor {
+                        let (start, end) = range.unwrap();
+                        if start >= total {
+                            status_line = "416 Range Not Satisfiable";
+                            body = Vec::new();
+                            extra.push_str(&format!("Content-Range: bytes */{total}\r\n"));
+                        } else {
+                            let end = end.min(total.saturating_sub(1));
+                            body = cfg.data[start..=end].to_vec();
+                            status_line = "206 Partial Content";
+                            extra.push_str(&format!(
+                                "Content-Range: bytes {start}-{end}/{total}\r\n"
+                            ));
+                        }
+                    } else {
+                        body = cfg.data.clone();
+                    }
+                }
+                let content_length = if method == "HEAD" { total } else { body.len() };
+                let head = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {content_length}\r\n{extra}Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if !body.is_empty() {
+                    let _ = socket.write_all(&body).await;
+                }
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_reach_probe_and_download() {
+    let data = pattern(400_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: None,
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("headers");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut s = spec(format!("{base}/file.bin"), &out, 2, None);
+    s.headers.insert("User-Agent".into(), "FluxDL-Test-UA/1.0".into());
+    s.headers.insert("Cookie".into(), "sid=abc; tema=escuro".into());
+    s.headers.insert("Referer".into(), "https://ref.example/page".into());
+    let id = engine.add_download(s, None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs.len() >= 3, "esperava probe + downloads, veio {}", reqs.len());
+    assert!(reqs.iter().any(|r| r.method == "HEAD"));
+    assert!(reqs.iter().any(|r| r.method == "GET" && r.headers.get("range").is_some()));
+    for r in &reqs {
+        assert_eq!(
+            r.headers.get("user-agent").map(String::as_str),
+            Some("FluxDL-Test-UA/1.0"),
+            "User-Agent ausente em {} {}",
+            r.method,
+            r.path
+        );
+        assert_eq!(
+            r.headers.get("cookie").map(String::as_str),
+            Some("sid=abc; tema=escuro"),
+            "Cookie ausente em {} {}",
+            r.method,
+            r.path
+        );
+        assert_eq!(
+            r.headers.get("referer").map(String::as_str),
+            Some("https://ref.example/page"),
+            "Referer ausente em {} {}",
+            r.method,
+            r.path
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_cross_host_preserves_cookie() {
+    let data = pattern(300_000, 0);
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let base_b = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: None,
+        },
+        seen_b.clone(),
+    )
+    .await;
+    // Host diferente (127.0.0.2) para exercitar redirect cross-host.
+    let target = format!("{base_b}/final.bin").replace("127.0.0.1", "127.0.0.2");
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let base_a = start_behavior_server(
+        TestServerConfig {
+            data: Vec::new(),
+            head_ranges: false,
+            range_mode: RangeMode::Honor,
+            redirect_to: Some(target),
+        },
+        seen_a.clone(),
+    )
+    .await;
+    let dir = test_dir("redirect-cookie");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut s = spec(format!("{base_a}/start"), &out, 2, None);
+    s.headers.insert("Cookie".into(), "sid=abc".into());
+    let id = engine.add_download(s, None).unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+
+    let reqs_a = seen_a.lock().unwrap().clone();
+    let reqs_b = seen_b.lock().unwrap().clone();
+    assert!(!reqs_a.is_empty(), "servidor inicial não recebeu requisições");
+    assert!(!reqs_b.is_empty(), "servidor final não recebeu requisições");
+    for r in reqs_a.iter().chain(reqs_b.iter()) {
+        assert_eq!(
+            r.headers.get("cookie").map(String::as_str),
+            Some("sid=abc"),
+            "Cookie perdido em {} {}",
+            r.method,
+            r.path
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_without_ranges_confirms_with_get() {
+    let data = pattern(500_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: false,
+            range_mode: RangeMode::Honor,
+            redirect_to: None,
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("head-noranges");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(format!("{base}/file.bin"), &out, 2, None), None)
+        .unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(snap.supports_ranges, "GET Range 0-0 deveria confirmar suporte a Range");
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn range_ignored_mid_download_falls_back_to_single() {
+    let data = pattern(700_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::ProbeOnly,
+            redirect_to: None,
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("range-ignored");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(format!("{base}/file.bin"), &out, 4, None), None)
+        .unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(!snap.supports_ranges, "fallback single deve desligar ranges");
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_headers_and_url_rejected_without_db_row() {
+    let dir = test_dir("invalid-spec");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+
+    let mut s = spec("https://example.com/file.bin".to_string(), &out, 2, None);
+    s.headers.insert("Bad Name".to_string(), "x".to_string());
+    let err = engine.add_download(s, None).unwrap_err();
+    assert!(err.to_lowercase().contains("cabeçalho"), "erro inesperado: {err}");
+    assert!(engine.list_downloads().is_empty(), "não deveria criar linha no DB");
+    assert!(!out.exists(), "destino não deveria ser criado antes da validação");
+
+    let bad_url = spec_speed("ftp://example.com/a".to_string(), &out, 2, None, 0);
+    assert!(engine.add_download(bad_url, None).is_err());
+    assert!(engine.list_downloads().is_empty());
+    assert!(!out.exists());
+}
