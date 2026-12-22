@@ -128,7 +128,17 @@ jobs:
           if-no-files-found: ignore
 
       - name: Android Lint
-        run: ./gradlew :app:lintDebug --stacktrace
+        run: ./gradlew :app:lintDebug --stacktrace 2>&1 | tee gradle-lint.log
+
+      - name: Resumir falha do Lint
+        if: failure()
+        run: |
+          { grep -E 'Error:|error:' app/build/reports/lint-results-debug.txt 2>/dev/null || true
+            grep -E '^e: |FAILED|Lint found' gradle-lint.log || true
+          } | head -n 60 \
+            | while IFS= read -r linha; do
+                echo "::error::${linha//%/%25}"
+              done
 
       - name: Publicar relatório do Lint
         if: always()
@@ -136,13 +146,23 @@ jobs:
         with:
           name: lint-report
           path: |
+            gradle-lint.log
             app/build/reports/lint-results-debug.txt
             app/build/reports/lint-results-debug.xml
             app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
 
       - name: Compilar APK de debug (universal)
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: ./gradlew :app:assembleDebug --stacktrace 2>&1 | tee gradle-assemble.log
+
+      - name: Resumir falha da compilacao do APK
+        if: failure()
+        run: |
+          grep -E '^e: |FAILED|error:' gradle-assemble.log \
+            | head -n 60 \
+            | while IFS= read -r linha; do
+                echo "::error::${linha//%/%25}"
+              done
 
       - name: Publicar APK como artefato
         uses: actions/upload-artifact@v4
