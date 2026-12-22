@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.headersToText
 import kotlinx.coroutines.launch
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
@@ -61,19 +62,29 @@ fun NewDownloadSheet(
     vm: FluxViewModel,
     settings: com.deividpapps.fluxdl.data.AppSettings,
     initialUrl: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialFileName: String? = null,
+    initialHeaders: Map<String, String> = emptyMap()
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
-    var fileName by remember(initialUrl) { mutableStateOf(fileNameFromUrl(initialUrl)) }
-    var nameEdited by remember { mutableStateOf(false) }
+    var url by remember(initialUrl, initialFileName) { mutableStateOf(initialUrl) }
+    var fileName by remember(initialUrl, initialFileName) {
+        mutableStateOf(
+            initialFileName?.takeIf { it.isNotBlank() } ?: fileNameFromUrl(initialUrl)
+        )
+    }
+    var nameEdited by remember(initialUrl, initialFileName) {
+        mutableStateOf(!initialFileName.isNullOrBlank())
+    }
     var connections by remember { mutableFloatStateOf(settings.defaultConnections.toFloat()) }
     var priority by remember { mutableIntStateOf(0) }
     var schedule by remember { mutableStateOf(ScheduleOption.NOW) }
     var sha by remember { mutableStateOf("") }
-    var headersText by remember { mutableStateOf("") }
+    var headersText by remember(initialUrl, initialFileName, initialHeaders) {
+        mutableStateOf(headersToText(initialHeaders))
+    }
     var probing by remember { mutableStateOf(false) }
     var probeInfo by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -106,7 +117,10 @@ fun NewDownloadSheet(
         for (line in headersText.lineSequence()) {
             val idx = line.indexOf(':')
             if (idx > 0) {
-                out[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+                val key = line.substring(0, idx).trim()
+                if (key.isNotEmpty()) {
+                    out[key] = line.substring(idx + 1).trim()
+                }
             }
         }
         return out

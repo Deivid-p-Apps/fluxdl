@@ -10,8 +10,12 @@ import com.deividpapps.fluxdl.data.DownloadFilter
 import com.deividpapps.fluxdl.data.DownloadRepository
 import com.deividpapps.fluxdl.data.SettingsStore
 import com.deividpapps.fluxdl.data.SortMode
+import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.applyFilters
+import com.deividpapps.fluxdl.data.decodeBrowserHistory
+import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.toUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -170,6 +174,32 @@ class FluxViewModel(
                 pinnedIds = if (id in s.pinnedIds) s.pinnedIds - id else s.pinnedIds + id
             )
         }
+    }
+
+    /** Registra visita no histórico do navegador (máx. 50, deduplicado por URL). */
+    fun recordBrowserHistory(url: String, title: String) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) return
+        store.update { s ->
+            val entry = BrowserHistoryEntry(
+                url = cleanUrl,
+                title = title.trim().ifBlank { cleanUrl },
+                visitedAtMs = System.currentTimeMillis()
+            )
+            s.copy(
+                browserHistory = encodeBrowserHistory(
+                    addBrowserHistoryEntry(decodeBrowserHistory(s.browserHistory), entry)
+                )
+            )
+        }
+    }
+
+    fun clearBrowserHistory() {
+        store.update { it.copy(browserHistory = "") }
+    }
+
+    fun setBrowserDesktopMode(enabled: Boolean) {
+        store.update { it.copy(browserDesktopMode = enabled) }
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {

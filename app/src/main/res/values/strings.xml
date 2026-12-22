@@ -153,4 +153,24 @@
     <string name="engine_unavailable">Motor Rust indisponível</string>
     <string name="engine_unavailable_desc">A biblioteca nativa (libfluxdl_core.so) não carregou neste aparelho. Reinstale o APK gerado pelo GitHub Actions (universal) e tente novamente.</string>
     <string name="retry_downloads">Baixar arquivo</string>
+
+    <string name="browser">Navegador</string>
+    <string name="browser_address_hint">Digite um endereço ou uma busca</string>
+    <string name="browser_back">Voltar</string>
+    <string name="browser_forward">Avançar</string>
+    <string name="browser_reload">Recarregar</string>
+    <string name="browser_menu">Menu do navegador</string>
+    <string name="browser_download_page">Baixar esta página ou arquivo</string>
+    <string name="browser_found_links">Links encontrados</string>
+    <string name="browser_found_count">%1$d link(s) encontrado(s)</string>
+    <string name="browser_no_links">Nenhum link de mídia ou arquivo detectado nesta página ainda. Navegue um pouco e tente de novo.</string>
+    <string name="browser_download_action">Baixar</string>
+    <string name="browser_history">Histórico</string>
+    <string name="browser_history_empty">Nenhuma página visitada ainda.</string>
+    <string name="browser_clear_history">Limpar histórico</string>
+    <string name="browser_desktop_mode">Modo desktop</string>
+    <string name="browser_ssl_error">Conexão insegura: certificado inválido. O carregamento foi cancelado.</string>
+    <string name="browser_load_error">Não foi possível carregar a página. Verifique sua conexão e tente de novo.</string>
+    <string name="browser_invalid_address">Digite um endereço válido ou um termo de busca.</string>
+    <string name="browser_http_error">A página retornou um erro HTTP.</string>
 </resources>

@@ -19,7 +19,11 @@ data class AppSettings(
     val autoResume: Boolean = true,
     val pinnedIds: Set<String> = emptySet(),
     /** Árvore SAF escolhida pelo usuário ("" = Downloads padrão). */
-    val safTreeUri: String = ""
+    val safTreeUri: String = "",
+    /** Navegador interno: true = User-Agent desktop. */
+    val browserDesktopMode: Boolean = false,
+    /** Histórico do navegador codificado (ver BrowserUtils); "" = vazio. */
+    val browserHistory: String = ""
 )
 
 /** Preferências simples em SharedPreferences (sem dependência extra). */
@@ -43,7 +47,9 @@ class SettingsStore(context: Context) {
         proxy = prefs.getString("proxy", "") ?: "",
         autoResume = prefs.getBoolean("autoResume", true),
         pinnedIds = prefs.getStringSet("pinnedIds", emptySet())?.toSet() ?: emptySet(),
-        safTreeUri = prefs.getString("safTreeUri", "") ?: ""
+        safTreeUri = prefs.getString("safTreeUri", "") ?: "",
+        browserDesktopMode = prefs.getBoolean("browserDesktopMode", false),
+        browserHistory = prefs.getString("browserHistory", "") ?: ""
     )
 
     fun update(transform: (AppSettings) -> AppSettings) {
@@ -61,6 +67,8 @@ class SettingsStore(context: Context) {
             .putBoolean("autoResume", next.autoResume)
             .putStringSet("pinnedIds", next.pinnedIds)
             .putString("safTreeUri", next.safTreeUri)
+            .putBoolean("browserDesktopMode", next.browserDesktopMode)
+            .putString("browserHistory", next.browserHistory)
             .apply()
     }
 }

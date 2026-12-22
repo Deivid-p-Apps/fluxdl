@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DrawerValue
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -67,6 +69,7 @@ import kotlinx.coroutines.launch
 
 sealed interface Screen {
     data object Home : Screen
+    data object Browser : Screen
     data object Settings : Screen
     data class Details(val id: String) : Screen
 }
@@ -116,6 +119,7 @@ fun FluxAppRoute(
         }
 
         var screen by remember { mutableStateOf<Screen>(Screen.Home) }
+        var browserTitle by remember { mutableStateOf("") }
         var showNew by remember { mutableStateOf(false) }
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -183,6 +187,11 @@ fun FluxAppRoute(
                             screen = Screen.Home
                             scope.launch { drawerState.close() }
                         },
+                        onBrowser = {
+                            browserTitle = ""
+                            screen = Screen.Browser
+                            scope.launch { drawerState.close() }
+                        },
                         onOpenDetails = { id ->
                             screen = Screen.Details(id)
                             scope.launch { drawerState.close() }
@@ -207,8 +216,41 @@ fun FluxAppRoute(
                                 }
                             },
                             actions = {
+                                IconButton(
+                                    onClick = {
+                                        browserTitle = ""
+                                        screen = Screen.Browser
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Language,
+                                        contentDescription = stringResource(R.string.browser)
+                                    )
+                                }
                                 IconButton(onClick = { screen = Screen.Settings }) {
                                     Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings))
+                                }
+                            }
+                        )
+                        is Screen.Browser -> TopAppBar(
+                            title = {
+                                val shown = if (browserTitle.isBlank()) {
+                                    stringResource(R.string.browser)
+                                } else {
+                                    browserTitle
+                                }
+                                Text(
+                                    text = shown,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            navigationIcon = {
+                                IconButton(onClick = { screen = Screen.Home }) {
+                                    Icon(
+                                        Icons.Filled.ArrowBack,
+                                        contentDescription = stringResource(R.string.home)
+                                    )
                                 }
                             }
                         )
@@ -251,6 +293,11 @@ fun FluxAppRoute(
                             onNewDownload = { showNew = true },
                             onOpenFile = { openDownloadFile(it) }
                         )
+                        is Screen.Browser -> BrowserScreen(
+                            vm = vm,
+                            settings = state.settings,
+                            onPageTitleChange = { browserTitle = it }
+                        )
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,
@@ -285,6 +332,7 @@ fun FluxAppRoute(
 private fun DrawerContent(
     state: FluxUiState,
     onHome: () -> Unit,
+    onBrowser: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
     onOpenDetails: (String) -> Unit,
     onSettings: () -> Unit
@@ -310,6 +358,12 @@ private fun DrawerContent(
             icon = { Icon(Icons.Filled.Home, null) },
             selected = state.category == null,
             onClick = onHome
+        )
+        NavigationDrawerItem(
+            label = { Text(stringResource(R.string.browser)) },
+            icon = { Icon(Icons.Filled.Language, null) },
+            selected = false,
+            onClick = onBrowser
         )
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.settings)) },
