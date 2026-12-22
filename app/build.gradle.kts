@@ -57,12 +57,8 @@ android {
         )
     }
 
-    // Bindings Kotlin gerados pelo UniFFI (passo do CI, a partir da .so Rust).
-    sourceSets {
-        getByName("main") {
-            java.srcDir(layout.buildDirectory.dir("generated/uniffi/kotlin").get().asFile)
-        }
-    }
+    // Os bindings Kotlin do UniFFI são gerados pelo CI em src/main/java
+    // (a partir da .so Rust) antes do Gradle — ver build-apk.yml.
 }
 
 dependencies {

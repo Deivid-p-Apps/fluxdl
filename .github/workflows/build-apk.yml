@@ -78,8 +78,8 @@ jobs:
           cargo run --bin uniffi-bindgen -- generate \
             --library target/aarch64-linux-android/release/libfluxdl_core.so \
             --language kotlin \
-            --out-dir ../../app/build/generated/uniffi/kotlin
-          ls -lh ../../app/build/generated/uniffi/kotlin/
+            --out-dir ../../app/src/main/java
+          ls -lh ../../app/src/main/java/
 
       - name: Cache Gradle
         uses: actions/cache@v4
