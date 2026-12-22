@@ -101,6 +101,11 @@ jobs:
       - name: Testes unitários Kotlin
         run: |
           chmod +x gradlew
+          # clean primeiro: sem isto o cache restaurado mascara erro de
+          # compilacao (testes/Lint "passam" com classes velhas e so o
+          # assemble apos clean recompila de verdade - runs 26-33).
+          ./gradlew :app:clean
+          set -o pipefail
           ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee gradle-test.log
 
       # Sem isto, uma falha aqui só aparece como "exit code 1" para quem
@@ -128,7 +133,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Android Lint
-        run: ./gradlew :app:lintDebug --stacktrace 2>&1 | tee gradle-lint.log
+        run: |
+          set -o pipefail
+          ./gradlew :app:lintDebug --stacktrace 2>&1 | tee gradle-lint.log
 
       - name: Resumir falha do Lint
         if: failure()
@@ -159,7 +166,7 @@ jobs:
       # garantida e o clean pode apagar o APK depois de empacotar (run 30).
       - name: Compilar APK de debug (universal)
         run: |
-          ./gradlew :app:clean
+          set -o pipefail
           ./gradlew :app:assembleDebug --no-build-cache --no-configuration-cache --stacktrace 2>&1 | tee gradle-assemble.log
           echo "assemble exit ok; outputs:"; ls -R app/build/outputs 2>/dev/null | head -n 40 || echo SEM_OUTPUTS
 
@@ -179,7 +186,7 @@ jobs:
             echo "::error::assembleDebug terminou sem APK em app/build/outputs/apk/debug/"
             echo "::error::DIAG1 build=$(ls app/build 2>/dev/null | tr '\n' ',')"
             echo "::error::DIAG2 apks=$(find . -name '*.apk' -not -path './rust/*' 2>/dev/null | head -n 3 | tr '\n' ',')"
-            grep -E 'BUILD|Task :app:package|Exception|Caused by|FAILED' gradle-assemble.log \
+            grep -E '^e: |BUILD|Task :app:package|Exception|Caused by|FAILED' gradle-assemble.log \
               | head -n 12 | cut -c1-180 \
               | while IFS= read -r linha; do echo "::error::DIAG3 ${linha//%/%25}"; done
             exit 1
