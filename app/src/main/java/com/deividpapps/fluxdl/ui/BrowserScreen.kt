@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -50,6 +51,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
@@ -64,11 +66,13 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -88,12 +92,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -124,7 +131,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.AppSettings
+import com.deividpapps.fluxdl.data.BROWSER_MAX_TABS
+import com.deividpapps.fluxdl.data.BROWSER_USER_NAV_CHAIN_MS
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
+import com.deividpapps.fluxdl.data.BrowserTabState
+import com.deividpapps.fluxdl.data.BrowserTabsState
+import com.deividpapps.fluxdl.data.DetectedVideo
+import com.deividpapps.fluxdl.data.addDetectedVideo
+import com.deividpapps.fluxdl.data.addDetectedVideos
+import com.deividpapps.fluxdl.data.browserSuggestions
+import com.deividpapps.fluxdl.data.classifyDetectedMedia
+import com.deividpapps.fluxdl.data.closeBrowserTab
+import com.deividpapps.fluxdl.data.decodeBrowserTabs
+import com.deividpapps.fluxdl.data.detectedMediaFormat
+import com.deividpapps.fluxdl.data.encodeBrowserTabs
+import com.deividpapps.fluxdl.data.extractDomVideos
+import com.deividpapps.fluxdl.data.openBrowserTab
+import com.deividpapps.fluxdl.data.rememberClosedTabId
+import com.deividpapps.fluxdl.data.selectBrowserTab
+import com.deividpapps.fluxdl.data.showHomeAfterPageStarted
+import com.deividpapps.fluxdl.data.updateBrowserTab
 import com.deividpapps.fluxdl.data.BrowserNavigationDecision
 import com.deividpapps.fluxdl.data.DOM_SNIFF_SCRIPT
 import com.deividpapps.fluxdl.data.SniffedLink
@@ -138,7 +164,6 @@ import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.extractDomCandidates
 import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.formatAddressForDisplay
-import com.deividpapps.fluxdl.data.historySuggestions
 import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.isAdOrTrackerHost
 import com.deividpapps.fluxdl.data.isDownloadableUrl
@@ -158,20 +183,37 @@ private data class PendingBrowserDownload(
     val url: String,
     val fileName: String,
     val headers: Map<String, String>,
-    val fileNameFromDisposition: Boolean = false
+    val fileNameFromDisposition: Boolean = false,
+    val tabId: String = ""
 )
 
+/** App externo aguardando confirmação, dono = guia que pediu. */
+private data class PendingExternal(val uri: Uri, val tabId: String)
+
+/** Teto de WebViews vivas: além disso a guia antiga é descartada e recarrega ao voltar. */
+private const val BROWSER_MAX_LIVE_WEBVIEWS = 4
+
 /** Troca de site aguardando confirmação (redirect/popup sem clique claro). */
-private data class PendingCrossHost(val url: String, val host: String)
+private data class PendingCrossHost(val url: String, val host: String, val tabId: String, val openInNewTab: Boolean = false)
 
 private class FileChooserHolder {
     var callback: ValueCallback<Array<Uri>>? = null
+    var tabId: String? = null
 }
 
 private class WebViewHolder {
     var webView: WebView? = null
     var mobileUserAgent: String = ""
     var desktopUserAgent: String = ""
+    var progress: Int = 0
+    var lastDomScanUrl: String = ""
+    var lastDomScanAtMs: Long = 0L
+    var lastThumbnailAtMs: Long = 0L
+    var lastUsedAtMs: Long = 0L
+    val sniffSeen: MutableSet<String> =
+        Collections.synchronizedSet(HashSet<String>())
+    val videoSeen: MutableSet<String> =
+        Collections.synchronizedSet(HashSet<String>())
 
     // Host da página cacheado junto da URL: shouldInterceptRequest roda por
     // sub-requisição (thread de fundo) e não pode reparsear a URL da página
@@ -187,6 +229,15 @@ private class WebViewHolder {
             pageHost = hostFromUrl(value)
         }
 }
+
+private val BrowserTabsSaver = Saver<BrowserTabsState, String>(
+    save = { encodeBrowserTabs(it) },
+    restore = {
+        decodeBrowserTabs(it) ?: BrowserTabsState(
+            listOf(BrowserTabState(id = "tab-1")), activeId = "tab-1"
+        )
+    }
+)
 
 /**
  * Navegador interno reformulado: chrome único e mínimo (barra de endereço em
@@ -206,13 +257,13 @@ fun BrowserScreen(
     vm: FluxViewModel,
     settings: AppSettings,
     initialUrl: String? = null,
-    onExitToHome: () -> Unit = {}
+    onExitToHome: () -> Unit = {},
+    visible: Boolean = true
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    val webViewHolder = remember { WebViewHolder() }
     val fileChooserHolder = remember { FileChooserHolder() }
 
     val sslErrorMsg = stringResource(R.string.browser_ssl_error)
@@ -224,63 +275,159 @@ fun BrowserScreen(
     val linkCopiedMsg = stringResource(R.string.browser_link_copied)
     val externalFailedMsg = stringResource(R.string.browser_external_failed)
     val addressFieldLabel = stringResource(R.string.browser_address_label)
+    val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
 
     val startUrl = remember(initialUrl) { normalizeBrowserInput(initialUrl.orEmpty()) }
-    var showHome by rememberSaveable { mutableStateOf(startUrl == null) }
-    // Como a home interna foi alcançada: pelo botão Início a partir de uma
-    // página (voltar retorna à página) ou como raiz (voltar sai do
-    // navegador). Sem isso, raiz -> home -> página entrava em loop.
-    var homeReturnsToPage by rememberSaveable { mutableStateOf(false) }
-    // URL atual sobrevive à rotação: a WebView recriada recarrega esta URL
-    // (startUrl do AndroidView já prefere currentUrl).
-    var currentUrl by rememberSaveable { mutableStateOf("") }
-    // WebView só nasce na primeira navegação: abrir o navegador mostra a
-    // home interna no primeiro frame, sem custo de criação da WebView
-    // (nem o flash branco dela) no clique.
-    var webViewCreated by rememberSaveable {
-        mutableStateOf(startUrl != null || isHttpUrl(currentUrl))
+    // Guias restauradas do processo anterior (URL/título/desktop por guia);
+    // WebView de cada uma nasce preguiçosa ao ser exibida. Sem restauração,
+    // uma guia inicial (home interna ou URL de entrada).
+    val initialTabs = remember {
+        val restored = decodeBrowserTabs(settings.browserTabs)
+        val base = restored ?: BrowserTabsState(
+            listOf(
+                BrowserTabState(
+                    id = "tab-1",
+                    url = startUrl.orEmpty(),
+                    showHome = startUrl == null,
+                    webViewCreated = startUrl != null,
+                    desktopMode = settings.browserDesktopMode
+                )
+            ),
+            activeId = "tab-1"
+        )
+        if (startUrl != null && restored != null &&
+            base.tabs.none { it.url == startUrl }
+        ) {
+            val id = "tab-" + System.nanoTime().toString(36)
+            openBrowserTab(
+                base,
+                BrowserTabState(
+                    id = id, url = startUrl, showHome = false,
+                    webViewCreated = true,
+                    desktopMode = settings.browserDesktopMode
+                )
+            ) ?: base
+        } else {
+            base
+        }
     }
-    var pageTitle by remember { mutableStateOf("") }
+    var tabsState by rememberSaveable(stateSaver = BrowserTabsSaver) {
+        mutableStateOf(initialTabs)
+    }
+    val activeTab = tabsState.active
+    // Runtime por guia (WebView, dedupe, progresso): fora do estado
+    // persistível. Só a guia ativa fica anexada; inativas pausadas.
+    val holders = remember { mutableMapOf<String, WebViewHolder>() }
+    // Guias fechadas: callback tardio não recria holder de guia morta.
+    // Com teto (ordem de inserção): sessão longa não acumula id pra sempre.
+    val closedTabIds = remember { linkedSetOf<String>() }
+    val sniffedByTab = remember { mutableStateMapOf<String, List<SniffedLink>>() }
+    val videosByTab = remember { mutableStateMapOf<String, List<DetectedVideo>>() }
+    val thumbnails = remember { mutableStateMapOf<String, Bitmap>() }
+    fun holderFor(tabId: String): WebViewHolder =
+        if (tabId in closedTabIds || tabsState.tabs.none { it.id == tabId }) {
+            // Transitório e descartável: escrita tardia cai no vazio.
+            WebViewHolder()
+        } else {
+            holders.getOrPut(tabId) { WebViewHolder() }
+        }
+    val webViewHolder = holderFor(activeTab.id)
+    val sniffed = sniffedByTab[activeTab.id] ?: emptyList()
+    val detectedVideos = videosByTab[activeTab.id] ?: emptyList()
+
     // Estado sem delegação: onProgressChanged dispara por ponto percentual
     // e ler isso na composição recompunha a tela inteira do navegador.
     val progressState = remember { mutableIntStateOf(0) }
-    var canGoBack by remember { mutableStateOf(false) }
-    var canGoForward by remember { mutableStateOf(false) }
-    var pageError by remember { mutableStateOf<String?>(null) }
-    var sniffed by remember { mutableStateOf<List<SniffedLink>>(emptyList()) }
-    // URLs de sniff já vistas nesta página: dedupe ANTES de postar pra main
-    // (segmentos HLS disparam shouldIntercept/onLoadResource em rajada).
-    val sniffSeen = remember { Collections.synchronizedSet(HashSet<String>()) }
-    var pending by remember { mutableStateOf<PendingBrowserDownload?>(null) }
-    var pendingExternal by remember { mutableStateOf<Uri?>(null) }
-    var pendingCrossHost by remember { mutableStateOf<PendingCrossHost?>(null) }
+    // Pendências em fila POR GUIA: diálogo/folha só aparece com o navegador
+    // visível; oculto, espera (nunca vaza sobre a Home do app) e fechar a
+    // guia dona limpa as dela. Uma guia não sobrescreve a pendência da outra.
+    var pendingDownloads by remember {
+        mutableStateOf<List<PendingBrowserDownload>>(emptyList())
+    }
+    var pendingExternals by remember {
+        mutableStateOf<List<PendingExternal>>(emptyList())
+    }
+    var pendingCrossHosts by remember {
+        mutableStateOf<List<PendingCrossHost>>(emptyList())
+    }
     // Contador atômico: shouldInterceptRequest roda em thread de fundo e
     // bloquear dezenas de recursos não pode postar pra main a cada um. O
     // total agregado é lido quando o menu abre.
     val blockedCounter = remember { AtomicInteger(0) }
-    // Última navegação iniciada pelo usuário (clique/endereço/atalho): a
-    // cadeia de redirects logo em seguida (file host -> CDN, SSO) é legítima.
-    var lastUserNavAtMs by remember { mutableStateOf(0L) }
     var addressField by remember {
-        // Após rotação, currentUrl restaurado manda no texto inicial.
         mutableStateOf(
-            TextFieldValue(formatAddressForDisplay(currentUrl.ifBlank { startUrl.orEmpty() }))
+            TextFieldValue(formatAddressForDisplay(activeTab.url))
         )
     }
     var isAddressFocused by remember { mutableStateOf(false) }
     var clipboardText by remember { mutableStateOf<String?>(null) }
     var showLinks by remember { mutableStateOf(false) }
+    var showVideos by remember { mutableStateOf(false) }
+    var showTabs by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
-    var rendererGone by remember { mutableStateOf(false) }
-    var webViewGeneration by remember { mutableIntStateOf(0) }
-    var lastDomScanUrl by remember { mutableStateOf("") }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
     }
     val isLoading by remember { derivedStateOf { progressState.intValue in 1..99 } }
-    val hasPage = isHttpUrl(currentUrl)
+    val hasPage = activeTab.hasPage
+    val currentUrl = activeTab.url
+    val showHome = activeTab.showHome
+
+    // Persiste guias (só escreve se a codificação mudou: URL/título/ativa).
+    LaunchedEffect(tabsState) {
+        vm.saveBrowserTabs(encodeBrowserTabs(tabsState))
+    }
+
+    fun updateTab(tabId: String, transform: (BrowserTabState) -> BrowserTabState) {
+        tabsState = updateBrowserTab(tabsState, tabId, transform)
+    }
+
+    fun updateActive(transform: (BrowserTabState) -> BrowserTabState) {
+        updateTab(activeTab.id, transform)
+    }
+
+    fun tabById(tabId: String): BrowserTabState? =
+        tabsState.tabs.firstOrNull { it.id == tabId }
+
+    fun isTabAlive(tabId: String): Boolean =
+        tabId !in closedTabIds && tabById(tabId) != null
+
+    fun enqueueDownload(download: PendingBrowserDownload) {
+        if (!isTabAlive(download.tabId)) return
+        if (pendingDownloads.any {
+                it.tabId == download.tabId && it.url == download.url
+            }
+        ) {
+            return
+        }
+        pendingDownloads = pendingDownloads + download
+    }
+
+    fun enqueueExternal(uri: Uri, tabId: String) {
+        if (!isTabAlive(tabId)) return
+        if (pendingExternals.any { it.tabId == tabId && it.uri == uri }) return
+        pendingExternals = pendingExternals + PendingExternal(uri, tabId)
+    }
+
+    fun enqueueCrossHost(pending: PendingCrossHost) {
+        if (!isTabAlive(pending.tabId)) return
+        if (pendingCrossHosts.any {
+                it.tabId == pending.tabId && it.url == pending.url
+            }
+        ) {
+            return
+        }
+        pendingCrossHosts = pendingCrossHosts + pending
+    }
+
+    /** Fecha pendências da guia (fechamento da dona limpa tudo dela). */
+    fun dropPendingsOf(tabId: String) {
+        pendingDownloads = pendingDownloads.filterNot { it.tabId == tabId }
+        pendingExternals = pendingExternals.filterNot { it.tabId == tabId }
+        pendingCrossHosts = pendingCrossHosts.filterNot { it.tabId == tabId }
+    }
 
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -309,41 +456,293 @@ fun BrowserScreen(
 
     fun syncAddressDisplay() {
         if (!isAddressFocused) {
-            addressField = TextFieldValue(formatAddressForDisplay(currentUrl))
+            addressField = TextFieldValue(formatAddressForDisplay(activeTab.url))
         }
     }
 
-    fun navigateTo(raw: String) {
+    fun syncAddressFor(tab: BrowserTabState) {
+        addressField = TextFieldValue(formatAddressForDisplay(tab.url))
+        progressState.intValue = holderFor(tab.id).progress
+    }
+
+    /** Recicla depois da recomposição: bitmap em tela nunca é reciclado no ato. */
+    fun recycleLater(bitmap: Bitmap?) {
+        if (bitmap == null || bitmap.isRecycled) return
+        mainHandler.postDelayed({
+            try {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            } catch (_: Exception) {
+            }
+        }, 600L)
+    }
+
+    /**
+     * Miniatura real só da guia ATIVA, visível, com página exibida e WebView
+     * anexada — capturar inativa/desanexada substituía miniatura boa por
+     * imagem vazia. Freio de 1s (onPageFinished + transições chamam muito)
+     * e reuso do bitmap quando o tamanho não muda.
+     */
+    fun captureThumbnail(tabId: String, force: Boolean = false) {
+        if (!visible || tabId != activeTab.id || activeTab.showHome) return
+        val holder = holders[tabId] ?: return
+        val webView = holder.webView ?: return
+        if (webView.parent == null) return
+        if (webView.width <= 0 || webView.height <= 0) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - holder.lastThumbnailAtMs < 1_000L) return
+        holder.lastThumbnailAtMs = now
+        try {
+            val targetW = 270
+            val targetH = (270f * webView.height / webView.width).toInt()
+                .coerceIn(120, 480)
+            val old = thumbnails[tabId]
+            val bitmap = if (old != null && !old.isRecycled &&
+                old.width == targetW && old.height == targetH
+            ) {
+                old
+            } else {
+                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            }
+            val canvas = Canvas(bitmap)
+            canvas.scale(targetW.toFloat() / webView.width, targetH.toFloat() / webView.height)
+            webView.draw(canvas)
+            if (bitmap !== old) {
+                thumbnails[tabId] = bitmap
+                recycleLater(old)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun pauseTab(tabId: String) {
+        try {
+            holders[tabId]?.webView?.onPause()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Retoma só com a página REALMENTE exibida: navegador visível, guia
+     * ativa e sem a home interna cobrindo — senão vídeo/áudio volta a tocar
+     * escondido atrás da home ou da Home do app.
+     */
+    fun resumeTab(tabId: String) {
+        if (!visible || tabId != tabsState.activeId) return
+        val tab = tabById(tabId) ?: return
+        if (tab.showHome || !tab.hasPage) return
+        holders[tabId]?.lastUsedAtMs = SystemClock.elapsedRealtime()
+        try {
+            holders[tabId]?.webView?.onResume()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun destroyTabWebView(tabId: String) {
+        val holder = holders.remove(tabId) ?: return
+        val webView = holder.webView
+        holder.webView = null
+        holder.pageUrl = ""
+        if (webView != null) {
+            try {
+                webView.stopLoading()
+                webView.setDownloadListener(null)
+                webView.webViewClient = WebViewClient()
+                webView.loadUrl("about:blank")
+                webView.clearHistory()
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Descarta a WebView de guia inativa antiga (memória): a guia continua
+     * na grade com URL/título/miniatura e recarrega ao ser selecionada.
+     */
+    fun evictTabWebView(tabId: String) {
+        val holder = holders[tabId] ?: return
+        val webView = holder.webView ?: return
+        holder.webView = null
+        // Sem WebView, a URL da página não vale mais como referer/host de
+        // decisão: limpa (o setter zera pageHost junto). Ao voltar, a
+        // factory recarrega a URL da guia e onPageStarted repovoa.
+        holder.pageUrl = ""
+        holder.lastDomScanUrl = ""
+        updateTab(tabId) { it.copy(webViewCreated = false, canGoBack = false, canGoForward = false) }
+        try {
+            webView.stopLoading()
+            webView.setDownloadListener(null)
+            webView.webViewClient = WebViewClient()
+            webView.loadUrl("about:blank")
+            webView.clearHistory()
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.removeAllViews()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** No máximo [BROWSER_MAX_LIVE_WEBVIEWS] WebViews vivas; ativa nunca sai. */
+    fun enforceLiveWebViewLimit() {
+        val live = holders.entries
+            .filter { it.value.webView != null && it.key != tabsState.activeId }
+            .sortedBy { it.value.lastUsedAtMs }
+        var excess = live.size + 1 - BROWSER_MAX_LIVE_WEBVIEWS
+        for ((tabId, _) in live) {
+            if (excess <= 0) break
+            evictTabWebView(tabId)
+            excess--
+        }
+    }
+
+    fun selectTab(tabId: String) {
+        if (tabId == activeTab.id) {
+            showTabs = false
+            return
+        }
+        val target = tabById(tabId) ?: return
+        captureThumbnail(activeTab.id, force = true)
+        pauseTab(activeTab.id)
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        tabsState = selectBrowserTab(tabsState, tabId)
+        // Guia restaurada/inativa: WebView nasce ao ser exibida com a URL.
+        if (!target.showHome && target.hasPage && !target.webViewCreated) {
+            updateTab(tabId) { it.copy(webViewCreated = true) }
+        }
+        syncAddressFor(target)
+        holderFor(tabId).lastUsedAtMs = SystemClock.elapsedRealtime()
+        resumeTab(tabId)
+        enforceLiveWebViewLimit()
+        showTabs = false
+    }
+
+    fun navigateTo(raw: String, tabId: String = activeTab.id) {
         val normalized = normalizeBrowserInput(raw)
         if (normalized == null) {
             toast(invalidAddressMsg)
             return
         }
-        pageError = null
-        showHome = false
-        homeReturnsToPage = false
-        lastUserNavAtMs = SystemClock.elapsedRealtime()
+        val tab = tabById(tabId) ?: return
+        if (!isTabAlive(tabId)) return
         focusManager.clearFocus()
         keyboardController?.hide()
-        addressField = TextFieldValue(formatAddressForDisplay(normalized))
-        if (rendererGone) {
-            currentUrl = normalized
-            rendererGone = false
-            webViewCreated = true
-            webViewGeneration++
-        } else if (webViewHolder.webView != null) {
-            webViewHolder.webView?.loadUrl(normalized)
-        } else {
-            // Primeira navegação: a factory nasce já com esta URL.
-            currentUrl = normalized
-            webViewCreated = true
+        if (tabId == activeTab.id) {
+            addressField = TextFieldValue(formatAddressForDisplay(normalized))
+        }
+        val holder = holderFor(tabId)
+        holder.lastUsedAtMs = SystemClock.elapsedRealtime()
+        when {
+            tab.rendererGone -> updateTab(tabId) {
+                it.copy(
+                    url = normalized, showHome = false, homeReturnsToPage = false,
+                    error = null, rendererGone = false, webViewCreated = true,
+                    generation = it.generation + 1,
+                    lastUserNavAtMs = SystemClock.elapsedRealtime()
+                )
+            }
+            holder.webView != null -> {
+                updateTab(tabId) {
+                    it.copy(
+                        showHome = false, homeReturnsToPage = false, error = null,
+                        lastUserNavAtMs = SystemClock.elapsedRealtime()
+                    )
+                }
+                holder.webView?.loadUrl(normalized)
+            }
+            else -> updateTab(tabId) {
+                // Primeira navegação: a factory nasce já com esta URL.
+                it.copy(
+                    url = normalized, showHome = false, homeReturnsToPage = false,
+                    error = null, webViewCreated = true,
+                    lastUserNavAtMs = SystemClock.elapsedRealtime()
+                )
+            }
+        }
+        // Depois do estado (showHome=false): resumeTab exige página exibida.
+        if (tabId == tabsState.activeId) resumeTab(tabId)
+    }
+
+    fun newTab(url: String? = null, refuseAtLimit: Boolean = false) {
+        val id = "tab-" + System.nanoTime().toString(36)
+        val tab = BrowserTabState(
+            id = id,
+            url = url.orEmpty(),
+            showHome = url == null,
+            webViewCreated = url != null,
+            desktopMode = activeTab.desktopMode
+        )
+        val next = openBrowserTab(tabsState, tab)
+        if (next == null) {
+            // Popup no limite é recusado com aviso: nunca sequestra a guia
+            // que o usuário está lendo.
+            toast(tabsLimitMsg)
+            if (url != null && !refuseAtLimit) navigateTo(url)
+            return
+        }
+        captureThumbnail(activeTab.id, force = true)
+        pauseTab(activeTab.id)
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        tabsState = next
+        syncAddressFor(tab)
+        holderFor(tab.id).lastUsedAtMs = SystemClock.elapsedRealtime()
+        enforceLiveWebViewLimit()
+        showTabs = false
+        showMenu = false
+    }
+
+    fun deliverFileChooser(uris: Array<Uri>?) {
+        val callback = fileChooserHolder.callback
+        fileChooserHolder.callback = null
+        fileChooserHolder.tabId = null
+        try {
+            callback?.onReceiveValue(uris)
+        } catch (_: Exception) {
         }
     }
 
-    fun buildHeadersFor(url: String, referer: String? = currentUrl): Map<String, String> {
+    fun closeTab(tabId: String) {
+        if (tabById(tabId) == null) return
+        val wasActive = tabId == activeTab.id
+        // Marca morta ANTES de destruir: callback tardio não recria holder,
+        // não enfileira pendência e não repovoa sniff/vídeos da guia.
+        rememberClosedTabId(closedTabIds, tabId)
+        dropPendingsOf(tabId)
+        if (fileChooserHolder.tabId == tabId) {
+            deliverFileChooser(null)
+        }
+        destroyTabWebView(tabId)
+        sniffedByTab.remove(tabId)
+        videosByTab.remove(tabId)
+        recycleLater(thumbnails.remove(tabId))
+        val fresh = BrowserTabState(
+            id = "tab-" + System.nanoTime().toString(36),
+            desktopMode = activeTab.desktopMode
+        )
+        tabsState = closeBrowserTab(tabsState, tabId, fresh)
+        if (wasActive) {
+            val target = tabsState.active
+            if (!target.showHome && target.hasPage && !target.webViewCreated) {
+                updateTab(target.id) { it.copy(webViewCreated = true) }
+            }
+            syncAddressFor(target)
+            holderFor(target.id).lastUsedAtMs = SystemClock.elapsedRealtime()
+            resumeTab(target.id)
+        }
+        enforceLiveWebViewLimit()
+    }
+
+    fun buildHeadersFor(
+        url: String,
+        referer: String? = currentUrl,
+        tabId: String = activeTab.id
+    ): Map<String, String> {
         val ref = referer?.takeIf { it.isNotBlank() && it != url }
         return buildBrowserHeaders(
-            userAgent = webViewHolder.webView?.settings?.userAgentString,
+            userAgent = holderFor(tabId).webView?.settings?.userAgentString,
             cookie = try {
                 CookieManager.getInstance().getCookie(url)
             } catch (_: Exception) {
@@ -353,18 +752,89 @@ fun BrowserScreen(
         )
     }
 
-    fun scanDom(view: WebView?) {
+    /** Vídeo detectado entra na lista da guia; anúncio/popunder nunca. */
+    fun offerDetectedVideo(tabId: String, video: DetectedVideo) {
+        if (!isTabAlive(tabId)) return
+        if (isKnownPopunderUrl(video.url)) return
+        if (isAdOrTrackerHost(video.url, AdBlockFilterStore.snapshot())) {
+            countBlocked()
+            return
+        }
+        val holder = holderFor(tabId)
+        val key = video.url.substringBefore('#')
+        val enriching = video.posterUrl != null || video.title.isNotBlank() ||
+            video.durationSeconds != null
+        if (!holder.videoSeen.add(key) && !enriching) return
+        mainHandler.post {
+            if (!isTabAlive(tabId)) return@post
+            val pageUrl = holder.pageUrl
+            if (video.pageUrl.isBlank() || video.pageUrl == pageUrl) {
+                videosByTab[tabId] = addDetectedVideo(
+                    videosByTab[tabId] ?: emptyList(), video
+                )
+            }
+        }
+    }
+
+    fun offerMediaCandidate(
+        tabId: String,
+        url: String,
+        pageUrl: String,
+        mimeType: String? = null,
+        sizeBytes: Long? = null
+    ) {
+        val kind = classifyDetectedMedia(url, mimeType) ?: return
+        offerDetectedVideo(
+            tabId,
+            DetectedVideo(
+                url = url, pageUrl = pageUrl, kind = kind,
+                format = detectedMediaFormat(url, kind), sizeBytes = sizeBytes
+            )
+        )
+    }
+
+    /**
+     * Scan do DOM. Normal: uma vez por URL. Forçado (abrir folha/badge de
+     * vídeos): reescaneia a mesma página — vídeo que só aparece depois do
+     * play é o caso 1DM — com freio de 1,5s contra martelada.
+     */
+    fun scanDom(tabId: String, view: WebView?, force: Boolean = false) {
         val wv = view ?: return
-        val pageUrl = webViewHolder.pageUrl
-        if (pageUrl.isBlank() || pageUrl == lastDomScanUrl) return
-        lastDomScanUrl = pageUrl
+        if (!isTabAlive(tabId)) return
+        val holder = holders[tabId] ?: return
+        val pageUrl = holder.pageUrl
+        if (pageUrl.isBlank()) return
+        val now = SystemClock.elapsedRealtime()
+        if (force) {
+            if (now - holder.lastDomScanAtMs < 1_500L) return
+        } else if (pageUrl == holder.lastDomScanUrl) {
+            return
+        }
+        holder.lastDomScanUrl = pageUrl
+        holder.lastDomScanAtMs = now
         try {
             wv.evaluateJavascript(DOM_SNIFF_SCRIPT) { raw ->
-                if (pageUrl == webViewHolder.pageUrl) {
-                    val urls = extractDomCandidates(raw.orEmpty(), pageUrl)
+                if (isTabAlive(tabId) && pageUrl == holder.pageUrl) {
+                    val json = raw.orEmpty()
+                    val urls = extractDomCandidates(json, pageUrl)
                     if (urls.isNotEmpty()) {
-                        sniffed = addSniffCandidates(sniffed, urls, pageUrl)
-                        sniffSeen.addAll(urls)
+                        sniffedByTab[tabId] = addSniffCandidates(
+                            sniffedByTab[tabId] ?: emptyList(), urls, pageUrl
+                        )
+                        holder.sniffSeen.addAll(urls)
+                    }
+                    val domVideos = extractDomVideos(json, pageUrl)
+                        .filterNot { isKnownPopunderUrl(it.url) }
+                        .filterNot {
+                            isAdOrTrackerHost(it.url, AdBlockFilterStore.snapshot())
+                        }
+                    if (domVideos.isNotEmpty()) {
+                        domVideos.forEach {
+                            holder.videoSeen.add(it.url.substringBefore('#'))
+                        }
+                        videosByTab[tabId] = addDetectedVideos(
+                            videosByTab[tabId] ?: emptyList(), domVideos
+                        )
                     }
                 }
             }
@@ -372,36 +842,60 @@ fun BrowserScreen(
         }
     }
 
-    fun onDownloadRequested(url: String, userAgent: String?, contentDisposition: String?) {
+    /** Abrir vídeos reescaneia o DOM (detecção tardia pós-play). */
+    fun openVideos() {
+        showVideos = true
+        scanDom(activeTab.id, webViewHolder.webView, force = true)
+    }
+
+    fun onDownloadRequested(
+        tabId: String,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String? = null,
+        contentLength: Long = -1L
+    ) {
+        if (!isTabAlive(tabId)) return
         if (!isHttpUrl(url)) {
             toast(blobUnsupportedMsg)
             return
         }
+        // Download de vídeo também aparece na lista de vídeos da página.
+        offerMediaCandidate(
+            tabId, url, holderFor(tabId).pageUrl, mimeType,
+            contentLength.takeIf { it > 0 }
+        )
         val dispositionName = fileNameFromContentDisposition(contentDisposition)
-        pending = PendingBrowserDownload(
+        enqueueDownload(PendingBrowserDownload(
             url = url,
             fileName = dispositionName ?: deriveDownloadFileName(url, contentDisposition),
             headers = buildBrowserHeaders(
-                userAgent = userAgent ?: webViewHolder.webView?.settings?.userAgentString,
+                userAgent = userAgent ?: holderFor(tabId).webView?.settings?.userAgentString,
                 cookie = try {
                     CookieManager.getInstance().getCookie(url)
                 } catch (_: Exception) {
                     null
                 },
-                referer = currentUrl.takeIf { it.isNotBlank() && it != url }
+                referer = holderFor(tabId).pageUrl
+                    .takeIf { it.isNotBlank() && it != url }
             ),
-            fileNameFromDisposition = dispositionName != null
-        )
+            fileNameFromDisposition = dispositionName != null,
+            tabId = tabId
+        ))
     }
 
     fun downloadCurrentUrl() {
         val url = currentUrl
         when {
             !isHttpUrl(url) -> showLinks = true
-            else -> pending = PendingBrowserDownload(
-                url = url,
-                fileName = deriveDownloadFileName(url, null),
-                headers = buildHeadersFor(url)
+            else -> enqueueDownload(
+                PendingBrowserDownload(
+                    url = url,
+                    fileName = deriveDownloadFileName(url, null),
+                    headers = buildHeadersFor(url),
+                    tabId = activeTab.id
+                )
             )
         }
     }
@@ -413,17 +907,21 @@ fun BrowserScreen(
      * externo nunca abre sozinho; iframe nunca dispara diálogo.
      */
     fun handleNavigation(
+        tabId: String,
         uri: Uri,
         isForMainFrame: Boolean,
         hasGesture: Boolean,
         isRedirect: Boolean
     ): Boolean {
         val url = uri.toString()
-        val inUserChain = lastUserNavAtMs > 0L &&
-            SystemClock.elapsedRealtime() - lastUserNavAtMs in 0..8_000L
+        if (!isTabAlive(tabId)) return true
+        val holder = holderFor(tabId)
+        val lastNav = tabById(tabId)?.lastUserNavAtMs ?: 0L
+        val inUserChain = lastNav > 0L &&
+            SystemClock.elapsedRealtime() - lastNav in 0..BROWSER_USER_NAV_CHAIN_MS
         return when (
             decideBrowserNavigation(
-                currentPageUrl = webViewHolder.pageUrl,
+                currentPageUrl = holder.pageUrl,
                 targetUrl = url,
                 isForMainFrame = isForMainFrame,
                 hasGesture = hasGesture,
@@ -433,11 +931,12 @@ fun BrowserScreen(
             )
         ) {
             BrowserNavigationDecision.ALLOW -> {
-                if (isForMainFrame && hasGesture && isHttpUrl(url)) {
-                    lastUserNavAtMs = SystemClock.elapsedRealtime()
-                } else if (isForMainFrame && isRedirect && inUserChain) {
-                    // Cadeia legítima continua viva a cada salto.
-                    lastUserNavAtMs = SystemClock.elapsedRealtime()
+                if (isForMainFrame && (hasGesture || (isRedirect && inUserChain)) &&
+                    isHttpUrl(url)
+                ) {
+                    updateTab(tabId) {
+                        it.copy(lastUserNavAtMs = SystemClock.elapsedRealtime())
+                    }
                 }
                 false
             }
@@ -447,13 +946,16 @@ fun BrowserScreen(
             }
             BrowserNavigationDecision.IGNORE -> true
             BrowserNavigationDecision.CONFIRM_EXTERNAL -> {
-                pendingExternal = uri
+                enqueueExternal(uri, tabId)
                 true
             }
             BrowserNavigationDecision.CONFIRM_CROSS_HOST -> {
-                pendingCrossHost = PendingCrossHost(
-                    url = url,
-                    host = hostFromUrl(url) ?: url
+                enqueueCrossHost(
+                    PendingCrossHost(
+                        url = url,
+                        host = hostFromUrl(url) ?: url,
+                        tabId = tabId
+                    )
                 )
                 true
             }
@@ -462,13 +964,14 @@ fun BrowserScreen(
 
     /**
      * Popup/janela nova: sem gesto é barrado (nem WebView é criada); mesmo
-     * site com gesto carrega aqui; outro site confirma com o host visível —
-     * o toque em "Download" é o gesto que o popunder usa pra sequestrar.
+     * site com gesto abre em guia nova; outro site confirma com o host
+     * visível — o toque em "Download" é o gesto que o popunder usa.
      */
-    fun handlePopupUrl(url: String, hasGesture: Boolean) {
+    fun handlePopupUrl(tabId: String, url: String, hasGesture: Boolean) {
+        if (!isTabAlive(tabId)) return
         when (
             decideBrowserNavigation(
-                currentPageUrl = webViewHolder.pageUrl,
+                currentPageUrl = holderFor(tabId).pageUrl,
                 targetUrl = url,
                 isForMainFrame = true,
                 hasGesture = hasGesture,
@@ -477,15 +980,19 @@ fun BrowserScreen(
                 snapshot = AdBlockFilterStore.snapshot()
             )
         ) {
-            BrowserNavigationDecision.ALLOW -> navigateTo(url)
+            BrowserNavigationDecision.ALLOW -> newTab(url, refuseAtLimit = true)
             BrowserNavigationDecision.CONFIRM_CROSS_HOST -> {
-                pendingCrossHost = PendingCrossHost(
-                    url = url,
-                    host = hostFromUrl(url) ?: url
+                enqueueCrossHost(
+                    PendingCrossHost(
+                        url = url,
+                        host = hostFromUrl(url) ?: url,
+                        tabId = tabId,
+                        openInNewTab = true
+                    )
                 )
             }
             BrowserNavigationDecision.CONFIRM_EXTERNAL -> {
-                pendingExternal = Uri.parse(url)
+                enqueueExternal(Uri.parse(url), tabId)
             }
             BrowserNavigationDecision.BLOCK,
             BrowserNavigationDecision.IGNORE -> countBlocked()
@@ -493,28 +1000,59 @@ fun BrowserScreen(
     }
 
     fun applyUserAgent(desktop: Boolean) {
+        updateActive { it.copy(desktopMode = desktop) }
         val webView = webViewHolder.webView ?: return
         val ua = if (desktop) webViewHolder.desktopUserAgent else webViewHolder.mobileUserAgent
         if (ua.isNotBlank()) webView.settings.userAgentString = ua
         if (hasPage) webView.reload()
     }
 
-    /** Botão Início/menu: home sobre a página atual (voltar retorna a ela). */
+    /** Menu: home interna sobre a página da guia (voltar retorna a ela). */
     fun openInternalHome() {
+        captureThumbnail(activeTab.id, force = true)
+        pauseTab(activeTab.id)
         focusManager.clearFocus()
         keyboardController?.hide()
-        homeReturnsToPage = hasPage && !rendererGone
-        showHome = true
+        updateActive {
+            it.copy(
+                showHome = true,
+                homeReturnsToPage = it.hasPage && !it.rendererGone,
+                // Home aberta pelo usuário: a cadeia de navegação anterior
+                // não autoriza a página de fundo a derrubar a home depois.
+                lastUserNavAtMs = 0L
+            )
+        }
+    }
+
+    /** Botão Downloads: volta pra Home do app sem perder as guias. */
+    fun exitToAppHome() {
+        captureThumbnail(activeTab.id, force = true)
+        pauseTab(activeTab.id)
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        showLinks = false
+        showVideos = false
+        showTabs = false
+        showHistory = false
+        showMenu = false
+        onExitToHome()
     }
 
     fun handleBack() {
         when {
-            pendingCrossHost != null -> {
-                // Voltar no diálogo = cancelar: conta como bloqueado.
-                pendingCrossHost = null
+            // Pendência em fila só é "a da frente" com o navegador visível.
+            visible && pendingCrossHosts.any { it.tabId == activeTab.id } -> {
+                pendingCrossHosts = pendingCrossHosts.filterNot {
+                    it === pendingCrossHosts.first { p -> p.tabId == activeTab.id }
+                }
                 countBlocked()
             }
-            pendingExternal != null -> pendingExternal = null
+            visible && pendingExternals.any { it.tabId == activeTab.id } ->
+                pendingExternals = pendingExternals.filterNot {
+                    it === pendingExternals.first { p -> p.tabId == activeTab.id }
+                }
+            showTabs -> showTabs = false
+            showVideos -> showVideos = false
             showLinks -> showLinks = false
             showHistory -> showHistory = false
             showMenu -> showMenu = false
@@ -523,28 +1061,19 @@ fun BrowserScreen(
                 keyboardController?.hide()
                 addressField = TextFieldValue(formatAddressForDisplay(currentUrl))
             }
-            // Processo morto: voltar sai do navegador (recarregar é o botão
-            // do overlay). Nunca alterna a home atrás do overlay.
-            rendererGone -> onExitToHome()
-            // Home aberta pelo botão Início: voltar retorna à página.
-            showHome && homeReturnsToPage && hasPage -> {
-                showHome = false
-                homeReturnsToPage = false
+            activeTab.rendererGone -> exitToAppHome()
+            showHome && activeTab.homeReturnsToPage && hasPage -> {
+                updateActive {
+                    it.copy(
+                        showHome = false, homeReturnsToPage = false,
+                        webViewCreated = true
+                    )
+                }
+                resumeTab(activeTab.id)
             }
-            // Home como raiz: voltar sai pra Home do app (sem loop).
-            showHome -> onExitToHome()
-            canGoBack -> webViewHolder.webView?.goBack()
-            // Página raiz sem histórico: voltar sai, não mostra a home.
-            else -> onExitToHome()
-        }
-    }
-
-    fun deliverFileChooser(uris: Array<Uri>?) {
-        val callback = fileChooserHolder.callback
-        fileChooserHolder.callback = null
-        try {
-            callback?.onReceiveValue(uris)
-        } catch (_: Exception) {
+            showHome -> exitToAppHome()
+            activeTab.canGoBack -> webViewHolder.webView?.goBack()
+            else -> exitToAppHome()
         }
     }
 
@@ -559,32 +1088,49 @@ fun BrowserScreen(
         deliverFileChooser(if (uris.isEmpty()) null else uris.toTypedArray())
     }
 
+    // Sair pra Home do app mantém esta composição viva (oculta) no FluxApp:
+    // guias/WebViews sobrevivem. Dispose aqui é rotação/fim da Activity:
+    // destrói todas as WebViews; guias voltam do estado salvo recarregando.
     DisposableEffect(Unit) {
         onDispose {
             mainHandler.removeCallbacksAndMessages(null)
             deliverFileChooser(null)
-            val webView = webViewHolder.webView
-            webViewHolder.webView = null
-            webViewHolder.pageUrl = ""
-            if (webView != null) {
-                try {
-                    webView.stopLoading()
-                    webView.setDownloadListener(null)
-                    webView.webViewClient = WebViewClient()
-                    webView.loadUrl("about:blank")
-                    webView.clearHistory()
-                    (webView.parent as? ViewGroup)?.removeView(webView)
-                    webView.removeAllViews()
-                    webView.destroy()
-                } catch (_: Exception) {
-                }
-            }
+            holders.keys.toList().forEach { destroyTabWebView(it) }
+        }
+    }
+
+    // Oculto atrás da Home do app: pausa a guia ativa e fecha folhas;
+    // voltar, retoma. Nada de vídeo/áudio tocando escondido.
+    LaunchedEffect(visible) {
+        if (visible) {
+            resumeTab(activeTab.id)
+        } else {
+            pauseTab(activeTab.id)
+            // File chooser pendente não sobrevive oculto (callback vazaria
+            // pra guia errada); pendências em fila esperam a volta.
+            if (fileChooserHolder.callback != null) deliverFileChooser(null)
+            showLinks = false
+            showVideos = false
+            showTabs = false
+            showHistory = false
+            showMenu = false
+        }
+    }
+
+    // Guia ativa com página exibida SEMPRE tem WebView nascendo: restauração,
+    // volta da home interna e evicção convergem aqui (nunca fundo vazio).
+    LaunchedEffect(activeTab.id, activeTab.showHome, activeTab.hasPage,
+        activeTab.webViewCreated, activeTab.rendererGone) {
+        if (!activeTab.showHome && activeTab.hasPage &&
+            !activeTab.webViewCreated && !activeTab.rendererGone
+        ) {
+            updateActive { it.copy(webViewCreated = true) }
         }
     }
 
     // Um único voltar, previsível: diálogo -> sheet -> edição -> página ->
-    // página inicial interna -> Home do app.
-    BackHandler { handleBack() }
+    // página inicial interna -> Home do app (guias preservadas).
+    BackHandler(enabled = visible) { handleBack() }
 
     Column(Modifier.fillMaxSize()) {
         if (!showHome) {
@@ -669,6 +1215,36 @@ fun BrowserScreen(
                                 }
                             }
                     )
+                    if (hasPage && !isAddressFocused) {
+                        IconButton(
+                            onClick = {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, currentUrl)
+                                    if (activeTab.title.isNotBlank()) {
+                                        putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                                    }
+                                }
+                                try {
+                                    context.startActivity(
+                                        Intent.createChooser(
+                                            share,
+                                            activeTab.title.ifBlank { currentUrl }
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                    toast(externalFailedMsg)
+                                }
+                            }
+                        ) {
+                            Icon(
+                                Icons.Filled.Share,
+                                contentDescription = stringResource(
+                                    R.string.browser_share_link
+                                )
+                            )
+                        }
+                    }
                     when {
                         isAddressFocused && addressField.text.isNotEmpty() -> IconButton(
                             onClick = { addressField = TextFieldValue("") }
@@ -701,8 +1277,15 @@ fun BrowserScreen(
                         }
                         hasPage -> IconButton(
                             onClick = {
-                                pageError = null
-                                webViewHolder.webView?.reload()
+                                updateActive { it.copy(error = null) }
+                                val webView = webViewHolder.webView
+                                if (webView != null) {
+                                    webView.reload()
+                                } else {
+                                    // Sem WebView (restaurada/evictada):
+                                    // recarregar nasce a página, não é no-op.
+                                    navigateTo(currentUrl)
+                                }
                             }
                         ) {
                             Icon(
@@ -731,148 +1314,280 @@ fun BrowserScreen(
             Modifier.weight(1f).fillMaxWidth()
                 .background(browserBg)
         ) {
-            if (rendererGone) {
+            if (activeTab.rendererGone) {
                 BrowserErrorOverlay(
                     message = rendererGoneMsg,
                     onRetry = {
-                        rendererGone = false
-                        pageError = null
                         progressState.intValue = 0
-                        canGoBack = false
-                        canGoForward = false
-                        webViewGeneration++
+                        updateActive {
+                            it.copy(
+                                rendererGone = false, error = null,
+                                canGoBack = false, canGoForward = false,
+                                webViewCreated = true,
+                                generation = it.generation + 1
+                            )
+                        }
                     },
                     onDismiss = null
                 )
-            } else if (webViewCreated) {
-                key(webViewGeneration) {
+            } else if (activeTab.webViewCreated) {
+                val tabId = activeTab.id
+                key(tabId, activeTab.generation) {
                     AndroidView(
-                        factory = { ctx -> createBrowserWebView(
-                            backgroundColor = browserBg.toArgb(),
-                            ctx = ctx,
-                            holder = webViewHolder,
-                            desktopMode = settings.browserDesktopMode,
-                            startUrl = when {
-                                isHttpUrl(currentUrl) -> currentUrl
-                                startUrl != null -> startUrl
-                                else -> "about:blank"
-                            },
-                            callbacks = BrowserWebViewCallbacks(
-                                onNavigation = { uri, mainFrame, gesture, redirect ->
-                                    handleNavigation(uri, mainFrame, gesture, redirect)
-                                },
-                                onPopupUrl = { url, gesture ->
-                                    handlePopupUrl(url, gesture)
-                                },
-                                onPageStarted = { view, url ->
-                                    if (url == "about:blank") {
-                                        showHome = true
-                                        homeReturnsToPage = false
-                                        currentUrl = ""
-                                        webViewHolder.pageUrl = ""
-                                        progressState.intValue = 100
-                                    } else if (url.isNotBlank()) {
-                                        val changed = url != currentUrl
-                                        currentUrl = url
-                                        webViewHolder.pageUrl = url
-                                        lastDomScanUrl = ""
-                                        sniffed = emptyList()
-                                        sniffSeen.clear()
-                                        if (changed) pageTitle = ""
-                                        if (isHttpUrl(url)) {
-                                            showHome = false
-                                            homeReturnsToPage = false
-                                        }
-                                        pageError = null
-                                        syncAddressDisplay()
-                                    }
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                },
-                                onPageFinished = { view, url ->
-                                    if (isHttpUrl(url)) {
-                                        val title = view?.title?.trim().orEmpty()
-                                            .ifBlank { pageTitle }
-                                        currentUrl = url
-                                        webViewHolder.pageUrl = url
-                                        pageTitle = title.ifBlank { url }
-                                        syncAddressDisplay()
-                                        canGoBack = view?.canGoBack() == true
-                                        canGoForward = view?.canGoForward() == true
-                                        progressState.intValue = 100
-                                        if (pageError == null) {
-                                            vm.recordBrowserHistory(url, pageTitle)
-                                            scanDom(view)
-                                        }
-                                    }
-                                },
-                                onVisitedHistory = { view, url, isReload ->
-                                    if (isHttpUrl(url)) {
-                                        currentUrl = url
-                                        webViewHolder.pageUrl = url
-                                        syncAddressDisplay()
-                                        canGoBack = view?.canGoBack() == true
-                                        canGoForward = view?.canGoForward() == true
-                                        if (!isReload && progressState.intValue >= 100) scanDom(view)
-                                    }
-                                },
-                                onProgress = { progressState.intValue = it },
-                                onTitle = { title ->
-                                    if (title.isNotBlank()) pageTitle = title
-                                },
-                                onSslError = {
-                                    pageError = sslErrorMsg
-                                    progressState.intValue = 100
-                                },
-                                onMainFrameError = {
-                                    pageError = loadErrorMsg
-                                    progressState.intValue = 100
-                                },
-                                onMainFrameHttpError = { pageError = httpErrorMsg },
-                                onSniffCandidate = { url, pageUrl ->
-                                    // Dedupe na thread de origem: candidato
-                                    // repetido nem posta pra main.
-                                    if (sniffSeen.add(url)) {
-                                        mainHandler.post {
-                                            if (pageUrl == webViewHolder.pageUrl) {
-                                                sniffed = addSniffCandidate(
-                                                    sniffed, url, pageUrl
-                                                )
+                        factory = { ctx ->
+                            val holder = holderFor(tabId)
+                            val existing = holder.webView
+                            if (existing != null) {
+                                // Guia já viva: reanexa a mesma WebView
+                                // (histórico/scroll preservados).
+                                (existing.parent as? ViewGroup)?.removeView(existing)
+                                existing.setBackgroundColor(browserBg.toArgb())
+                                holder.lastUsedAtMs = SystemClock.elapsedRealtime()
+                                // Resume só com página exibida (sem home
+                                // interna cobrindo e navegador visível).
+                                if (visible && tabById(tabId)?.showHome == false) {
+                                    try { existing.onResume() } catch (_: Exception) { }
+                                } else {
+                                    try { existing.onPause() } catch (_: Exception) { }
+                                }
+                                existing
+                            } else {
+                                createBrowserWebView(
+                                    backgroundColor = browserBg.toArgb(),
+                                    ctx = ctx,
+                                    holder = holder,
+                                    desktopMode = tabById(tabId)?.desktopMode
+                                        ?: settings.browserDesktopMode,
+                                    startUrl = tabById(tabId)?.url
+                                        ?.takeIf { isHttpUrl(it) } ?: "about:blank",
+                                    callbacks = BrowserWebViewCallbacks(
+                                        onNavigation = { uri, mainFrame, gesture, redirect ->
+                                            handleNavigation(
+                                                tabId, uri, mainFrame, gesture, redirect
+                                            )
+                                        },
+                                        onPopupUrl = { url, gesture ->
+                                            handlePopupUrl(tabId, url, gesture)
+                                        },
+                                        onPageStarted = { view, url ->
+                                            val holder2 = holderFor(tabId)
+                                            if (url == "about:blank") {
+                                                holder2.pageUrl = ""
+                                                holder2.progress = 100
+                                                updateTab(tabId) {
+                                                    it.copy(
+                                                        showHome = true,
+                                                        homeReturnsToPage = false,
+                                                        url = ""
+                                                    )
+                                                }
+                                                if (tabId == activeTab.id) {
+                                                    progressState.intValue = 100
+                                                }
+                                            } else if (url.isNotBlank()) {
+                                                val tabBefore = tabById(tabId)
+                                                val changed = url != tabBefore?.url
+                                                // Home interna só sai em
+                                                // navegação do usuário:
+                                                // redirect/JS de fundo
+                                                // troca a página atrás
+                                                // dela, sem derrubá-la.
+                                                val nextShowHome =
+                                                    showHomeAfterPageStarted(
+                                                        currentShowHome =
+                                                            tabBefore?.showHome == true,
+                                                        isHttpUrl = isHttpUrl(url),
+                                                        lastUserNavAtMs =
+                                                            tabBefore?.lastUserNavAtMs ?: 0L,
+                                                        nowMs =
+                                                            SystemClock.elapsedRealtime()
+                                                    )
+                                                holder2.pageUrl = url
+                                                holder2.lastDomScanUrl = ""
+                                                if (changed) {
+                                                    sniffedByTab.remove(tabId)
+                                                    videosByTab.remove(tabId)
+                                                    holder2.sniffSeen.clear()
+                                                    holder2.videoSeen.clear()
+                                                }
+                                                updateTab(tabId) {
+                                                    it.copy(
+                                                        url = url,
+                                                        title = if (changed) "" else it.title,
+                                                        showHome = nextShowHome,
+                                                        homeReturnsToPage =
+                                                            if (nextShowHome) {
+                                                                it.homeReturnsToPage ||
+                                                                    isHttpUrl(url)
+                                                            } else {
+                                                                false
+                                                            },
+                                                        error = null,
+                                                        canGoBack = view?.canGoBack() == true,
+                                                        canGoForward =
+                                                            view?.canGoForward() == true
+                                                    )
+                                                }
+                                                if (tabId == activeTab.id) syncAddressDisplay()
                                             }
-                                        }
-                                    }
-                                },
-                                onBlockedRequest = { countBlocked() },
-                                pageUrlProvider = { webViewHolder.pageUrl },
-                                pageHostProvider = { webViewHolder.pageHost },
-                                onDownload = { url, ua, disposition ->
-                                    onDownloadRequested(url, ua, disposition)
-                                },
-                                onRendererGone = { dead ->
-                                    mainHandler.post {
-                                        rendererGone = true
-                                        pageError = null
-                                        progressState.intValue = 100
-                                        canGoBack = false
-                                        canGoForward = false
-                                        webViewHolder.webView = null
+                                        },
+                                        onPageFinished = { view, url ->
+                                            if (isHttpUrl(url)) {
+                                                val holder2 = holderFor(tabId)
+                                                val title = view?.title?.trim().orEmpty()
+                                                    .ifBlank {
+                                                        tabById(tabId)?.title.orEmpty()
+                                                    }
+                                                holder2.pageUrl = url
+                                                holder2.progress = 100
+                                                updateTab(tabId) {
+                                                    it.copy(
+                                                        url = url,
+                                                        title = title.ifBlank { url },
+                                                        canGoBack = view?.canGoBack() == true,
+                                                        canGoForward =
+                                                            view?.canGoForward() == true
+                                                    )
+                                                }
+                                                if (tabId == activeTab.id) {
+                                                    progressState.intValue = 100
+                                                    syncAddressDisplay()
+                                                }
+                                                if (tabById(tabId)?.error == null) {
+                                                    vm.recordBrowserHistory(
+                                                        url, title.ifBlank { url }
+                                                    )
+                                                    scanDom(tabId, view)
+                                                    captureThumbnail(tabId)
+                                                }
+                                            }
+                                        },
+                                        onVisitedHistory = { view, url, isReload ->
+                                            if (isHttpUrl(url)) {
+                                                holderFor(tabId).pageUrl = url
+                                                updateTab(tabId) {
+                                                    it.copy(
+                                                        url = url,
+                                                        canGoBack = view?.canGoBack() == true,
+                                                        canGoForward =
+                                                            view?.canGoForward() == true
+                                                    )
+                                                }
+                                                if (tabId == activeTab.id) syncAddressDisplay()
+                                                if (!isReload &&
+                                                    holderFor(tabId).progress >= 100
+                                                ) {
+                                                    scanDom(tabId, view)
+                                                }
+                                            }
+                                        },
+                                        onProgress = { progress ->
+                                            holderFor(tabId).progress = progress
+                                            if (tabId == activeTab.id) {
+                                                progressState.intValue = progress
+                                            }
+                                        },
+                                        onTitle = { title ->
+                                            if (title.isNotBlank()) {
+                                                updateTab(tabId) { it.copy(title = title) }
+                                            }
+                                        },
+                                        onSslError = {
+                                            holderFor(tabId).progress = 100
+                                            updateTab(tabId) { it.copy(error = sslErrorMsg) }
+                                            if (tabId == activeTab.id) {
+                                                progressState.intValue = 100
+                                            }
+                                        },
+                                        onMainFrameError = {
+                                            holderFor(tabId).progress = 100
+                                            updateTab(tabId) { it.copy(error = loadErrorMsg) }
+                                            if (tabId == activeTab.id) {
+                                                progressState.intValue = 100
+                                            }
+                                        },
+                                        onMainFrameHttpError = {
+                                            updateTab(tabId) { it.copy(error = httpErrorMsg) }
+                                        },
+                                        onSniffCandidate = { url, pageUrl ->
+                                            val holder2 = holderFor(tabId)
+                                            if (holder2.sniffSeen.add(url)) {
+                                                mainHandler.post {
+                                                    if (isTabAlive(tabId) &&
+                                                        pageUrl == holder2.pageUrl
+                                                    ) {
+                                                        sniffedByTab[tabId] =
+                                                            addSniffCandidate(
+                                                                sniffedByTab[tabId]
+                                                                    ?: emptyList(),
+                                                                url, pageUrl
+                                                            )
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onMediaCandidate = { url, pageUrl, mime, size ->
+                                            offerMediaCandidate(
+                                                tabId, url, pageUrl, mime, size
+                                            )
+                                        },
+                                        onBlockedRequest = { countBlocked() },
+                                        pageUrlProvider = { holderFor(tabId).pageUrl },
+                                        pageHostProvider = { holderFor(tabId).pageHost },
+                                        onDownload = { url, ua, disposition, mime, length ->
+                                            onDownloadRequested(
+                                                tabId, url, ua, disposition, mime, length
+                                            )
+                                        },
+                                        onRendererGone = { dead ->
+                                            mainHandler.post {
+                                                if (!isTabAlive(tabId)) {
+                                                    try { dead?.destroy() } catch (_: Exception) { }
+                                                    return@post
+                                                }
+                                                holderFor(tabId).progress = 100
+                                                updateTab(tabId) {
+                                                    it.copy(
+                                                        rendererGone = true, error = null,
+                                                        canGoBack = false,
+                                                        canGoForward = false
+                                                    )
+                                                }
+                                                if (tabId == activeTab.id) {
+                                                    progressState.intValue = 100
+                                                }
+                                                holders[tabId]?.webView = null
+                                                holders[tabId]?.pageUrl = ""
+                                                try {
+                                                    dead?.stopLoading()
+                                                    dead?.setDownloadListener(null)
+                                                    dead?.webViewClient = WebViewClient()
+                                                    (dead?.parent as? ViewGroup)
+                                                        ?.removeView(dead)
+                                                    dead?.removeAllViews()
+                                                    dead?.destroy()
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        },
+                                onFileChooser = { callback, params ->
+                                    if (!visible || tabId != tabsState.activeId ||
+                                        !isTabAlive(tabId)
+                                    ) {
+                                        // Guia oculta/inativa/morta não abre
+                                        // seletor sobre outra tela.
                                         try {
-                                            dead?.stopLoading()
-                                            dead?.setDownloadListener(null)
-                                            dead?.webViewClient = WebViewClient()
-                                            (dead?.parent as? ViewGroup)?.removeView(dead)
-                                            dead?.removeAllViews()
-                                            dead?.destroy()
+                                            callback.onReceiveValue(null)
                                         } catch (_: Exception) {
                                         }
-                                    }
-                                },
-                                onFileChooser = { callback, params ->
+                                        true
+                                    } else {
                                     try {
                                         fileChooserHolder.callback?.onReceiveValue(null)
                                     } catch (_: Exception) {
                                     }
                                     fileChooserHolder.callback = callback
+                                    fileChooserHolder.tabId = tabId
                                     val rawTypes = params?.acceptTypes?.toList()
                                         ?.filter { it.isNotBlank() } ?: emptyList()
                                     val mapped = rawTypes.mapNotNull { type ->
@@ -905,22 +1620,32 @@ fun BrowserScreen(
                                         true
                                     } catch (_: Exception) {
                                         fileChooserHolder.callback = null
+                                        fileChooserHolder.tabId = null
                                         try {
                                             callback.onReceiveValue(null)
                                         } catch (_: Exception) {
                                         }
                                         true
                                     }
+                                    }
                                 }
-                            )
-                        ) },
+                                    )
+                                )
+                            }
+                        },
                         update = { view -> view.setBackgroundColor(browserBg.toArgb()) },
+                        onRelease = { view ->
+                            // Troca de guia/ocultar: desanexa e pausa, sem
+                            // destruir (a guia continua viva no holder).
+                            (view.parent as? ViewGroup)?.removeView(view)
+                            try { view.onPause() } catch (_: Exception) { }
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
             }
 
-            if (showHome && !rendererGone) {
+            if (showHome && !activeTab.rendererGone) {
                 BrowserHome(
                     history = historyEntries,
                     onNavigate = { navigateTo(it) },
@@ -928,10 +1653,14 @@ fun BrowserScreen(
                 )
             }
 
-            // Sugestões do histórico sob a barra, sem empurrar a página.
+            // Sugestões (histórico + atalhos) sob a barra, sem empurrar a página.
             if (isAddressFocused && !showHome) {
                 val query = if (addressField.text == currentUrl) "" else addressField.text
-                val suggestions = historySuggestions(historyEntries, query)
+                val suggestions = browserSuggestions(
+                    historyEntries,
+                    BROWSER_SHORTCUTS.map { it.label to it.url },
+                    query
+                )
                 if (suggestions.isNotEmpty()) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
@@ -943,20 +1672,24 @@ fun BrowserScreen(
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                     ) {
                         Column(Modifier.padding(vertical = 4.dp)) {
-                            suggestions.forEach { entry ->
-                                HistoryRow(entry = entry) { navigateTo(entry.url) }
+                            suggestions.forEach { suggestion ->
+                                SuggestionRow(
+                                    title = suggestion.title,
+                                    url = suggestion.url,
+                                    isShortcut = suggestion.isShortcut
+                                ) { navigateTo(suggestion.url) }
                             }
                         }
                     }
                 }
             }
 
-            val error = pageError
-            if (error != null && !showHome && !rendererGone) {
+            val error = activeTab.error
+            if (error != null && !showHome && !activeTab.rendererGone) {
                 BrowserErrorOverlay(
                     message = error,
                     onRetry = {
-                        pageError = null
+                        updateActive { it.copy(error = null) }
                         val webView = webViewHolder.webView
                         if (webView != null && hasPage) {
                             webView.reload()
@@ -964,18 +1697,72 @@ fun BrowserScreen(
                             navigateTo(currentUrl)
                         }
                     },
-                    onDismiss = { pageError = null }
+                    onDismiss = { updateActive { it.copy(error = null) } }
                 )
+            }
+
+            // Badge de vídeos estilo 1DM: só aparece quando há vídeo na
+            // página; nunca baixa sozinho.
+            if (detectedVideos.isNotEmpty() && !showHome) {
+                val videosBadgeDescription = stringResource(
+                    R.string.browser_videos_badge_description, detectedVideos.size
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 16.dp)
+                        // Alvo de toque mínimo de 48dp (acessibilidade).
+                        .heightIn(min = 48.dp)
+                        .clip(MaterialTheme.shapes.extraLarge)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = videosBadgeDescription
+                        }
+                        .clickable(role = Role.Button) { openVideos() }
+                ) {
+                    Row(
+                        Modifier
+                            .heightIn(min = 48.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(
+                                R.string.browser_videos_count, detectedVideos.size
+                            ),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
             }
         }
 
-        // Barra inferior thumb-friendly: 5 ações com ícone + rótulo, badge
-        // discreto nos links (nada de FAB gigante sobre o conteúdo).
+        // Barra inferior estilo Chrome: Downloads (Home do app, guias
+        // preservadas), voltar/avançar da guia, nova guia, guias com
+        // contador e menu.
         Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                BottomNavItem(
+                    icon = Icons.Filled.Download,
+                    label = stringResource(R.string.browser_app_home),
+                    enabled = true,
+                    selected = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = { exitToAppHome() }
+                )
                 BottomNavItem(
                     icon = Icons.Filled.ArrowBack,
                     label = stringResource(R.string.browser_back),
@@ -987,34 +1774,43 @@ fun BrowserScreen(
                 BottomNavItem(
                     icon = Icons.Filled.ArrowForward,
                     label = stringResource(R.string.browser_forward),
-                    enabled = (showHome && homeReturnsToPage && hasPage) || canGoForward,
+                    enabled = (showHome && activeTab.homeReturnsToPage && hasPage) ||
+                        activeTab.canGoForward,
                     selected = false,
                     modifier = Modifier.weight(1f),
                     onClick = {
-                        if (showHome && homeReturnsToPage && hasPage) {
-                            showHome = false
-                            homeReturnsToPage = false
+                        if (showHome && activeTab.homeReturnsToPage && hasPage) {
+                            updateActive {
+                                it.copy(
+                                    showHome = false, homeReturnsToPage = false,
+                                    webViewCreated = true
+                                )
+                            }
+                            resumeTab(activeTab.id)
                         } else {
                             webViewHolder.webView?.goForward()
                         }
                     }
                 )
                 BottomNavItem(
-                    icon = Icons.Filled.Home,
-                    label = stringResource(R.string.home),
-                    enabled = true,
-                    selected = showHome,
-                    modifier = Modifier.weight(1f),
-                    onClick = { openInternalHome() }
-                )
-                BottomNavItem(
-                    icon = Icons.Filled.Link,
-                    label = stringResource(R.string.browser_links_short),
+                    icon = Icons.Filled.Add,
+                    label = stringResource(R.string.browser_new_tab),
                     enabled = true,
                     selected = false,
-                    badgeCount = sniffed.size,
                     modifier = Modifier.weight(1f),
-                    onClick = { showLinks = true }
+                    onClick = { newTab() }
+                )
+                BottomNavItem(
+                    icon = Icons.Filled.Tab,
+                    label = stringResource(R.string.browser_tabs),
+                    enabled = true,
+                    selected = false,
+                    badgeCount = tabsState.tabs.size,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        captureThumbnail(activeTab.id, force = true)
+                        showTabs = true
+                    }
                 )
                 BottomNavItem(
                     icon = Icons.Filled.MoreVert,
@@ -1030,11 +1826,12 @@ fun BrowserScreen(
     }
 
     // Troca de site sem clique claro (redirect tardio/popunder): confirma
-    // com o host visível antes de sair da página atual.
-    pendingCrossHost?.let { pendingHost ->
+    // com o host visível antes de sair da página atual. Fila por guia e só
+    // com o navegador visível: oculto, espera — nunca sobre a Home do app.
+    if (visible) pendingCrossHosts.firstOrNull { it.tabId == activeTab.id }?.let { pendingHost ->
         AlertDialog(
             onDismissRequest = {
-                pendingCrossHost = null
+                pendingCrossHosts = pendingCrossHosts - pendingHost
                 countBlocked()
             },
             title = { Text(stringResource(R.string.browser_cross_host_title)) },
@@ -1048,8 +1845,14 @@ fun BrowserScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pendingCrossHost = null
-                        navigateTo(pendingHost.url)
+                        pendingCrossHosts = pendingCrossHosts - pendingHost
+                        if (!isTabAlive(pendingHost.tabId)) {
+                            countBlocked()
+                        } else if (pendingHost.openInNewTab) {
+                            newTab(pendingHost.url, refuseAtLimit = true)
+                        } else {
+                            navigateTo(pendingHost.url, pendingHost.tabId)
+                        }
                     }
                 ) {
                     Text(stringResource(R.string.browser_external_open))
@@ -1058,7 +1861,7 @@ fun BrowserScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        pendingCrossHost = null
+                        pendingCrossHosts = pendingCrossHosts - pendingHost
                         countBlocked()
                     }
                 ) {
@@ -1068,11 +1871,13 @@ fun BrowserScreen(
         )
     }
 
-    // App externo nunca abre sozinho: confirmação explícita do usuário.
-    pendingExternal?.let { uri ->
+    // App externo nunca abre sozinho: confirmação explícita do usuário,
+    // na fila da guia dona e só com o navegador visível.
+    if (visible) pendingExternals.firstOrNull { it.tabId == activeTab.id }?.let { pendingExt ->
+        val uri = pendingExt.uri
         val scheme = rawSchemeFromUrl(uri.toString()).orEmpty()
         AlertDialog(
-            onDismissRequest = { pendingExternal = null },
+            onDismissRequest = { pendingExternals = pendingExternals - pendingExt },
             title = { Text(stringResource(R.string.browser_external_title)) },
             text = {
                 Text(stringResource(R.string.browser_external_message, scheme))
@@ -1080,7 +1885,7 @@ fun BrowserScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        pendingExternal = null
+                        pendingExternals = pendingExternals - pendingExt
                         try {
                             context.startActivity(Intent(Intent.ACTION_VIEW, uri))
                         } catch (_: Exception) {
@@ -1092,33 +1897,82 @@ fun BrowserScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingExternal = null }) {
+                TextButton(onClick = { pendingExternals = pendingExternals - pendingExt }) {
                     Text(stringResource(R.string.cancel))
                 }
             }
         )
     }
 
-    if (showLinks) {
+    if (visible && showLinks) {
         LinksSheet(
             links = sniffed,
             onDismiss = { showLinks = false },
-            onClear = { sniffed = emptyList(); sniffSeen.clear() },
+            onClear = {
+                sniffedByTab.remove(activeTab.id)
+                webViewHolder.sniffSeen.clear()
+            },
             onDownload = { link ->
                 showLinks = false
-                pending = PendingBrowserDownload(
-                    url = link.url,
-                    fileName = link.fileName,
-                    headers = buildHeadersFor(
-                        link.url,
-                        referer = link.pageUrl.ifBlank { currentUrl }
+                enqueueDownload(
+                    PendingBrowserDownload(
+                        url = link.url,
+                        fileName = link.fileName,
+                        headers = buildHeadersFor(
+                            link.url,
+                            referer = link.pageUrl.ifBlank { currentUrl }
+                        ),
+                        tabId = activeTab.id
                     )
                 )
             }
         )
     }
 
-    if (showHistory) {
+    if (visible && showVideos) {
+        VideosSheet(
+            videos = detectedVideos,
+            headersFor = { video ->
+                buildHeadersFor(
+                    video.url,
+                    referer = video.pageUrl.ifBlank { currentUrl }
+                )
+            },
+            onDismiss = { showVideos = false },
+            onClear = {
+                videosByTab.remove(activeTab.id)
+                webViewHolder.videoSeen.clear()
+            },
+            onDownload = { video ->
+                showVideos = false
+                enqueueDownload(
+                    PendingBrowserDownload(
+                        url = video.url,
+                        fileName = deriveDownloadFileName(video.url, null),
+                        headers = buildHeadersFor(
+                            video.url,
+                            referer = video.pageUrl.ifBlank { currentUrl }
+                        ),
+                        tabId = activeTab.id
+                    )
+                )
+            }
+        )
+    }
+
+    if (visible && showTabs) {
+        TabsGridSheet(
+            tabs = tabsState.tabs,
+            activeId = activeTab.id,
+            thumbnails = thumbnails,
+            onDismiss = { showTabs = false },
+            onSelect = { selectTab(it) },
+            onClose = { closeTab(it) },
+            onNewTab = { newTab() }
+        )
+    }
+
+    if (visible && showHistory) {
         HistorySheet(
             entries = historyEntries,
             onDismiss = { showHistory = false },
@@ -1133,13 +1987,13 @@ fun BrowserScreen(
         )
     }
 
-    if (showMenu) {
+    if (visible && showMenu) {
         MenuSheet(
             blockedCount = blockedCounter.get(),
-            pageTitle = pageTitle,
+            pageTitle = activeTab.title,
             pageHost = if (hasPage) formatAddressForDisplay(currentUrl) else "",
             canUsePage = hasPage && !showHome,
-            desktopMode = settings.browserDesktopMode,
+            desktopMode = activeTab.desktopMode,
             onDismiss = { showMenu = false },
             onDownloadCurrent = {
                 showMenu = false
@@ -1155,11 +2009,13 @@ fun BrowserScreen(
                 val share = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, currentUrl)
-                    if (pageTitle.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, pageTitle)
+                    if (activeTab.title.isNotBlank()) {
+                        putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                    }
                 }
                 try {
                     context.startActivity(
-                        Intent.createChooser(share, pageTitle.ifBlank { currentUrl })
+                        Intent.createChooser(share, activeTab.title.ifBlank { currentUrl })
                     )
                 } catch (_: Exception) {
                     toast(externalFailedMsg)
@@ -1174,6 +2030,25 @@ fun BrowserScreen(
                 } catch (_: Exception) {
                     toast(externalFailedMsg)
                 }
+            },
+            onVideos = {
+                showMenu = false
+                openVideos()
+            },
+            videoCount = detectedVideos.size,
+            onLinks = {
+                showMenu = false
+                showLinks = true
+            },
+            linkCount = sniffed.size,
+            onTabs = {
+                showMenu = false
+                captureThumbnail(activeTab.id, force = true)
+                showTabs = true
+            },
+            onNewTab = {
+                showMenu = false
+                newTab()
             },
             onHistory = {
                 showMenu = false
@@ -1194,12 +2069,13 @@ fun BrowserScreen(
         )
     }
 
-    pending?.let { download ->
+    if (visible) pendingDownloads.firstOrNull { it.tabId == activeTab.id }?.let { download ->
+        key(download.tabId, download.url) {
         NewDownloadSheet(
             vm = vm,
             settings = settings,
             initialUrl = download.url,
-            onDismiss = { pending = null },
+            onDismiss = { pendingDownloads = pendingDownloads - download },
             initialFileName = download.fileName,
             initialHeaders = download.headers,
             initialNameFromDisposition = download.fileNameFromDisposition,
@@ -1211,6 +2087,7 @@ fun BrowserScreen(
                 }
             }
         )
+        }
     }
 }
 
@@ -1278,12 +2155,15 @@ private fun BottomNavItem(
             }
         }
         Spacer(Modifier.height(2.dp))
+        // Fonte grande: rótulo quebra em 2 linhas em vez de elipsar.
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            maxLines = 2,
+            textAlign = TextAlign.Center,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp)
         )
     }
 }
@@ -1363,6 +2243,46 @@ private fun HistoryRow(entry: BrowserHistoryEntry, onClick: () -> Unit) {
             )
             Text(
                 text = formatAddressForDisplay(entry.url),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SuggestionRow(
+    title: String,
+    url: String,
+    isShortcut: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            if (isShortcut) Icons.Filled.Language else Icons.Filled.History,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = formatAddressForDisplay(url),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -1453,6 +2373,31 @@ private fun BrowserHome(
                 keyboardActions = KeyboardActions(onGo = { onNavigate(query) }),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
             )
+            if (query.isNotBlank()) {
+                val suggestions = browserSuggestions(
+                    history,
+                    BROWSER_SHORTCUTS.map { it.label to it.url },
+                    query
+                )
+                if (suggestions.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(vertical = 4.dp)) {
+                            suggestions.forEach { suggestion ->
+                                SuggestionRow(
+                                    title = suggestion.title,
+                                    url = suggestion.url,
+                                    isShortcut = suggestion.isShortcut
+                                ) { onNavigate(suggestion.url) }
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(28.dp))
             Text(
                 text = stringResource(R.string.browser_shortcuts),
@@ -1769,6 +2714,12 @@ private fun MenuSheet(
     onCopyLink: () -> Unit,
     onShareLink: () -> Unit,
     onOpenExternal: () -> Unit,
+    onVideos: () -> Unit,
+    videoCount: Int,
+    onLinks: () -> Unit,
+    linkCount: Int,
+    onTabs: () -> Unit,
+    onNewTab: () -> Unit,
     onHistory: () -> Unit,
     onHome: () -> Unit,
     onDesktopMode: (Boolean) -> Unit,
@@ -1833,6 +2784,28 @@ private fun MenuSheet(
 
             HorizontalDivider(Modifier.padding(top = 12.dp))
             MenuSectionLabel(stringResource(R.string.browser_menu_navigation))
+            MenuRow(
+                Icons.Filled.Movie,
+                stringResource(R.string.browser_videos_title) +
+                    if (videoCount > 0) " ($videoCount)" else "",
+                onClick = onVideos
+            )
+            MenuRow(
+                Icons.Filled.Link,
+                stringResource(R.string.browser_found_links) +
+                    if (linkCount > 0) " ($linkCount)" else "",
+                onClick = onLinks
+            )
+            MenuRow(
+                Icons.Filled.Tab,
+                stringResource(R.string.browser_tabs),
+                onClick = onTabs
+            )
+            MenuRow(
+                Icons.Filled.Add,
+                stringResource(R.string.browser_new_tab),
+                onClick = onNewTab
+            )
             MenuRow(
                 Icons.Filled.History,
                 stringResource(R.string.browser_history),
@@ -1909,10 +2882,11 @@ private class BrowserWebViewCallbacks(
     val onMainFrameError: () -> Unit,
     val onMainFrameHttpError: () -> Unit,
     val onSniffCandidate: (String, String) -> Unit,
+    val onMediaCandidate: (String, String, String?, Long?) -> Unit,
     val onBlockedRequest: () -> Unit,
     val pageUrlProvider: () -> String,
     val pageHostProvider: () -> String?,
-    val onDownload: (String, String?, String?) -> Unit,
+    val onDownload: (String, String?, String?, String?, Long) -> Unit,
     val onRendererGone: (WebView?) -> Unit,
     val onFileChooser: (
         ValueCallback<Array<Uri>>,
@@ -2042,6 +3016,7 @@ private fun createBrowserWebView(
                 isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
             ) {
                 callbacks.onSniffCandidate(reqUrl, pageUrl)
+                callbacks.onMediaCandidate(reqUrl, pageUrl, errorResponse?.mimeType, null)
             }
             if (request?.isForMainFrame == true) {
                 callbacks.onMainFrameHttpError()
@@ -2058,6 +3033,9 @@ private fun createBrowserWebView(
                 !isAdOrTrackerHost(resUrl, AdBlockFilterStore.snapshot())
             ) {
                 callbacks.onSniffCandidate(resUrl, callbacks.pageUrlProvider())
+                callbacks.onMediaCandidate(
+                    resUrl, callbacks.pageUrlProvider(), null, null
+                )
             }
         }
 
@@ -2086,6 +3064,7 @@ private fun createBrowserWebView(
             val isGet = request?.method.equals("GET", ignoreCase = true)
             if (isGet && isDownloadableUrl(reqUrl)) {
                 callbacks.onSniffCandidate(reqUrl, pageUrl)
+                callbacks.onMediaCandidate(reqUrl, pageUrl, null, null)
             }
             return null
         }
@@ -2187,9 +3166,9 @@ private fun createBrowserWebView(
                     )
                 }
             }
-            popup.setDownloadListener { url, userAgent, contentDisposition, _, _ ->
+            popup.setDownloadListener { url, userAgent, contentDisposition, mime, length ->
                 if (!finished) {
-                    callbacks.onDownload(url, userAgent, contentDisposition)
+                    callbacks.onDownload(url, userAgent, contentDisposition, mime, length)
                     destroyPopup()
                 }
             }
@@ -2209,8 +3188,8 @@ private fun createBrowserWebView(
         }
     }
 
-    webView.setDownloadListener { url, userAgent, contentDisposition, _, _ ->
-        callbacks.onDownload(url, userAgent, contentDisposition)
+    webView.setDownloadListener { url, userAgent, contentDisposition, mime, length ->
+        callbacks.onDownload(url, userAgent, contentDisposition, mime, length)
     }
 
     webView.loadUrl(startUrl)

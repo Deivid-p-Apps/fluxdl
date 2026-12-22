@@ -377,6 +377,11 @@ class FluxViewModel(
         store.update { it.copy(browserHistory = "") }
     }
 
+    /** Persiste guias do navegador (URL/título por guia; ver BrowserTabs). */
+    fun saveBrowserTabs(encoded: String) {
+        store.update { if (it.browserTabs == encoded) it else it.copy(browserTabs = encoded) }
+    }
+
     fun setBrowserDesktopMode(enabled: Boolean) {
         store.update { it.copy(browserDesktopMode = enabled) }
     }

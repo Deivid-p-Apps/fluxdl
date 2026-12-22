@@ -1,0 +1,331 @@
+package com.deividpapps.fluxdl.data
+
+import java.util.Locale
+
+/** Teto de vídeos listados por página (dedupe antes, ordem de detecção). */
+const val BROWSER_MAX_VIDEOS = 50
+
+enum class DetectedMediaKind { VIDEO, HLS, DASH }
+
+/**
+ * Vídeo detectado na página (estilo 1DM). [sizeBytes]/[durationSeconds] só
+ * quando conhecidos de verdade — null é exibido como desconhecido, nunca
+ * estimado. HLS/DASH são playlist/manifesto: o motor baixa o arquivo da
+ * playlist, não os segmentos unidos (declarado na folha).
+ */
+data class DetectedVideo(
+    val url: String,
+    val pageUrl: String,
+    val title: String = "",
+    val posterUrl: String? = null,
+    val kind: DetectedMediaKind = DetectedMediaKind.VIDEO,
+    val format: String = "",
+    val sizeBytes: Long? = null,
+    val durationSeconds: Double? = null,
+    /** Veio de um <video> do DOM (sinal forte de vídeo principal). */
+    val fromDom: Boolean = false
+) {
+    val host: String get() = hostFromUrl(url) ?: url
+    val displayTitle: String
+        get() = title.ifBlank { deriveDownloadFileName(url, null) }
+}
+
+private val VIDEO_EXTENSIONS = setOf(
+    "mp4", "webm", "mov", "m4v", "mkv", "avi", "3gp", "wmv", "flv", "ogv"
+)
+
+/** Segmentos soltos de streaming nunca viram "vídeo" na lista. */
+private val SEGMENT_EXTENSIONS = setOf("ts", "m4s", "aac", "vtt", "srt")
+
+fun isMediaSegmentUrl(url: String): Boolean =
+    extensionFromUrl(url) in SEGMENT_EXTENSIONS
+
+/**
+ * Classifica uma URL/mime como vídeo detectável. Segmento (.ts/.m4s),
+ * áudio puro e não-http devolvem null. Mime manda quando presente
+ * (video, HLS, DASH), extensão é o fallback.
+ */
+fun classifyDetectedMedia(url: String, mimeType: String? = null): DetectedMediaKind? {
+    if (!isHttpUrl(url)) return null
+    val ext = extensionFromUrl(url)
+    if (ext in SEGMENT_EXTENSIONS) return null
+    val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+    when (mime) {
+        "application/vnd.apple.mpegurl", "application/x-mpegurl",
+        "audio/mpegurl", "audio/x-mpegurl" -> return DetectedMediaKind.HLS
+        "application/dash+xml" -> return DetectedMediaKind.DASH
+    }
+    if (mime != null && mime.startsWith("video/")) return DetectedMediaKind.VIDEO
+    return when (ext) {
+        "m3u8" -> DetectedMediaKind.HLS
+        "mpd" -> DetectedMediaKind.DASH
+        in VIDEO_EXTENSIONS -> DetectedMediaKind.VIDEO
+        else -> null
+    }
+}
+
+fun detectedMediaFormat(url: String, kind: DetectedMediaKind): String =
+    when (kind) {
+        DetectedMediaKind.HLS -> "HLS"
+        DetectedMediaKind.DASH -> "DASH"
+        DetectedMediaKind.VIDEO ->
+            (extensionFromUrl(url) ?: "vídeo").uppercase(Locale.ROOT)
+    }
+
+/** Chave de dedupe: sem fragmento (mesmo arquivo, âncoras diferentes). */
+fun detectedVideoKey(url: String): String = url.substringBefore('#').trim()
+
+/**
+ * Prioridade na lista cheia: vídeo do DOM (poster/duração) e playlist
+ * valem mais que um .mp4 solto de rede (anúncio não bloqueado). Só decide
+ * quem sai quando o teto lota — nunca inventa dado exibido.
+ */
+fun detectedVideoScore(video: DetectedVideo): Int {
+    var score = 0
+    if (video.fromDom) score += 4
+    if (video.posterUrl != null) score += 2
+    if (video.durationSeconds != null) score += 1
+    if (video.sizeBytes != null) score += 1
+    if (video.kind != DetectedMediaKind.VIDEO) score += 1
+    return score
+}
+
+/**
+ * Acrescenta vídeo distinto; repetido enriquece o existente (poster, título,
+ * duração) sem duplicar nem mudar a ordem. Anúncio/popunder é filtrado por
+ * quem chama (snapshot do bloqueador), aqui só forma e teto. No teto, um
+ * candidato com prioridade maior expulsa o de menor prioridade (o vídeo
+ * principal tardio não fica de fora porque anúncio lotou a lista antes).
+ */
+fun addDetectedVideo(
+    current: List<DetectedVideo>,
+    candidate: DetectedVideo
+): List<DetectedVideo> {
+    if (classifyDetectedMedia(candidate.url) == null &&
+        candidate.kind == DetectedMediaKind.VIDEO &&
+        extensionFromUrl(candidate.url) in SEGMENT_EXTENSIONS
+    ) {
+        return current
+    }
+    if (!isHttpUrl(candidate.url)) return current
+    val key = detectedVideoKey(candidate.url)
+    val index = current.indexOfFirst { detectedVideoKey(it.url) == key }
+    if (index >= 0) {
+        val old = current[index]
+        val merged = old.copy(
+            title = old.title.ifBlank { candidate.title },
+            posterUrl = old.posterUrl ?: candidate.posterUrl,
+            sizeBytes = old.sizeBytes ?: candidate.sizeBytes,
+            durationSeconds = old.durationSeconds ?: candidate.durationSeconds,
+            fromDom = old.fromDom || candidate.fromDom
+        )
+        if (merged == old) return current
+        return current.toMutableList().also { it[index] = merged }
+    }
+    val prepared = candidate.copy(
+        format = candidate.format.ifBlank {
+            detectedMediaFormat(candidate.url, candidate.kind)
+        }
+    )
+    if (current.size < BROWSER_MAX_VIDEOS) return current + prepared
+    val weakest = current.indices.minByOrNull { detectedVideoScore(current[it]) }
+        ?: return current
+    if (detectedVideoScore(prepared) <= detectedVideoScore(current[weakest])) {
+        return current
+    }
+    return current.filterIndexed { index, _ -> index != weakest } + prepared
+}
+
+fun addDetectedVideos(
+    current: List<DetectedVideo>,
+    candidates: List<DetectedVideo>
+): List<DetectedVideo> = candidates.fold(current) { acc, c -> addDetectedVideo(acc, c) }
+
+/**
+ * Itens "V|url|poster|titulo|duracaoSeg" do scan de DOM (vídeo de verdade:
+ * <video> currentSrc/src/source + poster). Campos vazios viram null/0.
+ * Título/poster vêm do DOM; nada é inventado.
+ */
+fun extractDomVideos(json: String, pageUrl: String): List<DetectedVideo> {
+    val out = mutableListOf<DetectedVideo>()
+    for (raw in extractJsonStrings(json)) {
+        if (!raw.startsWith("V|")) continue
+        val parts = raw.split("|")
+        if (parts.size < 2) continue
+        val url = resolveDomUrl(parts[1], pageUrl) ?: continue
+        val kind = classifyDetectedMedia(url) ?: continue
+        val poster = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+            ?.let { resolveDomUrl(it, pageUrl) }
+        val title = parts.getOrNull(3)?.trim().orEmpty()
+        val duration = parts.getOrNull(4)?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0 }
+        out += DetectedVideo(
+            url = url,
+            pageUrl = pageUrl,
+            title = title,
+            posterUrl = poster,
+            kind = kind,
+            format = detectedMediaFormat(url, kind),
+            durationSeconds = duration,
+            fromDom = true
+        )
+        if (out.size >= BROWSER_MAX_VIDEOS) break
+    }
+    return out
+}
+
+private fun resolveDomUrl(raw: String, pageUrl: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val url = if (isHttpUrl(trimmed)) {
+        trimmed
+    } else {
+        try {
+            java.net.URI(pageUrl).resolve(trimmed).toString()
+        } catch (_: Exception) {
+            null
+        }
+    } ?: return null
+    return url.takeIf { isHttpUrl(it) }
+}
+
+/** Strings de um array JSON simples (mesma leitura tolerante do sniff). */
+internal fun extractJsonStrings(json: String): List<String> {
+    if (json.length > 512_000) return emptyList()
+    val out = mutableListOf<String>()
+    var i = 0
+    while (i < json.length) {
+        if (json[i] != '"') {
+            i++
+            continue
+        }
+        i++
+        val sb = StringBuilder()
+        while (i < json.length && json[i] != '"') {
+            val c = json[i]
+            if (c == '\\' && i + 1 < json.length) {
+                val n = json[i + 1]
+                when (n) {
+                    '"', '\\', '/' -> { sb.append(n); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'u' -> {
+                        if (i + 5 < json.length) {
+                            val code = json.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar()); i += 6
+                            } else {
+                                i += 2
+                            }
+                        } else {
+                            i += 2
+                        }
+                    }
+                    else -> { sb.append(n); i += 2 }
+                }
+            } else {
+                sb.append(c); i++
+            }
+        }
+        i++
+        out += sb.toString()
+        if (out.size >= 400) break
+    }
+    return out
+}
+
+/** Host local/privado (loopback, RFC1918, link-local, .local, sem ponto). */
+fun isLocalOrPrivateHost(host: String?): Boolean {
+    val h = host?.trim()?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return true
+    if (h.isEmpty() || h == "localhost" || h.endsWith(".local")) return true
+    if (h.contains(':')) {
+        // IPv6: só loopback, link-local e ULA são locais; o resto é público.
+        return h == "::1" || h == "::" || h.startsWith("fe8") ||
+            h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") ||
+            h.startsWith("fc") || h.startsWith("fd")
+    }
+    val parts = h.split('.')
+    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+        val a = parts[0].toInt()
+        val b = parts[1].toInt()
+        return a == 10 || a == 127 || a == 0 ||
+            (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+            (a == 169 && b == 254) || (a == 100 && b in 64..127)
+    }
+    // Nome sem ponto (intranet/mDNS) não é host público.
+    return !h.contains('.')
+}
+
+private fun originOf(url: String): String? {
+    val scheme = schemeFromUrl(url) ?: return null
+    val host = hostFromUrl(url) ?: return null
+    val port = effectivePortFromUrl(url)
+    val defaultPort = if (scheme == "https") 443 else 80
+    val hostPart = if (host.contains(':')) "[$host]" else host
+    val portPart = if (port != null && port != defaultPort) ":$port" else ""
+    return "$scheme://$hostPart$portPart/"
+}
+
+/**
+ * Headers pra baixar o POSTER sem vazar credencial: os headers nasceram
+ * para a URL do vídeo, então Cookie só viaja se o poster for o MESMO host
+ * (mesma porta efetiva, sem downgrade — mesma política do motor); para
+ * outro host vão só User-Agent e Referer reduzido à origem da página
+ * (suprimido em downgrade https -> http). Null = não baixar: poster em
+ * host local/privado quando a página é pública (SSRF via <video poster>).
+ */
+fun posterRequestHeaders(
+    posterUrl: String,
+    videoUrl: String,
+    pageUrl: String,
+    videoHeaders: Map<String, String>
+): Map<String, String>? {
+    if (!isHttpUrl(posterUrl)) return null
+    val posterLocal = isLocalOrPrivateHost(hostFromUrl(posterUrl))
+    val pageLocal = isLocalOrPrivateHost(hostFromUrl(pageUrl))
+    if (posterLocal && !pageLocal) return null
+    val out = LinkedHashMap<String, String>()
+    videoHeaders["User-Agent"]?.takeIf { it.isNotBlank() }
+        ?.let { out["User-Agent"] = it }
+    val downgrade = schemeFromUrl(pageUrl) == "https" &&
+        schemeFromUrl(posterUrl) == "http"
+    if (!downgrade) {
+        originOf(pageUrl)?.let { out["Referer"] = it }
+    }
+    if (isSameHostNoDowngrade(videoUrl, posterUrl)) {
+        videoHeaders["Cookie"]?.takeIf { it.isNotBlank() }
+            ?.let { out["Cookie"] = it }
+    }
+    return out
+}
+
+/**
+ * Redirect do poster só é seguido sem downgrade https -> http e sem salto
+ * de host público para local/privado (página pública nunca alcança a LAN
+ * através do poster).
+ */
+fun posterRedirectAllowed(fromUrl: String, toUrl: String, pageUrl: String): Boolean {
+    if (!isHttpUrl(toUrl)) return false
+    if (schemeFromUrl(fromUrl) == "https" && schemeFromUrl(toUrl) == "http") {
+        return false
+    }
+    val toLocal = isLocalOrPrivateHost(hostFromUrl(toUrl))
+    if (toLocal && !isLocalOrPrivateHost(hostFromUrl(pageUrl))) return false
+    if (toLocal && !isLocalOrPrivateHost(hostFromUrl(fromUrl))) return false
+    return true
+}
+
+/** Duração pra exibição: "12:34" / "1:02:03"; null quando desconhecida. */
+fun formatVideoDuration(seconds: Double?): String? {
+    if (seconds == null || !seconds.isFinite() || seconds <= 0) return null
+    val total = seconds.toLong()
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) {
+        "%d:%02d:%02d".format(Locale.ROOT, h, m, s)
+    } else {
+        "%d:%02d".format(Locale.ROOT, m, s)
+    }
+}

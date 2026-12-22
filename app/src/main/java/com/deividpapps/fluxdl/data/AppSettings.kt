@@ -23,7 +23,9 @@ data class AppSettings(
     /** Navegador interno: true = User-Agent desktop. */
     val browserDesktopMode: Boolean = false,
     /** Histórico do navegador codificado (ver BrowserUtils); "" = vazio. */
-    val browserHistory: String = ""
+    val browserHistory: String = "",
+    /** Guias do navegador codificadas (ver BrowserTabs); "" = nenhuma. */
+    val browserTabs: String = ""
 )
 
 /** Preferências simples em SharedPreferences (sem dependência extra). */
@@ -49,7 +51,8 @@ class SettingsStore(context: Context) {
         pinnedIds = prefs.getStringSet("pinnedIds", emptySet())?.toSet() ?: emptySet(),
         safTreeUri = prefs.getString("safTreeUri", "") ?: "",
         browserDesktopMode = prefs.getBoolean("browserDesktopMode", false),
-        browserHistory = prefs.getString("browserHistory", "") ?: ""
+        browserHistory = prefs.getString("browserHistory", "") ?: "",
+        browserTabs = prefs.getString("browserTabs", "") ?: ""
     )
 
     private val updateLock = Any()
@@ -80,6 +83,7 @@ class SettingsStore(context: Context) {
                     "safTreeUri" -> edit.putString(key, next.safTreeUri)
                     "browserDesktopMode" -> edit.putBoolean(key, next.browserDesktopMode)
                     "browserHistory" -> edit.putString(key, next.browserHistory)
+                    "browserTabs" -> edit.putString(key, next.browserTabs)
                 }
             }
             edit.apply()
@@ -103,5 +107,6 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.safTreeUri != next.safTreeUri) keys += "safTreeUri"
     if (before.browserDesktopMode != next.browserDesktopMode) keys += "browserDesktopMode"
     if (before.browserHistory != next.browserHistory) keys += "browserHistory"
+    if (before.browserTabs != next.browserTabs) keys += "browserTabs"
     return keys
 }

@@ -59,6 +59,10 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -152,6 +156,12 @@ fun FluxAppRoute(
             SettingsCategory.entries.firstOrNull { it.name == name }
         }
         var showNew by remember { mutableStateOf(false) }
+        // Navegador aberto uma vez fica vivo (oculto e pausado) atrás das
+        // outras telas: voltar pra Home do app não perde guias/WebViews.
+        var browserOpened by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(screen) {
+            if (screen is Screen.Browser) browserOpened = true
+        }
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
         val snackbarHost = remember { SnackbarHostState() }
@@ -401,6 +411,38 @@ fun FluxAppRoute(
                 }
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
+                    if (browserOpened) {
+                        val browserVisible = screen is Screen.Browser
+                        Box(
+                            Modifier.fillMaxSize()
+                                .zIndex(if (browserVisible) 1f else 0f)
+                                .alpha(if (browserVisible) 1f else 0f)
+                                .then(
+                                    if (browserVisible) {
+                                        Modifier
+                                    } else {
+                                        // Oculto: sem toque nem acessibilidade.
+                                        Modifier.clearAndSetSemantics { }
+                                            .pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        awaitPointerEvent()
+                                                            .changes
+                                                            .forEach { it.consume() }
+                                                    }
+                                                }
+                                            }
+                                    }
+                                )
+                        ) {
+                            BrowserScreen(
+                                vm = vm,
+                                settings = state.settings,
+                                onExitToHome = goHome,
+                                visible = browserVisible
+                            )
+                        }
+                    }
                     when (val current = screen) {
                         is Screen.Home -> HomeScreen(
                             state = state,
@@ -409,11 +451,7 @@ fun FluxAppRoute(
                             onNewDownload = openNew,
                             onOpenFile = openFile
                         )
-                        is Screen.Browser -> BrowserScreen(
-                            vm = vm,
-                            settings = state.settings,
-                            onExitToHome = goHome
-                        )
+                        is Screen.Browser -> Unit
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,

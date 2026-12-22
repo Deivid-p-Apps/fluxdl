@@ -23,14 +23,26 @@ const val DOM_MAX_CANDIDATES = 200
 
 /**
  * Script de varredura de DOM (evaluateJavascript, sem JavascriptInterface).
- * Retorna um array JSON de strings prefixadas: M| (mídia video/audio/source
- * de vídeo/áudio), D| (link com download) ou A| (link comum). Limita a 200.
- * Streams blob:/MSE não são capturados.
+ * Retorna um array JSON de strings prefixadas: V| (vídeo com poster/título/
+ * duração), M| (mídia video/audio/source), D| (link com download) ou A|
+ * (link comum). Limita a 200. Streams blob:/MSE não são capturados.
  */
 const val DOM_SNIFF_SCRIPT = """(function(){try{
 var out=[];var MAX=200;
 function abs(u){try{var h=new URL(u,location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
 function add(p,u){if(out.length>=MAX)return;var h=abs(u);if(h)out.push(p+'|'+h)}
+function clean(s){return (s||'').replace(/[|\n\r]/g,' ').trim().slice(0,120)}
+var vids=document.querySelectorAll('video');
+for(var vi=0;vi<vids.length&&out.length<MAX;vi++){var v=vids[vi];
+var cands=[v.currentSrc||'',v.getAttribute('src')||''];
+var sos=v.querySelectorAll('source[src]');
+for(var si=0;si<sos.length;si++)cands.push(sos[si].getAttribute('src')||'');
+var h=null;
+for(var ci=0;ci<cands.length;ci++){h=abs(cands[ci]);if(h)break}
+if(!h)continue;
+var poster=abs(v.getAttribute('poster')||'')||'';
+var dur=(isFinite(v.duration)&&v.duration>0)?Math.round(v.duration):'';
+out.push('V|'+h+'|'+poster+'|'+clean(v.getAttribute('title')||v.getAttribute('aria-label')||document.title)+'|'+dur)}
 var m=document.querySelectorAll('video[src],audio[src],video source[src],audio source[src]');
 for(var i=0;i<m.length&&out.length<MAX;i++){add('M',m[i].getAttribute('src')||m[i].src)}
 var d=document.querySelectorAll('a[href][download]');

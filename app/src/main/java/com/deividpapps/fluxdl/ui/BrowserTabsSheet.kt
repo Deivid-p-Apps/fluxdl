@@ -1,0 +1,677 @@
+package com.deividpapps.fluxdl.ui
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.BrowserTabState
+import com.deividpapps.fluxdl.data.DetectedMediaKind
+import com.deividpapps.fluxdl.data.DetectedVideo
+import com.deividpapps.fluxdl.data.filterBrowserTabs
+import com.deividpapps.fluxdl.data.formatAddressForDisplay
+import com.deividpapps.fluxdl.data.formatVideoDuration
+import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.hostFromUrl
+import com.deividpapps.fluxdl.data.posterRedirectAllowed
+import com.deividpapps.fluxdl.data.posterRequestHeaders
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * Grade de guias estilo Chrome: miniatura capturada da página (quando há),
+ * senão inicial do host — nunca imagem inventada. Busca nas guias, fechar
+ * individual e nova guia.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TabsGridSheet(
+    tabs: List<BrowserTabState>,
+    activeId: String,
+    thumbnails: Map<String, Bitmap>,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+    onClose: (String) -> Unit,
+    onNewTab: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val shown = remember(tabs, query) { filterBrowserTabs(tabs, query) }
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = sheetMaxHeight)
+                .padding(horizontal = 20.dp).padding(bottom = 24.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = stringResource(R.string.browser_tabs_title, tabs.size),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onNewTab) {
+                    Icon(
+                        Icons.Filled.Add,
+                        contentDescription = stringResource(R.string.browser_new_tab)
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.close)
+                    )
+                }
+            }
+            if (tabs.size > 3) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(stringResource(R.string.browser_tabs_search)) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.extraLarge,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                )
+            }
+            if (shown.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.browser_tabs_no_result),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 24.dp)
+                )
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 150.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f, fill = false).padding(top = 8.dp)
+                ) {
+                    items(shown, key = { it.id }) { tab ->
+                        TabCard(
+                            tab = tab,
+                            selected = tab.id == activeId,
+                            thumbnail = thumbnails[tab.id],
+                            onSelect = { onSelect(tab.id) },
+                            onClose = { onClose(tab.id) }
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = onNewTab, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Add, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.browser_new_tab))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabCard(
+    tab: BrowserTabState,
+    selected: Boolean,
+    thumbnail: Bitmap?,
+    onSelect: () -> Unit,
+    onClose: () -> Unit
+) {
+    val host = hostFromUrl(tab.url)
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (selected) {
+                    Modifier.border(
+                        2.dp, MaterialTheme.colorScheme.primary,
+                        MaterialTheme.shapes.medium
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(MaterialTheme.shapes.medium)
+            // Sem mergeDescendants: o fechar é nó próprio do TalkBack.
+            .clickable(role = Role.Button, onClick = onSelect)
+    ) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, top = 6.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface) {
+                    Box(
+                        Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = (host ?: "F").removePrefix("www.")
+                                .take(1).uppercase(),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = tab.displayTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = stringResource(
+                            R.string.browser_close_tab, tab.displayTitle
+                        ),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(4f / 3f)
+                    .background(MaterialTheme.colorScheme.surface)
+            ) {
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Column(
+                        Modifier.fillMaxSize().padding(12.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (tab.hasPage) {
+                                formatAddressForDisplay(tab.url)
+                            } else {
+                                stringResource(R.string.browser_new_tab)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Folha de vídeos detectados (estilo 1DM): prévia tocável com VideoView
+ * (headers/cookies/referer), baixar só por ação do usuário. HLS/DASH são
+ * playlist/manifesto — o aviso diz que o motor baixa esse arquivo, não os
+ * segmentos unidos.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun VideosSheet(
+    videos: List<DetectedVideo>,
+    headersFor: (DetectedVideo) -> Map<String, String>,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+    onDownload: (DetectedVideo) -> Unit
+) {
+    var preview by remember { mutableStateOf<DetectedVideo?>(null) }
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        // Folha inteira rolável (cabeçalho + prévia + lista): em tela baixa
+        // ou fonte grande nada fica empurrado pra fora.
+        LazyColumn(
+            Modifier.fillMaxWidth().heightIn(max = sheetMaxHeight)
+                .padding(horizontal = 20.dp).padding(bottom = 24.dp)
+        ) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.browser_videos_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.close)
+                        )
+                    }
+                }
+            }
+            if (videos.isEmpty()) {
+                item {
+                    Column(
+                        Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            Icons.Filled.Movie,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = stringResource(R.string.browser_videos_empty_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(R.string.browser_videos_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                item {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.browser_videos_count, videos.size
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            preview = null
+                            onClear()
+                        }) {
+                            Text(stringResource(R.string.browser_clear_links))
+                        }
+                    }
+                }
+                val current = preview
+                if (current != null) {
+                    item {
+                        VideoPreview(
+                            video = current,
+                            headers = remember(current.url) { headersFor(current) },
+                            onClose = { preview = null }
+                        )
+                        Spacer(Modifier.height(12.dp))
+                    }
+                }
+                items(videos, key = { it.url }) { video ->
+                    VideoRow(
+                        video = video,
+                        headers = remember(video.url) { headersFor(video) },
+                        isPreviewing = preview?.url == video.url,
+                        onPreview = { preview = video },
+                        onDownload = { onDownload(video) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoRow(
+    video: DetectedVideo,
+    headers: Map<String, String>,
+    isPreviewing: Boolean,
+    onPreview: () -> Unit,
+    onDownload: () -> Unit
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PosterThumb(video = video, headers = headers)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = video.displayTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = listOfNotNull(
+                    video.format.ifBlank { null },
+                    video.host,
+                    formatVideoDuration(video.durationSeconds),
+                    video.sizeBytes?.takeIf { it > 0 }?.let { formatBytes(it) }
+                ).joinToString(" • ")
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (video.kind != DetectedMediaKind.VIDEO) {
+                    Text(
+                        text = stringResource(R.string.browser_video_playlist_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(onClick = onPreview, enabled = !isPreviewing) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.browser_video_preview))
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = onDownload) {
+                Icon(
+                    Icons.Filled.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    stringResource(
+                        if (video.kind == DetectedMediaKind.HLS) {
+                            R.string.browser_video_download_m3u8
+                        } else if (video.kind == DetectedMediaKind.DASH) {
+                            R.string.browser_video_download_mpd
+                        } else {
+                            R.string.browser_download_action
+                        }
+                    )
+                )
+            }
+        }
+    }
+}
+
+/** Poster real do DOM quando houver; senão ícone. Carga fora da main, teto. */
+@Composable
+private fun PosterThumb(video: DetectedVideo, headers: Map<String, String>) {
+    val posterUrl = video.posterUrl
+    val bitmap by produceState<Bitmap?>(null, posterUrl) {
+        value = if (posterUrl.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) { loadPosterBitmap(posterUrl, video, headers) }
+        }
+    }
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.size(width = 72.dp, height = 48.dp)
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Poster com headers POR DESTINO (cookie só same-host, ver
+ * [posterRequestHeaders]) e redirect manual: sem downgrade, sem salto
+ * público -> local, teto de saltos e de bytes.
+ */
+private fun loadPosterBitmap(
+    posterUrl: String,
+    video: DetectedVideo,
+    videoHeaders: Map<String, String>
+): Bitmap? {
+    var current = posterUrl
+    var hops = 0
+    while (true) {
+        val headers = posterRequestHeaders(
+            posterUrl = current,
+            videoUrl = video.url,
+            pageUrl = video.pageUrl,
+            videoHeaders = videoHeaders
+        ) ?: return null
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                instanceFollowRedirects = false
+                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            val code = conn.responseCode
+            if (code in intArrayOf(301, 302, 303, 307, 308)) {
+                if (hops >= 3) return null
+                val location = conn.getHeaderField("Location") ?: return null
+                val next = try {
+                    URI(current).resolve(location).toString()
+                } catch (_: Exception) {
+                    return null
+                }
+                if (!posterRedirectAllowed(current, next, video.pageUrl)) {
+                    return null
+                }
+                current = next
+                hops++
+                continue
+            }
+            if (code !in 200..299) return null
+            val bytes = conn.inputStream.use { input ->
+                val buffer = ByteArray(512 * 1024)
+                var total = 0
+                while (total < buffer.size) {
+                    val read = input.read(buffer, total, buffer.size - total)
+                    if (read < 0) break
+                    total += read
+                }
+                buffer.copyOf(total)
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 288 || bounds.outHeight / sample > 192) {
+                sample *= 2
+            }
+            return BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample }
+            )
+        } catch (_: Exception) {
+            return null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+}
+
+/** Prévia com VideoView/MediaPlayer; para ao fechar, trocar ou sair. */
+@Composable
+private fun VideoPreview(
+    video: DetectedVideo,
+    headers: Map<String, String>,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var error by remember(video.url) { mutableStateOf(false) }
+    Column {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                .clip(MaterialTheme.shapes.medium)
+                .background(Color.Black)
+        ) {
+            key(video.url) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setOnErrorListener { _, _, _ ->
+                                error = true
+                                true
+                            }
+                            setOnPreparedListener { it.start() }
+                            try {
+                                setVideoURI(Uri.parse(video.url), headers)
+                            } catch (_: Exception) {
+                                error = true
+                            }
+                        }
+                    },
+                    onRelease = { view ->
+                        try {
+                            view.stopPlayback()
+                        } catch (_: Exception) {
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            if (error) {
+                Box(
+                    Modifier.fillMaxSize().padding(20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.browser_video_preview_error),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = video.displayTitle,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onClose) {
+                Text(stringResource(R.string.close))
+            }
+        }
+    }
+    LaunchedEffect(video.url) { error = false }
+}
