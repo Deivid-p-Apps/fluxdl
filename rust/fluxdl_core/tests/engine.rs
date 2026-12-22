@@ -1960,7 +1960,14 @@ async fn start_integrity_server(data: Vec<u8>, mode: IntegrityMode) -> String {
                             None => body = data.clone(),
                         },
                         IntegrityMode::Chunked200WithinSegment => {
-                            if range.is_some() {
+                            if range == Some((0, 0)) {
+                                // Probe confirma ranges de verdade.
+                                status = "206 Partial Content";
+                                extra.push_str(&format!(
+                                    "Content-Range: bytes 0-0/{total}\r\n"
+                                ));
+                                body = data[..1].to_vec();
+                            } else if range.is_some() {
                                 // 200 chunked sem Content-Length, mas o
                                 // corpo cabe no segmento único: tem que
                                 // concluir segmentado, sem fallback single.
