@@ -30,6 +30,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn assert_file_eq(path: &PathBuf, expected: &[u8]) {
+    let got = std::fs::read(path).unwrap_or_default();
+    if got != expected {
+        let diff = got
+            .iter()
+            .zip(expected.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(got.len().min(expected.len()));
+        panic!(
+            "arquivo difere: {} bytes obtidos, {} esperados, primeira divergência em {diff}",
+            got.len(),
+            expected.len()
+        );
+    }
+}
+
 async fn start_server(state: Arc<Mutex<ServerState>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -45,14 +61,13 @@ async fn start_server(state: Arc<Mutex<ServerState>>) -> String {
                 let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
                 let is_head = request.starts_with("head ");
                 let range = parse_range(&request);
-                let (body, code, extra_headers, drop_after) = {
+                let (body, code, extra_headers, declared_len, drop_after) = {
                     let st = state.lock().unwrap();
                     let total = st.data.len();
-                    let mut body: Vec<u8> = Vec::new();
+                    let body: Vec<u8>;
                     let mut code = "200 OK";
                     let mut extra = String::new();
-                    let mut drop_after: Option<usize> = None;
-                    if st.etag.len() > 0 {
+                    if !st.etag.is_empty() {
                         extra.push_str(&format!("ETag: {}\r\n", st.etag));
                     }
                     extra.push_str("Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n");
@@ -75,7 +90,9 @@ async fn start_server(state: Arc<Mutex<ServerState>>) -> String {
                     } else {
                         body = st.data.clone();
                     }
-                    (body, code, extra, drop_after)
+                    // HEAD declara o tamanho do recurso, não o do corpo (vazio).
+                    let declared_len = if is_head { total } else { body.len() };
+                    (body, code, extra, declared_len, st.drop_after)
                 };
                 let should_drop = {
                     let mut st = state.lock().unwrap();
@@ -86,13 +103,13 @@ async fn start_server(state: Arc<Mutex<ServerState>>) -> String {
                         false
                     }
                 };
-                let content_length = body.len();
+                let content_length = declared_len;
                 let header = format!(
                     "HTTP/1.1 {code}\r\nContent-Length: {content_length}\r\n{extra_headers}Connection: close\r\n\r\n"
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
                 if should_drop {
-                    let cut = drop_after.unwrap_or(50_000).min(body.len());
+                    let cut = drop_after.max(1).min(body.len());
                     let _ = socket.write_all(&body[..cut]).await;
                     let _ = socket.flush().await;
                     let _ = socket.shutdown().await;
@@ -209,8 +226,7 @@ async fn segmented_complete_and_sha256() {
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
     assert_eq!(snap.actual_sha256.as_deref(), Some(expected.as_str()));
-    let got = std::fs::read(&out).unwrap();
-    assert_eq!(got, data);
+    assert_file_eq(&out, &data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +263,7 @@ async fn pause_and_resume() {
     engine.resume_download(&id, None).unwrap();
     let done = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
-    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert_file_eq(&out, &data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -269,7 +285,7 @@ async fn no_range_server_fallback() {
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
     assert!(!snap.supports_ranges);
-    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert_file_eq(&out, &data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -308,7 +324,7 @@ async fn changed_etag_restarts() {
     engine.resume_download(&id, None).unwrap();
     let done = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
-    assert_eq!(std::fs::read(&out).unwrap(), data_v2);
+    assert_file_eq(&out, &data_v2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -329,7 +345,7 @@ async fn dropped_connections_retry() {
     let id = engine.add_download(spec(url, &out, 4, None), None).unwrap();
     let snap = wait_for(&engine, &id, is_terminal, 40).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
-    assert_eq!(std::fs::read(&out).unwrap(), data);
+    assert_file_eq(&out, &data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
