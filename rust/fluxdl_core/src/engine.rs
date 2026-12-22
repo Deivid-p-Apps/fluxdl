@@ -3892,7 +3892,7 @@ fn default_port(scheme: &str) -> u16 {
 /// (`example.com:8443` não recebe credencial de `example.com`), com uma
 /// exceção: upgrade http->https nas portas padrão dos dois esquemas
 /// (80 -> 443) continua permitido. Sem PSL: comparação direta.
-pub /// Porta efetiva: explícita ou padrão do scheme (a versão do `url`
+/// Porta efetiva: explícita ou padrão do scheme (a versão do `url`
 /// aqui não expõe `port_or_known_port`).
 fn effective_port(url: &reqwest::Url) -> u16 {
     url.port().unwrap_or(match url.scheme() {
@@ -3903,7 +3903,7 @@ fn effective_port(url: &reqwest::Url) -> u16 {
     })
 }
 
-fn is_same_host_no_downgrade(
+pub fn is_same_host_no_downgrade(
     original_scheme: &str,
     original_host: &str,
     original_port: u16,
