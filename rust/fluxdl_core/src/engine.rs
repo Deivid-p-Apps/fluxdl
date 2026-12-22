@@ -587,7 +587,14 @@ impl CoreEngine {
     }
 
     fn target_for_row(&self, id: &str, row: &DownloadRow) -> Option<Arc<Target>> {
-        if let Some(t) = self.pending_targets.lock().unwrap().get(id).cloned() {
+        // O clone é ligado ANTES do `if let`: o guard temporário do
+        // scrutinee viveria durante todo o bloco, e o caminho stale abaixo
+        // precisa travar `pending_targets` de novo para remover o cache —
+        // com `Mutex` não-reentrante isso era deadlock determinístico
+        // (tick travado segurando o tick_lock, status DOWNLOADING para
+        // sempre) em toda retomada com arquivo apagado/substituído.
+        let pending = self.pending_targets.lock().unwrap().get(id).cloned();
+        if let Some(t) = pending {
             if !t.is_stale_path() {
                 return Some(t);
             }
@@ -599,7 +606,8 @@ impl CoreEngine {
             // então o próximo run_inner recomeça do zero. Sem caminho
             // (fd SAF) não há o que reabrir.
             self.pending_targets.lock().unwrap().remove(id);
-            if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+            let ctl = self.tasks.lock().unwrap().get(id).cloned();
+            if let Some(ctl) = ctl {
                 ctl.target_replaced.store(true, Ordering::Relaxed);
             }
         }
@@ -705,7 +713,11 @@ impl CoreEngine {
 
     pub fn pause_download(&self, id: &str) -> Result<(), String> {
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+        // Clones ligados antes dos blocos: guard temporário de scrutinee/
+        // expressão viveria durante o sync_data abaixo, segurando os locks
+        // de `tasks` e de `ctl.target` por toda a duração do fdatasync.
+        let ctl = self.tasks.lock().unwrap().get(id).cloned();
+        if let Some(ctl) = ctl {
             ctl.request_cancel();
             // Grava o progresso já alcançado (o worker confirma ao sair),
             // mas só o snapshot de ANTES do sync_data e só se ele confirmou
@@ -714,12 +726,9 @@ impl CoreEngine {
             // (o worker persiste o dele ao sair).
             let dl = ctl.downloaded.load(Ordering::Relaxed);
             if dl > row.downloaded_bytes {
-                let synced = ctl
-                    .target
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .is_some_and(|target| !target.is_stale_path() && target.sync());
+                let target = ctl.target.lock().unwrap().clone();
+                let synced =
+                    target.is_some_and(|target| !target.is_stale_path() && target.sync());
                 if synced {
                     let _ = self.db.set_fields(
                         id, None, None, Some(dl), None, None, None, None, None, None, None, None,
