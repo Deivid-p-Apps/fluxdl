@@ -1,0 +1,25 @@
+# Build
+.gradle/
+build/
+app/build/
+**/target/
+*.apk
+*.aab
+*.so
+
+# Nativos gerados no CI (Rust/UniFFI)
+app/src/main/jniLibs/
+app/build/generated/
+
+# Android / IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+.externalNativeBuild/
+.cxx/
+
+# Segredos — nunca versionar
+*.keystore
+keystore.properties
+.env
