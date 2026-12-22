@@ -50,9 +50,15 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +78,8 @@ import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.maskProxyForDisplay
 import com.deividpapps.fluxdl.data.readableFolderName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Subcategorias de Configurações: cada uma abre sua própria tela. */
 enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
@@ -335,6 +343,64 @@ private fun AccentSwatch(
     }
 }
 
+/**
+ * Slider com commit ao soltar, sem perder o valor: estado salvável
+ * sobrevive à rotação no meio do arrasto e o dispose (rotação/saída da
+ * tela antes do fim do gesto) comita se o valor local difere do
+ * persistido. Commit repetido é inofensivo (diff de settings ignora
+ * update sem mudança).
+ */
+@Composable
+private fun PersistedSlider(
+    value: Float,
+    persisted: Int,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    onValueChange: (Float) -> Unit,
+    onCommit: (Int) -> Unit
+) {
+    var dragging by rememberSaveable { mutableStateOf(false) }
+    val latestValue by rememberUpdatedState(value)
+    val latestPersisted by rememberUpdatedState(persisted)
+    val latestCommit by rememberUpdatedState(onCommit)
+    // Mudança externa (ex.: commit do dispose após rotação) reflete no
+    // slider quando não há arrasto em curso.
+    LaunchedEffect(persisted) {
+        if (!dragging && value.toInt() != persisted) {
+            onValueChange(persisted.toFloat())
+        }
+    }
+    // Rotação no meio do arrasto restaura dragging=true sem gesto
+    // nenhum em curso (o dispose já comitou o valor): sem resetar, o
+    // ressync acima ficava travado até o próximo arrasto completo.
+    // Roda depois do efeito de persisted na primeira composição, que
+    // ainda vê dragging=true e não atropela o valor restaurado antes
+    // de o commit do dispose refletir em persisted.
+    LaunchedEffect(Unit) {
+        if (dragging) dragging = false
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val local = latestValue.toInt()
+            if (local != latestPersisted) latestCommit(local)
+        }
+    }
+    Slider(
+        value = value,
+        onValueChange = {
+            dragging = true
+            onValueChange(it)
+        },
+        onValueChangeFinished = {
+            dragging = false
+            val local = value.toInt()
+            if (local != persisted) onCommit(local)
+        },
+        valueRange = valueRange,
+        steps = steps
+    )
+}
+
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
@@ -368,32 +434,44 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
             )
         }
         SectionCard(title = stringResource(R.string.connections)) {
+            // Estado local durante o arrasto; salvar+FFI só ao soltar
+            // (antes: prefs + setLimits + recomposição geral por passo).
+            var maxConcurrentLocal by rememberSaveable {
+                mutableFloatStateOf(settings.maxConcurrent.toFloat())
+            }
             SliderLabel(
                 label = stringResource(R.string.max_concurrent),
-                value = settings.maxConcurrent.toString()
+                value = maxConcurrentLocal.toInt().toString()
             )
-            Slider(
-                value = settings.maxConcurrent.toFloat(),
-                onValueChange = { v ->
-                    vm.updateSettings { it.copy(maxConcurrent = v.toInt().coerceIn(1, 8)) }
-                },
+            PersistedSlider(
+                value = maxConcurrentLocal,
+                persisted = settings.maxConcurrent,
                 valueRange = 1f..8f,
-                steps = 6
+                steps = 6,
+                onValueChange = { maxConcurrentLocal = it },
+                onCommit = { v ->
+                    vm.updateSettings { it.copy(maxConcurrent = v.coerceIn(1, 8)) }
+                }
             )
             Spacer(Modifier.height(8.dp))
+            var connectionsLocal by rememberSaveable {
+                mutableFloatStateOf(settings.defaultConnections.toFloat())
+            }
             SliderLabel(
                 label = stringResource(R.string.default_connections),
-                value = settings.defaultConnections.toString()
+                value = connectionsLocal.toInt().toString()
             )
-            Slider(
-                value = settings.defaultConnections.toFloat(),
-                onValueChange = { v ->
-                    vm.updateSettings {
-                        it.copy(defaultConnections = v.toInt().coerceIn(1, 32))
-                    }
-                },
+            PersistedSlider(
+                value = connectionsLocal,
+                persisted = settings.defaultConnections,
                 valueRange = 1f..32f,
-                steps = 30
+                steps = 30,
+                onValueChange = { connectionsLocal = it },
+                onCommit = { v ->
+                    vm.updateSettings {
+                        it.copy(defaultConnections = v.coerceIn(1, 32))
+                    }
+                }
             )
         }
         SectionCard(title = stringResource(R.string.global_speed_limit)) {
@@ -533,12 +611,14 @@ private fun StorageSettings(
 ) {
     val settings = state.settings
     val clearedFmt = stringResource(R.string.clear_completed_done)
-    val storageStats = remember {
-        try {
-            val stat = StatFs(Environment.getExternalStorageDirectory().path)
-            stat.availableBytes to stat.totalBytes
-        } catch (_: Exception) {
-            -1L to -1L
+    val storageStats by produceState(initialValue = -1L to -1L) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val stat = StatFs(Environment.getExternalStorageDirectory().path)
+                stat.availableBytes to stat.totalBytes
+            } catch (_: Exception) {
+                -1L to -1L
+            }
         }
     }
     val freeSpace = storageStats.first

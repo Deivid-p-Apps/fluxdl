@@ -22,17 +22,38 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dono único do motor Rust no processo: cria o [Engine] UniFFI, mantém a
  * lista de fotografias (StateFlow), aplica limites/widget de rede e garante
  * o trabalho em segundo plano (job UDT no Android 14+, FGS antes disso).
  */
+enum class EngineState { LOADING, READY, FAILED }
+
 object DownloadRuntime {
 
     @Volatile
     var engine: Engine? = null
         private set
+
+    private val _engineState = MutableStateFlow(EngineState.LOADING)
+    val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
+
+    // Reivindicação da subida do motor: quem ganha o CAS é o único a
+    // inicializar; os demais ou esperam (init, thread de fundo) ou só
+    // registram a intenção (initAsync, pode vir da main no retry).
+    // Fica true após READY; volta a false só após FAILED publicado.
+    private val initStarted = AtomicBoolean(false)
+
+    // Lock só do prepare(): chamado da composição, NÃO pode esperar o
+    // init() (carga nativa/SQLite/SAF) terminar. Antes os dois eram
+    // @Synchronized no mesmo objeto e a main ficava bloqueada no
+    // monitor durante toda a subida do motor.
+    private val prepareLock = Any()
+
+    @Volatile
+    private var prepared = false
 
     @Volatile
     var settingsStore: SettingsStore? = null
@@ -52,15 +73,95 @@ object DownloadRuntime {
     @Volatile
     private var lastBackgroundEnsureMs = 0L
 
-    @Synchronized
-    fun init(context: Context): Engine? {
-        engine?.let { return it }
+    /**
+     * Parte barata e síncrona (visibilidade, settings, canal). O motor em
+     * si — carga nativa, SQLite, listagem e retomada de cada item na fila
+     * com abertura de fd SAF — NÃO roda aqui: era o gargalo de abertura do
+     * app na main thread (Application.onCreate chamava init direto).
+     */
+    fun prepare(context: Context) {
+        // Fast-path: já preparado (Application.onCreate) => nem entra no
+        // lock nem refaz createChannel a cada chamada da UI.
+        if (prepared) return
+        synchronized(prepareLock) {
+            if (prepared) return
+            val appContext = context.applicationContext
+            // Antes de qualquer activity: visibilidade real p/ agendar UIDT.
+            DownloadJobService.trackVisibility(appContext)
+            if (settingsStore == null) settingsStore = SettingsStore(appContext)
+            if (targets == null) targets = OutputTargets(appContext)
+            DownloadNotifications.createChannel(appContext)
+            prepared = true
+        }
+    }
+
+    /**
+     * Sobe o motor fora da main; a UI mostra loading até READY/FAILED.
+     * Nunca bloqueia o chamador: o botão de retry chama da main e, se
+     * um serviço já estiver subindo o motor, entrar num lock aqui
+     * congelava a UI até a subida terminar. Quem perde o CAS delega a
+     * espera para IO — init() lá espera a subida em curso e, se ela
+     * falhar, faz a nova tentativa ele mesmo.
+     */
+    fun initAsync(context: Context) {
+        prepare(context)
         val appContext = context.applicationContext
-        // Antes de qualquer activity: visibilidade real p/ agendar UIDT.
-        DownloadJobService.trackVisibility(appContext)
-        if (settingsStore == null) settingsStore = SettingsStore(appContext)
-        if (targets == null) targets = OutputTargets(appContext)
-        DownloadNotifications.createChannel(appContext)
+        if (initStarted.compareAndSet(false, true)) {
+            _engineState.value = EngineState.LOADING
+            scope.launch { initClaimed(appContext) }
+        } else {
+            scope.launch { init(appContext) }
+        }
+    }
+
+    /**
+     * Nova tentativa após FAILED (botão na tela de erro): sem isto, uma
+     * falha transitória na subida deixava o app inutilizável até matar o
+     * processo. Seguro repetir: init() descarta o engine parcial com
+     * shutdown antes de recriar sobre o mesmo DB.
+     */
+    fun retryInit(context: Context) {
+        if (_engineState.value != EngineState.FAILED) return
+        initAsync(context)
+    }
+
+    /**
+     * Bloqueante: só de thread de fundo (serviços/receivers/repositório em
+     * IO). Quem chama da UI usa [initAsync] + [engineState].
+     */
+    fun init(context: Context): Engine? {
+        val appContext = context.applicationContext
+        while (true) {
+            // Só devolve motor pronto: o fast-path antigo retornava o
+            // engine ainda pela metade (atribuído antes de listDownloads
+            // e do loop de retomada), e uma pausa nesse instante era
+            // desfeita pelo resumeDownload do próprio init.
+            if (_engineState.value == EngineState.READY) {
+                engine?.let { return it }
+            }
+            if (initStarted.compareAndSet(false, true)) {
+                _engineState.value = EngineState.LOADING
+                return initClaimed(appContext)
+            }
+            // Outra thread está subindo: espera sem segurar lock
+            // nenhum. Se a subida falhar, o loop reivindica e tenta
+            // de novo nesta thread, como no @Synchronized antigo.
+            try {
+                Thread.sleep(25)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return engine?.takeIf {
+                    _engineState.value == EngineState.READY
+                }
+            }
+        }
+    }
+
+    /** Sobe o motor; só quem ganhou o CAS de [initStarted] entra aqui. */
+    private fun initClaimed(appContext: Context): Engine? {
+        if (_engineState.value == EngineState.READY) return engine
+        prepare(appContext)
+        var created: Engine? = null
         try {
             val listener = object : DownloadListener {
                 override fun onSnapshot(snapshot: DownloadSnapshot) {
@@ -68,7 +169,7 @@ object DownloadRuntime {
                 }
             }
             val dbFile = File(appContext.filesDir, "fluxdl.db")
-            val created = Engine(dbPath = dbFile.absolutePath, listener = listener)
+            created = Engine(dbPath = dbFile.absolutePath, listener = listener)
             engine = created
             val initial = created.listDownloads()
             synchronized(byId) {
@@ -98,18 +199,44 @@ object DownloadRuntime {
                 }
             }
             startWifiWatcher(appContext)
+            _engineState.value = EngineState.READY
             Log.i("FluxDL", "Motor Rust iniciado com ${initial.size} download(s)")
         } catch (t: Throwable) {
             Log.e("FluxDL", "Falha ao iniciar motor Rust", t)
+            // Engine parcial não pode ficar vivo sobre o mesmo DB:
+            // shutdown cancela workers/runtime antes de soltar a
+            // referência, senão o retry criaria um segundo motor
+            // disputando os mesmos downloads.
             engine = null
+            created?.let { partial ->
+                runCatching { partial.shutdown() }
+                    .onFailure { Log.w("FluxDL", "shutdown do motor parcial falhou", it) }
+            }
+            _engineState.value = EngineState.FAILED
+            // Libera nova tentativa (retryInit/initAsync/serviço) só
+            // depois de publicar FAILED: quem espera em init() não
+            // pode reivindicar e pôr LOADING antes deste FAILED.
+            initStarted.set(false)
         }
         return engine
     }
 
-    fun repository(): DownloadRepository? {
-        val e = engine ?: return null
-        val t = targets ?: return null
-        return EngineRepository(e, t, _snapshots)
+    /**
+     * Repositório sempre válido: as ações (chamadas em IO) esperam o motor
+     * subir em vez de a UI bloquear na criação ou receber repositório vazio
+     * porque o init assíncrono ainda não terminou.
+     */
+    fun repository(context: Context): DownloadRepository {
+        prepare(context)
+        val appContext = context.applicationContext
+        return EngineRepository(
+            engineProvider = {
+                init(appContext)
+                    ?: throw IllegalStateException("Motor Rust indisponível neste aparelho")
+            },
+            targetsProvider = { targets ?: OutputTargets(appContext) },
+            snapshots = _snapshots
+        )
     }
 
     /** O Rust duplica o fd; o fd original devolvido por openFd é fechado aqui. */
@@ -142,12 +269,32 @@ object DownloadRuntime {
             byId[snapshot.id] = snapshot
             publishLocked()
         }
-        if (snapshot.status == "COMPLETED") {
-            targets?.markComplete(snapshot.outputUri)
-        } else if (snapshot.status == "FAILED") {
-            targets?.markFailed(snapshot.outputUri)
+        // MediaStore/IPC fora da thread de callback do Rust: bloquear ela
+        // atrasava os próximos snapshots de progresso. Mas snapshot de
+        // progresso comum (~250 ms/download) não lança coroutine só para
+        // cair no freio de 5 s do ensureBackground: as mesmas portas dele
+        // são checadas aqui antes, e ele recheca dentro (corrida benigna
+        // no máximo lança uma coroutine a mais).
+        val terminal = snapshot.status == "COMPLETED" ||
+            snapshot.status == "FAILED"
+        if (!terminal) {
+            if (engine == null) return
+            val anyPending = _snapshots.value.any { isPendingStatus(it.status) }
+            val backgroundDue = if (anyPending) {
+                System.currentTimeMillis() - lastBackgroundEnsureMs >= 5_000
+            } else {
+                backgroundEnsured
+            }
+            if (!backgroundDue) return
         }
-        ensureBackground(context)
+        scope.launch {
+            if (snapshot.status == "COMPLETED") {
+                targets?.markComplete(snapshot.outputUri)
+            } else if (snapshot.status == "FAILED") {
+                targets?.markFailed(snapshot.outputUri)
+            }
+            ensureBackground(context)
+        }
     }
 
     private fun publishLocked() {
@@ -175,7 +322,7 @@ object DownloadRuntime {
         init(context) ?: return
         val settings = settingsStore?.current ?: return
         if (!settings.autoResume) return
-        val repo = repository() ?: return
+        val repo = repository(context)
         for (snap in _snapshots.value) {
             val should = snap.status == "QUEUED" ||
                 (includePaused && snap.status == "PAUSED") ||
@@ -254,13 +401,12 @@ object DownloadRuntime {
 
     // ---------- Somente Wi-Fi ----------
 
+    // Só é chamado pelo dono da reivindicação de init: flag simples basta.
     private var wifiWatcherStarted = false
 
     private fun startWifiWatcher(context: Context) {
-        synchronized(this) {
-            if (wifiWatcherStarted) return
-            wifiWatcherStarted = true
-        }
+        if (wifiWatcherStarted) return
+        wifiWatcherStarted = true
         scope.launch {
             while (true) {
                 delay(10_000)
@@ -290,7 +436,7 @@ object DownloadRuntime {
                 toResume = wifiPausedIds.toList()
                 wifiPausedIds.clear()
             }
-            val repo = repository() ?: return
+            val repo = repository(context)
             for (id in toResume) {
                 runCatching { repo.resume(id) }.onFailure { err ->
                     Log.w("FluxDL", "retomada por Wi-Fi falhou para $id", err)

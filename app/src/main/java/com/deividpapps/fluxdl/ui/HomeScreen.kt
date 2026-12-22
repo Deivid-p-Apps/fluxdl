@@ -73,6 +73,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +96,8 @@ import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -129,15 +133,44 @@ fun HomeScreen(
         return
     }
 
-    val freeSpace = remember {
-        try {
-            StatFs(Environment.getExternalStorageDirectory().path).availableBytes
-        } catch (_: Exception) {
-            -1L
+    // StatFs é syscall de IO: fora da main, valor chega sem travar frame.
+    val freeSpace by produceState(initialValue = -1L) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+            } catch (_: Exception) {
+                -1L
+            }
         }
     }
-    var updateLinkTarget by remember { mutableStateOf<UiDownload?>(null) }
-    var deleteTarget by remember { mutableStateOf<UiDownload?>(null) }
+    // Derivados vêm prontos do ViewModel (Dispatchers.Default): nada de
+    // refazer filtro/contagem/velocidade na composição a cada tick.
+    val activeCount = state.activeCount
+    val queuedCount = state.queuedCount
+    val filterCounts = state.filterCounts
+    val totalSpeed = state.totalSpeedBps
+    val selectionModeNow by rememberUpdatedState(state.selectionMode)
+    val cardClick = remember(vm, onOpenDetails) {
+        { item: UiDownload ->
+            if (selectionModeNow) vm.toggleSelect(item.id) else onOpenDetails(item.id)
+        }
+    }
+    val cardPause = remember(vm) { { id: String -> vm.pause(id) } }
+    val cardResume = remember(vm) { { id: String -> vm.resume(id) } }
+    val cardRetry = remember(vm) { { id: String -> vm.retry(id) } }
+    val cardCancel = remember(vm) { { id: String -> vm.cancel(id) } }
+    val cardPin = remember(vm) { { id: String -> vm.togglePin(id) } }
+    val cardSelect = remember(vm) { { id: String -> vm.enterSelection(id) } }
+    // Holders explícitos: os handlers abaixo são remember sem chaves e
+    // escrevem sempre no mesmo MutableState, então o card inalterado
+    // pula a recomposição do tick (lambda nova a cada recomposição da
+    // Home impedia o skip, mesmo com os demais handlers estáveis).
+    val updateLinkTarget = remember { mutableStateOf<UiDownload?>(null) }
+    val deleteTarget = remember { mutableStateOf<UiDownload?>(null) }
+    val cardDelete = remember { { item: UiDownload -> deleteTarget.value = item } }
+    val cardUpdateLink = remember {
+        { item: UiDownload -> updateLinkTarget.value = item }
+    }
     var deleteSelection by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -152,7 +185,7 @@ fun HomeScreen(
         ) {
             Column(Modifier.padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (state.downloads.any { it.isActive }) {
+                    if (activeCount > 0) {
                         LiveDot()
                         Spacer(Modifier.width(8.dp))
                     }
@@ -163,7 +196,7 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
-                        text = formatSpeed(state.totalSpeedBps),
+                        text = formatSpeed(totalSpeed),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
@@ -172,7 +205,7 @@ fun HomeScreen(
                 }
                 // Ocioso sem histórico: sem gráfico de pontinhos vazio
                 // ocupando o card; ele aparece quando há velocidade.
-                val showGraph = state.downloads.any { it.isActive } ||
+                val showGraph = activeCount > 0 ||
                     state.totalSpeedHistory.any { it > 0 }
                 AnimatedVisibility(
                     visible = showGraph,
@@ -188,14 +221,12 @@ fun HomeScreen(
                 Row(Modifier.fillMaxWidth()) {
                     StatCell(
                         label = stringResource(R.string.active_now),
-                        value = state.downloads.count { it.isActive }.toString(),
+                        value = activeCount.toString(),
                         modifier = Modifier.weight(1f)
                     )
                     StatCell(
                         label = stringResource(R.string.queued),
-                        value = state.downloads.count {
-                            it.status == "QUEUED" || it.status == "SCHEDULED"
-                        }.toString(),
+                        value = queuedCount.toString(),
                         modifier = Modifier.weight(1f)
                     )
                     StatCell(
@@ -314,7 +345,7 @@ fun HomeScreen(
                     } else {
                         null
                     },
-                    label = { Text("${stringResource(labelRes)} (${state.count(filter)})") }
+                    label = { Text("${stringResource(labelRes)} (${filterCounts[filter] ?: 0})") }
                 )
             }
         }
@@ -399,7 +430,7 @@ fun HomeScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        val list = state.filtered
+        val list = state.filteredDownloads
         if (state.downloads.isEmpty()) {
             EmptyState(
                 icon = Icons.Filled.Download,
@@ -437,33 +468,30 @@ fun HomeScreen(
                         selected = item.id in state.selectedIds,
                         pinned = item.id in state.settings.pinnedIds,
                         selectionMode = state.selectionMode,
-                        onClick = {
-                            if (state.selectionMode) vm.toggleSelect(item.id)
-                            else onOpenDetails(item.id)
-                        },
-                        onLongClick = { vm.enterSelection(item.id) },
-                        onPause = { vm.pause(item.id) },
-                        onResume = { vm.resume(item.id) },
-                        onRetry = { vm.retry(item.id) },
-                        onCancel = { vm.cancel(item.id) },
-                        onDelete = { deleteTarget = item },
-                        onUpdateLink = { updateLinkTarget = item },
-                        onTogglePin = { vm.togglePin(item.id) },
-                        onOpenFile = { onOpenFile(item) },
-                        onDetails = { onOpenDetails(item.id) }
+                        onClick = cardClick,
+                        onLongClick = cardSelect,
+                        onPause = cardPause,
+                        onResume = cardResume,
+                        onRetry = cardRetry,
+                        onCancel = cardCancel,
+                        onDelete = cardDelete,
+                        onUpdateLink = cardUpdateLink,
+                        onTogglePin = cardPin,
+                        onOpenFile = onOpenFile,
+                        onDetails = onOpenDetails
                     )
                 }
             }
         }
     }
 
-    updateLinkTarget?.let { target ->
+    updateLinkTarget.value?.let { target ->
         UpdateLinkDialog(
             initialUrl = target.url,
-            onDismiss = { updateLinkTarget = null },
+            onDismiss = { updateLinkTarget.value = null },
             onConfirm = { newUrl ->
                 vm.updateUrl(target.id, newUrl)
-                updateLinkTarget = null
+                updateLinkTarget.value = null
             }
         )
     }
@@ -505,10 +533,10 @@ fun HomeScreen(
         )
     }
 
-    deleteTarget?.let { target ->
+    deleteTarget.value?.let { target ->
         var deleteFile by remember(target.id) { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
+            onDismissRequest = { deleteTarget.value = null },
             title = { Text(stringResource(R.string.delete)) },
             text = {
                 Column {
@@ -525,7 +553,7 @@ fun HomeScreen(
                 Button(
                     onClick = {
                         vm.delete(target.id, deleteFile)
-                        deleteTarget = null
+                        deleteTarget.value = null
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -534,7 +562,7 @@ fun HomeScreen(
                 ) { Text(stringResource(R.string.delete)) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) {
+                TextButton(onClick = { deleteTarget.value = null }) {
                     Text(stringResource(R.string.cancel))
                 }
             }
@@ -589,17 +617,19 @@ private fun DownloadRowCard(
     selected: Boolean,
     pinned: Boolean,
     selectionMode: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onRetry: () -> Unit,
-    onCancel: () -> Unit,
-    onDelete: () -> Unit,
-    onUpdateLink: () -> Unit,
-    onTogglePin: () -> Unit,
-    onOpenFile: () -> Unit,
-    onDetails: () -> Unit,
+    // Handlers por id/item estáveis do pai: lambda nova por card a cada
+    // tick impedia o Compose de pular cards que não mudaram.
+    onClick: (UiDownload) -> Unit,
+    onLongClick: (String) -> Unit,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onDelete: (UiDownload) -> Unit,
+    onUpdateLink: (UiDownload) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onOpenFile: (UiDownload) -> Unit,
+    onDetails: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menu by remember(item.id) { mutableStateOf(false) }
@@ -633,10 +663,10 @@ private fun DownloadRowCard(
                 ).joinToString(", ")
             }
             .combinedClickable(
-                onClick = onClick,
+                onClick = { onClick(item) },
                 onLongClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongClick()
+                    onLongClick(item.id)
                 }
             )
     ) {
@@ -676,25 +706,25 @@ private fun DownloadRowCard(
                 // Ação primária óbvia por estado, em botão tonal de 48dp.
                 when (item.status) {
                     "DOWNLOADING", "VERIFYING" -> FilledTonalIconButton(
-                        onClick = onPause,
+                        onClick = { onPause(item.id) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
                     }
                     "PAUSED", "QUEUED", "SCHEDULED" -> FilledTonalIconButton(
-                        onClick = onResume,
+                        onClick = { onResume(item.id) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.resume))
                     }
                     "FAILED", "CANCELLED" -> FilledTonalIconButton(
-                        onClick = onRetry,
+                        onClick = { onRetry(item.id) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.retry))
                     }
                     "COMPLETED" -> FilledTonalIconButton(
-                        onClick = onOpenFile,
+                        onClick = { onOpenFile(item) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -715,13 +745,13 @@ private fun DownloadRowCard(
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.details)) },
                             leadingIcon = { Icon(Icons.Filled.OpenInNew, null) },
-                            onClick = { menu = false; onDetails() }
+                            onClick = { menu = false; onDetails(item.id) }
                         )
                         if (item.status == "COMPLETED") {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.open_file)) },
                                 leadingIcon = { Icon(Icons.Filled.OpenInNew, null) },
-                                onClick = { menu = false; onOpenFile() }
+                                onClick = { menu = false; onOpenFile(item) }
                             )
                         }
                         DropdownMenuItem(
@@ -732,12 +762,12 @@ private fun DownloadRowCard(
                                     null
                                 )
                             },
-                            onClick = { menu = false; onTogglePin() }
+                            onClick = { menu = false; onTogglePin(item.id) }
                         )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.update_link)) },
                             leadingIcon = { Icon(Icons.Filled.Link, null) },
-                            onClick = { menu = false; onUpdateLink() }
+                            onClick = { menu = false; onUpdateLink(item) }
                         )
                         DropdownMenuItem(
                             text = {
@@ -752,7 +782,7 @@ private fun DownloadRowCard(
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             },
-                            onClick = { menu = false; onDelete() }
+                            onClick = { menu = false; onDelete(item) }
                         )
                     }
                 }

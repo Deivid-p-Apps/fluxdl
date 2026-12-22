@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.DrawerValue
@@ -69,7 +70,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.DownloadCategory
-import com.deividpapps.fluxdl.data.EmptyDownloadRepository
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.SettingsStore
 import com.deividpapps.fluxdl.data.UiDownload
@@ -110,33 +110,35 @@ fun FluxAppRoute(
     onConsumePendingUrl: () -> Unit
 ) {
     val context = LocalContext.current
-    val repo = remember {
-        DownloadRuntime.init(context)
-        DownloadRuntime.repository() ?: EmptyDownloadRepository()
-    }
+    // Sem init bloqueante na composição: o motor sobe em IO desde a
+    // Application; aqui só preparamos o barato e o repositório espera
+    // o motor nas ações (em IO), nunca no toque.
+    val repo = remember { DownloadRuntime.repository(context) }
     val store = remember {
-        DownloadRuntime.settingsStore ?: SettingsStore(context).also {
-            // settingsStore é único no runtime; este fallback só evita nulo.
-        }
+        DownloadRuntime.prepare(context)
+        DownloadRuntime.settingsStore ?: SettingsStore(context)
     }
     val vm: FluxViewModel = viewModel(
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return FluxViewModel(repo, store) as T
+                return FluxViewModel(repo, store, DownloadRuntime.engineState) as T
             }
         }
     )
     val state by vm.state.collectAsStateWithLifecycle()
 
     FluxTheme(settings = state.settings) {
-        if (DownloadRuntime.engine == null) {
+        if (state.engineFailed) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 EmptyState(
                     icon = Icons.Filled.Error,
                     title = stringResource(R.string.engine_unavailable),
                     description = stringResource(R.string.engine_unavailable_desc),
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize(),
+                    actionLabel = stringResource(R.string.retry),
+                    actionIcon = Icons.Filled.Refresh,
+                    onAction = { DownloadRuntime.retryInit(context) }
                 )
             }
             return@FluxTheme
@@ -154,6 +156,11 @@ fun FluxAppRoute(
         val scope = rememberCoroutineScope()
         val snackbarHost = remember { SnackbarHostState() }
         val targets = remember { OutputTargets(context) }
+        // Callbacks estáveis: lambda nova a cada tick de progresso fazia
+        // a tela inteira (inclusive a WebView) recompor junto.
+        val goHome = remember { { screen = Screen.Home } }
+        val openDetails = remember { { id: String -> screen = Screen.Details(id) } }
+        val openNew = remember { { showNew = true } }
 
         // Pasta SAF opcional (Configurações -> Armazenamento).
         val folderLauncher = rememberLauncherForActivityResult(
@@ -183,6 +190,14 @@ fun FluxAppRoute(
                 context.startActivity(Intent.createChooser(intent, download.fileName))
             } catch (_: Exception) {
             }
+        }
+
+        val openFile = remember { { d: UiDownload -> openDownloadFile(d) } }
+        val openCategory = remember {
+            { c: SettingsCategory -> settingsCategoryName = c.name }
+        }
+        val feedback = remember {
+            { message: String -> scope.launch { snackbarHost.showSnackbar(message) }; Unit }
         }
 
         LaunchedEffect(pendingUrl) {
@@ -216,8 +231,15 @@ fun FluxAppRoute(
             gesturesEnabled = screen == Screen.Home || drawerState.isOpen,
             drawerContent = {
                 ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
+                    // Derivados prontos do ViewModel (Default): o tick
+                    // de progresso não recalcula nada aqui.
                     DrawerContent(
-                        state = state,
+                        activeCount = state.activeCount,
+                        categoryCounts = state.categoryCounts,
+                        pinned = state.pinnedDownloads,
+                        recent = state.recentDownloads,
+                        totalSpeedBps = state.totalSpeedBps,
+                        selectedCategory = state.category,
                         currentScreen = screen,
                         onHome = {
                             vm.setCategory(null)
@@ -383,31 +405,29 @@ fun FluxAppRoute(
                         is Screen.Home -> HomeScreen(
                             state = state,
                             vm = vm,
-                            onOpenDetails = { screen = Screen.Details(it) },
-                            onNewDownload = { showNew = true },
-                            onOpenFile = { openDownloadFile(it) }
+                            onOpenDetails = openDetails,
+                            onNewDownload = openNew,
+                            onOpenFile = openFile
                         )
                         is Screen.Browser -> BrowserScreen(
                             vm = vm,
                             settings = state.settings,
-                            onExitToHome = { screen = Screen.Home }
+                            onExitToHome = goHome
                         )
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,
                             category = settingsCategory,
-                            onOpenCategory = { settingsCategoryName = it.name },
+                            onOpenCategory = openCategory,
                             onChooseFolder = { folderLauncher.launch(null) },
-                            onFeedback = { message ->
-                                scope.launch { snackbarHost.showSnackbar(message) }
-                            }
+                            onFeedback = feedback
                         )
                         is Screen.Details -> DetailsScreen(
                             state = state,
                             vm = vm,
                             downloadId = current.id,
-                            onOpenFile = { openDownloadFile(it) },
-                            onBack = { screen = Screen.Home }
+                            onOpenFile = openFile,
+                            onBack = goHome
                         )
                     }
                 }
@@ -437,7 +457,12 @@ fun FluxAppRoute(
 
 @Composable
 private fun DrawerContent(
-    state: FluxUiState,
+    activeCount: Int,
+    categoryCounts: Map<DownloadCategory, Int>,
+    pinned: List<UiDownload>,
+    recent: List<UiDownload>,
+    totalSpeedBps: Long,
+    selectedCategory: DownloadCategory?,
     currentScreen: Screen,
     onHome: () -> Unit,
     onBrowser: () -> Unit,
@@ -463,7 +488,7 @@ private fun DrawerContent(
                 )
                 Text(
                     stringResource(R.string.speed_total) + ": " +
-                        com.deividpapps.fluxdl.data.formatSpeed(state.totalSpeedBps),
+                        com.deividpapps.fluxdl.data.formatSpeed(totalSpeedBps),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
@@ -476,16 +501,16 @@ private fun DrawerContent(
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.home)) },
             icon = { Icon(Icons.Filled.Home, null) },
-            badge = if (state.downloads.any { it.isActive }) {
+            badge = if (activeCount > 0) {
                 {
                     Badge {
-                        Text(state.downloads.count { it.isActive }.toString())
+                        Text(activeCount.toString())
                     }
                 }
             } else {
                 null
             },
-            selected = currentScreen is Screen.Home && state.category == null,
+            selected = currentScreen is Screen.Home && selectedCategory == null,
             onClick = onHome
         )
         NavigationDrawerItem(
@@ -511,7 +536,7 @@ private fun DrawerContent(
         )
         Spacer(Modifier.height(8.dp))
         DownloadCategory.entries.forEach { category ->
-            val count = state.downloads.count { it.category == category }
+            val count = categoryCounts[category] ?: 0
             NavigationDrawerItem(
                 label = { Text(stringResource(categoryLabelRes(category))) },
                 icon = {
@@ -525,12 +550,11 @@ private fun DrawerContent(
                 } else {
                     null
                 },
-                selected = currentScreen is Screen.Home && state.category == category,
+                selected = currentScreen is Screen.Home && selectedCategory == category,
                 onClick = { onCategory(category) }
             )
         }
 
-        val pinned = state.downloads.filter { it.id in state.settings.pinnedIds }
         if (pinned.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
             HorizontalDivider()
@@ -571,7 +595,6 @@ private fun DrawerContent(
             }
         }
 
-        val recent = state.downloads.sortedByDescending { it.createdAtMs }.take(6)
         if (recent.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
             HorizontalDivider()

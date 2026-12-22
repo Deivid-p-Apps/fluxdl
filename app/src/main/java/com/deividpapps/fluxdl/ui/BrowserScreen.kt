@@ -88,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -105,6 +106,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -230,8 +232,16 @@ fun BrowserScreen(
     // URL atual sobrevive à rotação: a WebView recriada recarrega esta URL
     // (startUrl do AndroidView já prefere currentUrl).
     var currentUrl by rememberSaveable { mutableStateOf("") }
+    // WebView só nasce na primeira navegação: abrir o navegador mostra a
+    // home interna no primeiro frame, sem custo de criação da WebView
+    // (nem o flash branco dela) no clique.
+    var webViewCreated by rememberSaveable {
+        mutableStateOf(startUrl != null || isHttpUrl(currentUrl))
+    }
     var pageTitle by remember { mutableStateOf("") }
-    var progress by remember { mutableIntStateOf(0) }
+    // Estado sem delegação: onProgressChanged dispara por ponto percentual
+    // e ler isso na composição recompunha a tela inteira do navegador.
+    val progressState = remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var pageError by remember { mutableStateOf<String?>(null) }
@@ -267,7 +277,7 @@ fun BrowserScreen(
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
     }
-    val isLoading = progress in 1..99
+    val isLoading by remember { derivedStateOf { progressState.intValue in 1..99 } }
     val hasPage = isHttpUrl(currentUrl)
 
     fun toast(message: String) {
@@ -317,9 +327,14 @@ fun BrowserScreen(
         if (rendererGone) {
             currentUrl = normalized
             rendererGone = false
+            webViewCreated = true
             webViewGeneration++
-        } else {
+        } else if (webViewHolder.webView != null) {
             webViewHolder.webView?.loadUrl(normalized)
+        } else {
+            // Primeira navegação: a factory nasce já com esta URL.
+            currentUrl = normalized
+            webViewCreated = true
         }
     }
 
@@ -698,7 +713,7 @@ fun BrowserScreen(
             Box(Modifier.fillMaxWidth().height(2.dp)) {
                 if (isLoading) {
                     LinearProgressIndicator(
-                        progress = { progress / 100f },
+                        progress = { progressState.intValue / 100f },
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.fillMaxSize()
@@ -707,24 +722,29 @@ fun BrowserScreen(
             }
         }
 
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        val browserBg = MaterialTheme.colorScheme.background
+        Box(
+            Modifier.weight(1f).fillMaxWidth()
+                .background(browserBg)
+        ) {
             if (rendererGone) {
                 BrowserErrorOverlay(
                     message = rendererGoneMsg,
                     onRetry = {
                         rendererGone = false
                         pageError = null
-                        progress = 0
+                        progressState.intValue = 0
                         canGoBack = false
                         canGoForward = false
                         webViewGeneration++
                     },
                     onDismiss = null
                 )
-            } else {
+            } else if (webViewCreated) {
                 key(webViewGeneration) {
                     AndroidView(
                         factory = { ctx -> createBrowserWebView(
+                            backgroundColor = browserBg.toArgb(),
                             ctx = ctx,
                             holder = webViewHolder,
                             desktopMode = settings.browserDesktopMode,
@@ -746,7 +766,7 @@ fun BrowserScreen(
                                         homeReturnsToPage = false
                                         currentUrl = ""
                                         webViewHolder.pageUrl = ""
-                                        progress = 100
+                                        progressState.intValue = 100
                                     } else if (url.isNotBlank()) {
                                         val changed = url != currentUrl
                                         currentUrl = url
@@ -775,7 +795,7 @@ fun BrowserScreen(
                                         syncAddressDisplay()
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
-                                        progress = 100
+                                        progressState.intValue = 100
                                         if (pageError == null) {
                                             vm.recordBrowserHistory(url, pageTitle)
                                             scanDom(view)
@@ -789,20 +809,20 @@ fun BrowserScreen(
                                         syncAddressDisplay()
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
-                                        if (!isReload && progress >= 100) scanDom(view)
+                                        if (!isReload && progressState.intValue >= 100) scanDom(view)
                                     }
                                 },
-                                onProgress = { progress = it },
+                                onProgress = { progressState.intValue = it },
                                 onTitle = { title ->
                                     if (title.isNotBlank()) pageTitle = title
                                 },
                                 onSslError = {
                                     pageError = sslErrorMsg
-                                    progress = 100
+                                    progressState.intValue = 100
                                 },
                                 onMainFrameError = {
                                     pageError = loadErrorMsg
-                                    progress = 100
+                                    progressState.intValue = 100
                                 },
                                 onMainFrameHttpError = { pageError = httpErrorMsg },
                                 onSniffCandidate = { url, pageUrl ->
@@ -828,7 +848,7 @@ fun BrowserScreen(
                                     mainHandler.post {
                                         rendererGone = true
                                         pageError = null
-                                        progress = 100
+                                        progressState.intValue = 100
                                         canGoBack = false
                                         canGoForward = false
                                         webViewHolder.webView = null
@@ -890,6 +910,7 @@ fun BrowserScreen(
                                 }
                             )
                         ) },
+                        update = { view -> view.setBackgroundColor(browserBg.toArgb()) },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1902,6 +1923,7 @@ private class BrowserWebViewCallbacks(
  */
 @SuppressLint("SetJavaScriptEnabled")
 private fun createBrowserWebView(
+    backgroundColor: Int,
     ctx: android.content.Context,
     holder: WebViewHolder,
     desktopMode: Boolean,
@@ -1909,6 +1931,9 @@ private fun createBrowserWebView(
     callbacks: BrowserWebViewCallbacks
 ): WebView {
     val webView = WebView(ctx)
+    // Fundo do tema ANTES de settings/load: WebView nasce branca e o
+    // primeiro frame vazava como flash branco em tema escuro.
+    webView.setBackgroundColor(backgroundColor)
     holder.webView = webView
 
     val defaultUa = webView.settings.userAgentString.orEmpty()

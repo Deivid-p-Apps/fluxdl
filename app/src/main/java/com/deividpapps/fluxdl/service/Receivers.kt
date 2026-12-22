@@ -59,11 +59,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         DownloadRuntime.scope.launch {
             try {
                 DownloadRuntime.init(appContext)
-                val repo = DownloadRuntime.repository()
-                if (repo == null) {
-                    Log.w(TAG, "ação de notificação sem motor disponível: $action")
-                    return@launch
-                }
+                val repo = DownloadRuntime.repository(appContext)
                 val result = when (action) {
                     ACTION_PAUSE -> runCatching { repo.pause(id) }
                     ACTION_RESUME -> runCatching { repo.resume(id) }

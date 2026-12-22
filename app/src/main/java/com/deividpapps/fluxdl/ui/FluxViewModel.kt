@@ -18,12 +18,19 @@ import com.deividpapps.fluxdl.data.applyFilters
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.matchesFilter
 import com.deividpapps.fluxdl.data.toUi
+import com.deividpapps.fluxdl.service.EngineState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,21 +48,74 @@ data class FluxUiState(
     val totalSpeedHistory: List<Float> = emptyList(),
     val histories: Map<String, List<Float>> = emptyMap(),
     val chunks: List<ChunkInfo> = emptyList(),
-    val message: String? = null
-) {
-    val filtered: List<UiDownload>
-        get() = applyFilters(downloads, filter, category, query, sort)
+    val message: String? = null,
+    val engineFailed: Boolean = false,
+    // Derivados calculados no ViewModel em Dispatchers.Default a cada
+    // snapshot: antes eram getters/remember chaveados pela lista nova de
+    // cada tick (~250 ms), recalculando filtro/contagens/ordenação na
+    // composição da Home e do drawer.
+    val filteredDownloads: List<UiDownload> = emptyList(),
+    val activeCount: Int = 0,
+    val queuedCount: Int = 0,
+    val filterCounts: Map<DownloadFilter, Int> = emptyMap(),
+    val categoryCounts: Map<DownloadCategory, Int> = emptyMap(),
+    val pinnedDownloads: List<UiDownload> = emptyList(),
+    val recentDownloads: List<UiDownload> = emptyList(),
+    val totalSpeedBps: Long = 0L
+)
 
-    fun count(filter: DownloadFilter): Int =
-        downloads.count { com.deividpapps.fluxdl.data.matchesFilter(it, filter) }
-
+/** Derivados de uma lista de downloads (função pura, testada). */
+data class DerivedDownloads(
+    val filtered: List<UiDownload>,
+    val activeCount: Int,
+    val queuedCount: Int,
+    val filterCounts: Map<DownloadFilter, Int>,
+    val categoryCounts: Map<DownloadCategory, Int>,
+    val pinned: List<UiDownload>,
+    val recent: List<UiDownload>,
     val totalSpeedBps: Long
-        get() = downloads.filter { it.isActive }.sumOf { it.speedBps }
-}
+)
+
+fun deriveDownloads(
+    downloads: List<UiDownload>,
+    filter: DownloadFilter,
+    category: DownloadCategory?,
+    query: String,
+    sort: SortMode,
+    pinnedIds: Set<String>
+): DerivedDownloads = DerivedDownloads(
+    filtered = applyFilters(downloads, filter, category, query, sort),
+    activeCount = downloads.count { it.isActive },
+    queuedCount = downloads.count { it.status == "QUEUED" || it.status == "SCHEDULED" },
+    filterCounts = DownloadFilter.entries.associateWith { f ->
+        downloads.count { matchesFilter(it, f) }
+    },
+    categoryCounts = DownloadCategory.entries.associateWith { cat ->
+        downloads.count { it.category == cat }
+    },
+    pinned = downloads.filter { it.id in pinnedIds },
+    recent = downloads.sortedByDescending { it.createdAtMs }.take(6),
+    totalSpeedBps = downloads.filter { it.isActive }.sumOf { it.speedBps }
+)
+
+/** Snapshot já transformado em Default, com os parâmetros usados. */
+private data class MappedSnapshots(
+    val ui: List<UiDownload>,
+    val totalHistory: List<Float>,
+    val histories: Map<String, List<Float>>,
+    val derived: DerivedDownloads,
+    val filter: DownloadFilter,
+    val category: DownloadCategory?,
+    val query: String,
+    val sort: SortMode,
+    val pinnedIds: Set<String>
+)
 
 class FluxViewModel(
     private val repo: DownloadRepository,
-    private val store: SettingsStore
+    private val store: SettingsStore,
+    private val engineState: StateFlow<EngineState> =
+        MutableStateFlow(EngineState.READY)
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(FluxUiState(settings = store.current))
@@ -64,28 +124,138 @@ class FluxViewModel(
     init {
         viewModelScope.launch {
             store.flow.collect { settings ->
+                val pinnedChanged =
+                    _state.value.settings.pinnedIds != settings.pinnedIds
                 _state.update { it.copy(settings = settings) }
+                // Fixados do drawer dependem de pinnedIds: sem snapshot
+                // novo (app ocioso) o derivado ficaria velho.
+                if (pinnedChanged) scheduleDerivedRecompute()
             }
         }
         viewModelScope.launch {
-            repo.snapshots.collect { snaps ->
-                val ui = snaps.map { it.toUi() }
-                _state.update { st ->
-                    val totalSpeed = ui.filter { it.isActive }.sumOf { it.speedBps }
-                    val histories = st.histories.toMutableMap()
+            engineState.collect { es ->
+                _state.update {
+                    it.copy(
+                        engineFailed = es == EngineState.FAILED,
+                        // Retry após FAILED volta a mostrar loading em
+                        // vez de uma Home vazia enganosa.
+                        loading = es == EngineState.LOADING &&
+                            it.downloads.isEmpty()
+                    )
+                }
+            }
+        }
+        // Transformação (map de todos os snapshots + históricos +
+        // derivados) fora da main: callbacks do Rust chegam a cada
+        // ~250 ms por download e rodar isso na main roubava frame de
+        // toque/animação.
+        var histories: Map<String, List<Float>> = emptyMap()
+        var totalHistory: List<Float> = emptyList()
+        viewModelScope.launch {
+            repo.snapshots
+                .distinctUntilChanged()
+                .map { snaps ->
+                    val ui = snaps.map { it.toUi() }
+                    val st = _state.value
+                    val pinnedIds = store.current.pinnedIds
+                    val derived = deriveDownloads(
+                        ui, st.filter, st.category, st.query, st.sort, pinnedIds
+                    )
+                    val nextHistories = histories.toMutableMap()
                     for (d in ui) {
                         if (d.isActive) {
-                            histories[d.id] =
-                                ((histories[d.id] ?: emptyList()) + (d.speedBps / 1024f)).takeLast(90)
+                            nextHistories[d.id] =
+                                ((nextHistories[d.id] ?: emptyList()) +
+                                    (d.speedBps / 1024f)).takeLast(90)
                         }
                     }
-                    st.copy(
-                        downloads = ui,
-                        loading = false,
-                        totalSpeedHistory = (st.totalSpeedHistory + (totalSpeed / 1024f)).takeLast(90),
-                        histories = histories,
-                        selectedIds = st.selectedIds.intersect(ui.map { it.id }.toSet())
+                    histories = nextHistories
+                    totalHistory =
+                        (totalHistory + (derived.totalSpeedBps / 1024f)).takeLast(90)
+                    MappedSnapshots(
+                        ui, totalHistory, histories, derived,
+                        st.filter, st.category, st.query, st.sort, pinnedIds
                     )
+                }
+                .flowOn(Dispatchers.Default)
+                .collect { mapped ->
+                    _state.update { st ->
+                        st.copy(
+                            downloads = mapped.ui,
+                            // Lista vazia inicial não é "sem downloads":
+                            // é o motor ainda subindo em IO.
+                            loading = engineState.value ==
+                                EngineState.LOADING,
+                            totalSpeedHistory = mapped.totalHistory,
+                            histories = mapped.histories,
+                            selectedIds = st.selectedIds
+                                .intersect(mapped.ui.map { it.id }.toSet()),
+                            filteredDownloads = mapped.derived.filtered,
+                            activeCount = mapped.derived.activeCount,
+                            queuedCount = mapped.derived.queuedCount,
+                            filterCounts = mapped.derived.filterCounts,
+                            categoryCounts = mapped.derived.categoryCounts,
+                            pinnedDownloads = mapped.derived.pinned,
+                            recentDownloads = mapped.derived.recent,
+                            totalSpeedBps = mapped.derived.totalSpeedBps
+                        )
+                    }
+                    // Filtro/busca/pin mudou enquanto o snapshot era
+                    // transformado: o derivado aplicado já nasceu velho.
+                    val now = _state.value
+                    if (now.filter != mapped.filter ||
+                        now.category != mapped.category ||
+                        now.query != mapped.query ||
+                        now.sort != mapped.sort ||
+                        now.settings.pinnedIds != mapped.pinnedIds
+                    ) {
+                        scheduleDerivedRecompute()
+                    }
+                }
+        }
+    }
+
+    /**
+     * Recalcula derivados fora da main quando só os parâmetros mudam
+     * (filtro/categoria/busca/ordenação/pin). A guarda de identidade +
+     * parâmetros impede aplicar resultado velho sobre snapshot mais novo.
+     */
+    // Só o recompute mais recente interessa: digitar na busca lançava
+    // um job por tecla e os velhos rodavam até o fim só para a guarda
+    // descartar o resultado.
+    private var derivedJob: Job? = null
+
+    private fun scheduleDerivedRecompute() {
+        val captured = _state.value
+        derivedJob?.cancel()
+        derivedJob = viewModelScope.launch(Dispatchers.Default) {
+            val derived = deriveDownloads(
+                captured.downloads, captured.filter, captured.category,
+                captured.query, captured.sort, captured.settings.pinnedIds
+            )
+            // deriveDownloads é CPU sem suspensão: sem isto, job
+            // cancelado no meio ainda aplicaria o resultado.
+            ensureActive()
+            _state.update { st ->
+                if (st.downloads === captured.downloads &&
+                    st.filter == captured.filter &&
+                    st.category == captured.category &&
+                    st.query == captured.query &&
+                    st.sort == captured.sort &&
+                    st.settings.pinnedIds == captured.settings.pinnedIds
+                ) {
+                    st.copy(
+                        filteredDownloads = derived.filtered,
+                        activeCount = derived.activeCount,
+                        queuedCount = derived.queuedCount,
+                        filterCounts = derived.filterCounts,
+                        categoryCounts = derived.categoryCounts,
+                        pinnedDownloads = derived.pinned,
+                        recentDownloads = derived.recent,
+                        totalSpeedBps = derived.totalSpeedBps
+                    )
+                } else {
+                    st
                 }
             }
         }
@@ -109,18 +279,22 @@ class FluxViewModel(
 
     fun setFilter(filter: DownloadFilter) {
         _state.update { it.copy(filter = filter) }
+        scheduleDerivedRecompute()
     }
 
     fun setCategory(category: DownloadCategory?) {
         _state.update { it.copy(category = category) }
+        scheduleDerivedRecompute()
     }
 
     fun setQuery(query: String) {
         _state.update { it.copy(query = query) }
+        scheduleDerivedRecompute()
     }
 
     fun setSort(sort: SortMode) {
         _state.update { it.copy(sort = sort) }
+        scheduleDerivedRecompute()
     }
 
     fun toggleSelect(id: String) {
@@ -208,10 +382,18 @@ class FluxViewModel(
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val before = store.current
         store.update(transform)
         val s = store.current
-        io {
-            repo.setLimits(s.maxConcurrent, s.globalSpeedBps, s.proxy.ifBlank { null })
+        // Tema/accent/histórico não precisam de FFI: setLimits só quando
+        // um limite de verdade mudou (antes era a cada toque em settings).
+        if (before.maxConcurrent != s.maxConcurrent ||
+            before.globalSpeedBps != s.globalSpeedBps ||
+            before.proxy != s.proxy
+        ) {
+            io {
+                repo.setLimits(s.maxConcurrent, s.globalSpeedBps, s.proxy.ifBlank { null })
+            }
         }
     }
 

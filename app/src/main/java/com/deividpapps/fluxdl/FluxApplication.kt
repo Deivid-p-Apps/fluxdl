@@ -6,6 +6,8 @@ import com.deividpapps.fluxdl.service.DownloadRuntime
 class FluxApplication : Application() {
     override fun onCreate() {
         super.onCreate()
-        DownloadRuntime.init(this)
+        // Motor Rust (nativo + SQLite + retomada) fora da main thread:
+        // bloquear aqui atrasava o primeiro frame e todo toque inicial.
+        DownloadRuntime.initAsync(this)
     }
 }

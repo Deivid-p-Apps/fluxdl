@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="splash_bg">#151515</color>
+    <!-- Claro: background do tema (#F6F6F6); escuro em values-night. -->
+    <color name="splash_bg">#F6F6F6</color>
     <color name="ic_launcher_background">#140A0A</color>
     <color name="accent_default">#66BB8A</color>
 </resources>

@@ -7,7 +7,6 @@ import com.deividpapps.fluxdl.core.DownloadSpec
 import com.deividpapps.fluxdl.core.Engine
 import com.deividpapps.fluxdl.core.ProbeOutcome
 import com.deividpapps.fluxdl.core.ProbeResult
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -46,10 +45,15 @@ interface DownloadRepository {
 }
 
 class EngineRepository(
-    private val engine: Engine,
-    private val targets: OutputTargets,
+    private val engineProvider: () -> Engine,
+    private val targetsProvider: () -> OutputTargets,
     override val snapshots: StateFlow<List<DownloadSnapshot>>
 ) : DownloadRepository {
+
+    // Resolvidos por chamada (em IO): o motor sobe assíncrono na abertura
+    // e a primeira ação espera ele em vez de falhar ou travar a UI.
+    private val engine: Engine get() = engineProvider()
+    private val targets: OutputTargets get() = targetsProvider()
 
     /** O Rust faz dup do fd; a posse do fd original é sempre do Kotlin. */
     private fun closeQuietly(fd: Int) {
@@ -188,44 +192,4 @@ class EngineRepository(
     override fun setLimits(maxConcurrent: Int, globalSpeedBps: Long, proxy: String?) {
         engine.setLimits(maxConcurrent, globalSpeedBps, proxy?.ifBlank { null })
     }
-}
-
-/** Usado apenas se a biblioteca Rust falhar ao carregar (erro visível na UI). */
-class EmptyDownloadRepository : DownloadRepository {
-    override val snapshots: StateFlow<List<DownloadSnapshot>> =
-        MutableStateFlow(emptyList())
-
-    private fun unavailable(): Nothing =
-        throw IllegalStateException("Motor Rust indisponível neste aparelho")
-
-    override fun probe(url: String, headers: Map<String, String>, proxy: String?): ProbeResult =
-        unavailable()
-
-    override fun probeOutcome(
-        url: String,
-        headers: Map<String, String>,
-        proxy: String?
-    ): ProbeOutcome = unavailable()
-
-    override fun add(
-        url: String,
-        fileName: String,
-        connections: Int,
-        priority: Int,
-        perItemSpeedBps: Long,
-        expectedSha256: String?,
-        headers: Map<String, String>,
-        scheduledAtMs: Long,
-        proxy: String?,
-        safTreeUri: String
-    ): String = unavailable()
-
-    override fun pause(id: String) = unavailable()
-    override fun resume(id: String) = unavailable()
-    override fun retry(id: String) = unavailable()
-    override fun cancel(id: String) = unavailable()
-    override fun delete(id: String, deleteFile: Boolean) = unavailable()
-    override fun updateUrl(id: String, newUrl: String) = unavailable()
-    override fun chunkMap(id: String): List<ChunkInfo> = unavailable()
-    override fun setLimits(maxConcurrent: Int, globalSpeedBps: Long, proxy: String?) = Unit
 }

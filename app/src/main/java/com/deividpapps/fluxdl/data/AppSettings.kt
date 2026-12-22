@@ -52,23 +52,56 @@ class SettingsStore(context: Context) {
         browserHistory = prefs.getString("browserHistory", "") ?: ""
     )
 
+    private val updateLock = Any()
+
     fun update(transform: (AppSettings) -> AppSettings) {
-        val next = transform(_flow.value)
-        _flow.value = next
-        prefs.edit()
-            .putString("themeMode", next.themeMode)
-            .putString("accent", next.accent)
-            .putBoolean("wifiOnly", next.wifiOnly)
-            .putInt("maxConcurrent", next.maxConcurrent)
-            .putInt("defaultConnections", next.defaultConnections)
-            .putLong("globalSpeedBps", next.globalSpeedBps)
-            .putBoolean("notifications", next.notifications)
-            .putString("proxy", next.proxy)
-            .putBoolean("autoResume", next.autoResume)
-            .putStringSet("pinnedIds", next.pinnedIds)
-            .putString("safTreeUri", next.safTreeUri)
-            .putBoolean("browserDesktopMode", next.browserDesktopMode)
-            .putString("browserHistory", next.browserHistory)
-            .apply()
+        // Lock: histórico do navegador, pin e settings podem atualizar de
+        // threads diferentes; sem ele, uma escrita apaga a outra.
+        synchronized(updateLock) {
+            val before = _flow.value
+            val next = transform(before)
+            if (next == before) return
+            _flow.value = next
+            // Só o que mudou: antes cada toque reescrevia os 13 campos
+            // (inclusive o histórico inteiro) no SharedPreferences.
+            val edit = prefs.edit()
+            for (key in changedSettingsKeys(before, next)) {
+                when (key) {
+                    "themeMode" -> edit.putString(key, next.themeMode)
+                    "accent" -> edit.putString(key, next.accent)
+                    "wifiOnly" -> edit.putBoolean(key, next.wifiOnly)
+                    "maxConcurrent" -> edit.putInt(key, next.maxConcurrent)
+                    "defaultConnections" -> edit.putInt(key, next.defaultConnections)
+                    "globalSpeedBps" -> edit.putLong(key, next.globalSpeedBps)
+                    "notifications" -> edit.putBoolean(key, next.notifications)
+                    "proxy" -> edit.putString(key, next.proxy)
+                    "autoResume" -> edit.putBoolean(key, next.autoResume)
+                    "pinnedIds" -> edit.putStringSet(key, next.pinnedIds)
+                    "safTreeUri" -> edit.putString(key, next.safTreeUri)
+                    "browserDesktopMode" -> edit.putBoolean(key, next.browserDesktopMode)
+                    "browserHistory" -> edit.putString(key, next.browserHistory)
+                }
+            }
+            edit.apply()
+        }
     }
+}
+
+/** Chaves persistidas que mudaram entre duas configurações (puro, testado). */
+fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
+    val keys = mutableListOf<String>()
+    if (before.themeMode != next.themeMode) keys += "themeMode"
+    if (before.accent != next.accent) keys += "accent"
+    if (before.wifiOnly != next.wifiOnly) keys += "wifiOnly"
+    if (before.maxConcurrent != next.maxConcurrent) keys += "maxConcurrent"
+    if (before.defaultConnections != next.defaultConnections) keys += "defaultConnections"
+    if (before.globalSpeedBps != next.globalSpeedBps) keys += "globalSpeedBps"
+    if (before.notifications != next.notifications) keys += "notifications"
+    if (before.proxy != next.proxy) keys += "proxy"
+    if (before.autoResume != next.autoResume) keys += "autoResume"
+    if (before.pinnedIds != next.pinnedIds) keys += "pinnedIds"
+    if (before.safTreeUri != next.safTreeUri) keys += "safTreeUri"
+    if (before.browserDesktopMode != next.browserDesktopMode) keys += "browserDesktopMode"
+    if (before.browserHistory != next.browserHistory) keys += "browserHistory"
+    return keys
 }
