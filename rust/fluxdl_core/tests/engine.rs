@@ -399,7 +399,6 @@ struct TestServerConfig {
     redirect_to: Option<String>,
     redirect_on_path: Option<String>,
     redirect_set_cookie: Option<String>,
-    require_cookie: None,
     require_cookie: Option<String>,
 }
 
