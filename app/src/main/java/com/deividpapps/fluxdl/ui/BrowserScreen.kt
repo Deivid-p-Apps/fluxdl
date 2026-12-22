@@ -94,8 +94,11 @@ import com.deividpapps.fluxdl.data.addSniffCandidate
 import com.deividpapps.fluxdl.data.buildBrowserHeaders
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.deriveDownloadFileName
+import com.deividpapps.fluxdl.data.DOM_SNIFF_SCRIPT
+import com.deividpapps.fluxdl.data.addSniffCandidates
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.extractDomCandidates
+import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
@@ -107,19 +110,9 @@ private data class PendingBrowserDownload(
     val url: String,
     val fileName: String,
     val headers: Map<String, String>,
-    val autoProbe: Boolean = true
+    val autoProbe: Boolean = true,
+    val fileNameFromDisposition: Boolean = false
 )
-
-private const val DOM_SNIFF_SCRIPT = """(function(){try{
-var out=[];
-function abs(u){try{var h=new URL(u,location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
-function add(p,u){var h=abs(u);if(h)out.push(p+'|'+h)}
-var m=document.querySelectorAll('video[src],audio[src],source[src]');
-for(var i=0;i<m.length;i++){add('M',m[i].getAttribute('src')||m[i].src)}
-var a=document.querySelectorAll('a[href]');
-for(var j=0;j<a.length;j++){var el=a[j];var u=el.getAttribute('href');if(!u)continue;add(el.hasAttribute('download')?'D':'A',u)}
-return out;
-}catch(e){return [];}})()"""
 
 private class FileChooserHolder {
     var callback: ValueCallback<Array<Uri>>? = null
@@ -190,6 +183,7 @@ fun BrowserScreen(
     var menuOpen by remember { mutableStateOf(false) }
     var rendererGone by remember { mutableStateOf(false) }
     var webViewGeneration by remember { mutableIntStateOf(0) }
+    var lastDomScanUrl by remember { mutableStateOf("") }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
@@ -274,16 +268,17 @@ fun BrowserScreen(
     fun scanDom(view: WebView?) {
         val wv = view ?: return
         val pageUrl = webViewHolder.pageUrl
-        if (pageUrl.isBlank()) return
+        if (pageUrl.isBlank() || pageUrl == lastDomScanUrl) return
+        lastDomScanUrl = pageUrl
         try {
             wv.evaluateJavascript(DOM_SNIFF_SCRIPT) { raw ->
                 // Callback na main thread; descarta se a página já mudou.
                 if (pageUrl == webViewHolder.pageUrl) {
-                    var list = sniffedState.value
-                    for (u in extractDomCandidates(raw.orEmpty(), pageUrl)) {
-                        list = addSniffCandidate(list, u, pageUrl)
+                    val urls = extractDomCandidates(raw.orEmpty(), pageUrl)
+                    if (urls.isNotEmpty()) {
+                        sniffedState.value =
+                            addSniffCandidates(sniffedState.value, urls, pageUrl)
                     }
-                    sniffedState.value = list
                 }
             }
         } catch (_: Exception) {
@@ -591,6 +586,7 @@ fun BrowserScreen(
                                         val changed = pageUrl != currentUrlState.value
                                         currentUrlState.value = pageUrl
                                         webViewHolder.pageUrl = pageUrl
+                                        lastDomScanUrl = ""
                                         sniffedState.value = emptyList()
                                         if (changed) {
                                             pageTitleState.value = ""
@@ -644,7 +640,9 @@ fun BrowserScreen(
                                         }
                                         canGoBackState.value = view?.canGoBack() == true
                                         canGoForwardState.value = view?.canGoForward() == true
-                                        if (!isReload) scanDom(view)
+                                        if (!isReload && progressState.value >= 100) {
+                                            scanDom(view)
+                                        }
                                     }
                                 }
 
@@ -834,7 +832,10 @@ fun BrowserScreen(
                                 if (!isHttpUrl(url)) {
                                     errorState.value = blobUnsupportedMsg
                                 } else {
-                                    val fileName = deriveDownloadFileName(url, contentDisposition)
+                                    val dispositionName =
+                                        fileNameFromContentDisposition(contentDisposition)
+                                    val fileName = dispositionName
+                                        ?: deriveDownloadFileName(url, contentDisposition)
                                     val referer = currentUrlState.value
                                         .takeIf { it.isNotBlank() && it != url }
                                     val headers = buildBrowserHeaders(
@@ -846,8 +847,12 @@ fun BrowserScreen(
                                         },
                                         referer = referer
                                     )
-                                    pendingState.value =
-                                        PendingBrowserDownload(url, fileName, headers)
+                                    pendingState.value = PendingBrowserDownload(
+                                        url = url,
+                                        fileName = fileName,
+                                        headers = headers,
+                                        fileNameFromDisposition = dispositionName != null
+                                    )
                                 }
                             }
 
@@ -1039,6 +1044,7 @@ fun BrowserScreen(
             onDismiss = { pendingState.value = null },
             initialFileName = pending.fileName,
             initialHeaders = pending.headers,
+            initialNameFromDisposition = pending.fileNameFromDisposition,
             cookieProvider = { url ->
                 try {
                     CookieManager.getInstance().getCookie(url)

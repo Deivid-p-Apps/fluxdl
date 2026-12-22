@@ -3,6 +3,7 @@ package com.deividpapps.fluxdl.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -51,12 +52,15 @@ import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
+import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
-import com.deividpapps.fluxdl.data.isSameHostNoDowngrade
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
+import com.deividpapps.fluxdl.data.schemeFromUrl
+import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
     NOW(R.string.now, 0L),
@@ -74,6 +78,7 @@ fun NewDownloadSheet(
     onDismiss: () -> Unit,
     initialFileName: String? = null,
     initialHeaders: Map<String, String> = emptyMap(),
+    initialNameFromDisposition: Boolean = false,
     cookieProvider: (String) -> String? = { null },
     autoProbe: Boolean = false
 ) {
@@ -106,7 +111,9 @@ fun NewDownloadSheet(
     var localError by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
     // Em autoProbe=true o botão Adicionar aguarda o probe terminar (ou falhar).
-    var probeResolved by remember(initialUrl, autoProbe) { mutableStateOf(!autoProbe) }
+    var probeResolved by remember(initialUrl, autoProbe) {
+        mutableStateOf(!autoProbe || initialUrl.isBlank())
+    }
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
@@ -147,48 +154,53 @@ fun NewDownloadSheet(
         localError = null
         probeInfo = null
         probing = true
+        val headersAtStart = headersText
         scope.launch {
             val result = vm.probeResult(trimmed, parseHeadersText(headersText))
             probing = false
             probeResolved = true
             result.onSuccess { info ->
-                val finalUrl = info.finalUrl.trim()
-                    .takeIf { it.isNotEmpty() } ?: trimmed
-                val cookie = if (!isSameHostNoDowngrade(trimmed, finalUrl)) {
-                    try {
+                // Descarta resultado obsoleto se o usuário mudou a URL no meio.
+                if (shouldApplyProbeResult(url, trimmed)) {
+                    val finalUrl = info.finalUrl.trim()
+                        .takeIf { it.isNotEmpty() } ?: trimmed
+                    val managerCookie = try {
                         cookieProvider(finalUrl)
                     } catch (_: Exception) {
                         null
                     }
-                } else {
-                    null
-                }
-                val resolution = resolveProbeOutcome(
-                    initialUrl = trimmed,
-                    currentFileName = fileName,
-                    userEditedName = userEditedName,
-                    currentHeadersText = headersText,
-                    finalUrl = finalUrl,
-                    contentDisposition = info.contentDisposition,
-                    cookieForFinalHost = cookie
-                )
-                url = resolution.url
-                headersText = resolution.headersText
-                if (!userEditedName) {
-                    fileName = resolution.fileName
-                    // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
-                    nameEdited = true
-                }
-                val size = formatBytes(info.totalBytes)
-                val ranges = if (info.supportsRanges) rangesYes else rangesNo
-                val mime = info.contentType
-                    ?.substringBefore(';')
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                probeInfo = if (mime != null) {
-                    probeDetailsFmt.format(size, ranges, mime)
-                } else {
-                    sizeDetectedFmt.format(size, ranges)
+                    val jarCookies = probeCookiesForUrl(info.cookiesJson, finalUrl)
+                    val resolution = resolveProbeOutcome(
+                        initialUrl = trimmed,
+                        currentFileName = fileName,
+                        userEditedName = userEditedName,
+                        currentHeadersText = headersAtStart,
+                        finalUrl = finalUrl,
+                        contentDisposition = info.contentDisposition,
+                        cookieForFinalHost = managerCookie,
+                        probeCookies = jarCookies,
+                        nameFromDisposition = initialNameFromDisposition
+                    )
+                    url = resolution.url
+                    if (headersText == headersAtStart) {
+                        headersText = resolution.headersText
+                    }
+                    if (!userEditedName) {
+                        fileName = resolution.fileName
+                        // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
+                        nameEdited = true
+                    }
+                    val size = formatBytes(info.totalBytes)
+                    val ranges = if (info.supportsRanges) rangesYes else rangesNo
+                    val mime = info.contentType
+                        ?.substringBefore(';')
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                    probeInfo = if (mime != null) {
+                        probeDetailsFmt.format(size, ranges, mime)
+                    } else {
+                        sizeDetectedFmt.format(size, ranges)
+                    }
                 }
             }.onFailure { t ->
                 reportError(probeFailedFmt.format(t.message ?: t.javaClass.simpleName))
@@ -434,5 +446,46 @@ fun NewDownloadSheet(
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+/**
+ * Extrai do cookies_json (host -> nome -> {value, secure, path, expires_at})
+ * os cookies aplicáveis à URL final (host exato, Secure/Path/expiração).
+ */
+private fun probeCookiesForUrl(
+    cookiesJson: String,
+    url: String,
+    nowSecs: Long = System.currentTimeMillis() / 1000
+): Map<String, String> {
+    if (cookiesJson.isBlank()) return emptyMap()
+    val host = hostFromUrl(url) ?: return emptyMap()
+    val scheme = schemeFromUrl(url) ?: return emptyMap()
+    val path = try {
+        Uri.parse(url).path ?: "/"
+    } catch (_: Exception) {
+        "/"
+    }
+    return try {
+        val root = JSONObject(cookiesJson)
+        val hostObj = root.optJSONObject(host) ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        val keys = hostObj.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val obj = hostObj.optJSONObject(name) ?: continue
+            val value = obj.optString("value", "")
+            val secure = obj.optBoolean("secure", false)
+            val cookiePath = obj.optString("path", "/").ifBlank { "/" }
+            val hasExp = obj.has("expires_at") && !obj.isNull("expires_at")
+            val expiresAt = if (hasExp) obj.optLong("expires_at") else null
+            if (secure && scheme == "http") continue
+            if (expiresAt != null && nowSecs >= expiresAt) continue
+            if (!path.startsWith(cookiePath)) continue
+            out[name] = value
+        }
+        out
+    } catch (_: Exception) {
+        emptyMap()
     }
 }

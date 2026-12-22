@@ -54,7 +54,7 @@ class OutputTargets(private val context: Context) {
     }
 
     fun create(fileName: String, safTreeUri: String): Created {
-        // 1) Pasta SAF escolhida pelo usuário.
+        // 1) Pasta SAF escolhida pelo usuário (nome único " (n)" em duplicidade).
         if (safTreeUri.isNotBlank()) {
             var createdUri: Uri? = null
             try {
@@ -62,14 +62,28 @@ class OutputTargets(private val context: Context) {
                 val parent = DocumentsContract.buildDocumentUriUsingTree(
                     treeUri, DocumentsContract.getTreeDocumentId(treeUri)
                 )
-                createdUri = DocumentsContract.createDocument(
-                    context.contentResolver, parent, mimeFor(fileName), fileName
-                )
-                if (createdUri != null) {
-                    val fd = context.contentResolver.openFileDescriptor(createdUri, "rw")
-                        ?.detachFd() ?: -1
-                    if (fd >= 0) return Created(createdUri.toString(), null, fd)
-                    deleteUriQuietly(createdUri)
+                val stem = fileName.substringBeforeLast('.', fileName)
+                val ext = fileName.substringAfterLast('.', "")
+                for (attempt in 0 until 20) {
+                    val candidate = if (attempt == 0) {
+                        fileName
+                    } else if (ext.isEmpty()) {
+                        "$stem ($attempt)"
+                    } else {
+                        "$stem ($attempt).$ext"
+                    }
+                    val docUri = DocumentsContract.createDocument(
+                        context.contentResolver, parent, mimeFor(candidate), candidate
+                    )
+                    if (docUri != null) {
+                        createdUri = docUri
+                        val fd = context.contentResolver.openFileDescriptor(docUri, "rw")
+                            ?.detachFd() ?: -1
+                        if (fd >= 0) return Created(docUri.toString(), null, fd)
+                        deleteUriQuietly(docUri)
+                        createdUri = null
+                        break
+                    }
                 }
             } catch (_: Exception) {
                 deleteUriQuietly(createdUri)

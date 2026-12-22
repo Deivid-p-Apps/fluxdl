@@ -19,6 +19,27 @@ const val BROWSER_HOME_URL = "https://www.google.com/"
 const val BROWSER_SEARCH_URL_PREFIX = "https://www.google.com/search?q="
 const val BROWSER_MAX_HISTORY = 50
 const val BROWSER_MAX_SNIFFED = 100
+const val DOM_MAX_JSON_CHARS = 256 * 1024
+const val DOM_MAX_CANDIDATES = 200
+
+/**
+ * Script de varredura de DOM (evaluateJavascript, sem JavascriptInterface).
+ * Retorna um array JSON de strings prefixadas: M| (mídia video/audio/source
+ * de vídeo/áudio), D| (link com download) ou A| (link comum). Limita a 200.
+ * Streams blob:/MSE não são capturados.
+ */
+const val DOM_SNIFF_SCRIPT = """(function(){try{
+var out=[];var MAX=200;
+function abs(u){try{var h=new URL(u,location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
+function add(p,u){if(out.length>=MAX)return;var h=abs(u);if(h)out.push(p+'|'+h)}
+var m=document.querySelectorAll('video[src],audio[src],video source[src],audio source[src]');
+for(var i=0;i<m.length&&out.length<MAX;i++){add('M',m[i].getAttribute('src')||m[i].src)}
+var d=document.querySelectorAll('a[href][download]');
+for(var k=0;k<d.length&&out.length<MAX;k++){add('D',d[k].getAttribute('href'))}
+var a=document.querySelectorAll('a[href]:not([download])');
+for(var j=0;j<a.length&&out.length<MAX;j++){var u=a[j].getAttribute('href');if(!u)continue;add('A',u)}
+return out;
+}catch(e){return [];}})()"""
 
 const val FALLBACK_DESKTOP_USER_AGENT: String =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -334,13 +355,71 @@ data class ProbeResolution(
     val headersText: String
 )
 
+/** Retorna true se o resultado do probe ainda se aplica à URL atual do sheet. */
+fun shouldApplyProbeResult(currentUrl: String, probedUrl: String): Boolean =
+    currentUrl.trim() == probedUrl.trim()
+
+private fun parseCookieHeaderPairs(raw: String?): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    if (raw.isNullOrBlank()) return out
+    for (part in raw.split(';')) {
+        val p = part.trim()
+        if (p.isEmpty()) continue
+        val eq = p.indexOf('=')
+        if (eq <= 0) {
+            out[p] = ""
+        } else {
+            val name = p.substring(0, eq).trim()
+            if (name.isNotEmpty()) out[name] = p.substring(eq + 1).trim()
+        }
+    }
+    return out
+}
+
+private fun formatCookieHeaderValue(cookies: Map<String, String>): String? {
+    if (cookies.isEmpty()) return null
+    return cookies.entries
+        .sortedBy { it.key }
+        .joinToString("; ") { (k, v) -> if (v.isEmpty()) k else "$k=$v" }
+}
+
+private fun extractCookieHeaderValue(headersText: String): String? {
+    for (raw in headersText.lineSequence()) {
+        val line = raw.trimEnd('\r')
+        val idx = line.indexOf(':')
+        if (idx > 0 && line.substring(0, idx).trim().equals("Cookie", ignoreCase = true)) {
+            return line.substring(idx + 1).trim()
+        }
+    }
+    return null
+}
+
+/** Remove/substitui apenas a linha Cookie:, preservando as demais. */
+fun replaceCookieHeader(headersText: String, cookie: String?): String {
+    val kept = headersText.lineSequence()
+        .filter { it.isNotBlank() }
+        .filterNot { line ->
+            val idx = line.indexOf(':')
+            idx > 0 && line.substring(0, idx).trim().equals("Cookie", ignoreCase = true)
+        }
+        .toMutableList()
+    if (!cookie.isNullOrBlank()) {
+        kept.add("Cookie: ${cookie.trim()}")
+    }
+    return kept.joinToString("\n")
+}
+
 /**
  * Lógica pura do sucesso do probe no sheet:
  * - URL passa a ser o final_url (se não vazio);
- * - se host mudou, subdomínio ou houve downgrade https->http, remove headers
- *   sensíveis antigos e injeta o Cookie do host final (se houver);
- * - nome: se o usuário editou, mantém; senão usa Content-Disposition, ou o
- *   nome derivado do final_url quando a URL mudou ou o nome atual é genérico.
+ * - em mudança de host/subdomínio ou downgrade https->http, remove
+ *   Cookie/Authorization/Proxy-Authorization originais;
+ * - Cookie final é a mescla, por nome, com precedência:
+ *   jar do probe > CookieManager (cookieForFinalHost) > Cookie existente
+ *   (Cookie existente só é mantido se o host for o mesmo e sem downgrade);
+ * - nome: se o usuário editou, mantém; senão Content-Disposition do probe >
+ *   nome vindo de Content-Disposition do listener > fileNameFromUrl(finalUrl)
+ *   quando o nome atual é genérico (vazio/"download"/igual ao da URL inicial).
  */
 fun resolveProbeOutcome(
     initialUrl: String,
@@ -349,23 +428,41 @@ fun resolveProbeOutcome(
     currentHeadersText: String,
     finalUrl: String,
     contentDisposition: String?,
-    cookieForFinalHost: String?
+    cookieForFinalHost: String?,
+    probeCookies: Map<String, String> = emptyMap(),
+    nameFromDisposition: Boolean = false
 ): ProbeResolution {
     val start = initialUrl.trim()
     val resolvedUrl = finalUrl.trim().ifBlank { start }
-    val headers = if (isSameHostNoDowngrade(start, resolvedUrl)) {
+    val sameHostSafe = isSameHostNoDowngrade(start, resolvedUrl)
+
+    val existingCookie = if (sameHostSafe) extractCookieHeaderValue(currentHeadersText) else null
+    val merged = LinkedHashMap<String, String>()
+    merged.putAll(parseCookieHeaderPairs(existingCookie))
+    merged.putAll(parseCookieHeaderPairs(cookieForFinalHost))
+    for ((k, v) in probeCookies) {
+        if (k.isNotBlank()) merged[k] = v
+    }
+
+    var headers = if (sameHostSafe) {
         currentHeadersText
     } else {
-        stripSensitiveHeadersForHostChange(currentHeadersText, cookieForFinalHost)
+        stripSensitiveHeadersForHostChange(currentHeadersText, null)
     }
+    headers = replaceCookieHeader(headers, formatCookieHeaderValue(merged))
+
     val fileName = if (userEditedName) {
         currentFileName
     } else {
         val disp = fileNameFromContentDisposition(contentDisposition)
+        val fromStartUrl = fileNameFromUrl(start)
+        val generic = currentFileName.isBlank() ||
+            currentFileName == "download" ||
+            currentFileName == fromStartUrl
         when {
             disp != null && disp.isNotBlank() -> disp
-            resolvedUrl != start || currentFileName.isBlank() || currentFileName == "download" ->
-                sanitizeFileName(fileNameFromUrl(resolvedUrl))
+            nameFromDisposition && currentFileName.isNotBlank() -> currentFileName
+            generic -> sanitizeFileName(fileNameFromUrl(resolvedUrl))
             else -> currentFileName
         }
     }
@@ -381,6 +478,7 @@ fun resolveProbeOutcome(
  */
 fun extractDomCandidates(json: String, pageUrl: String): List<String> {
     val out = LinkedHashSet<String>()
+    if (json.length > DOM_MAX_JSON_CHARS) return emptyList()
     var i = 0
     while (i < json.length) {
         if (json[i] != '"') {
@@ -455,6 +553,7 @@ fun extractDomCandidates(json: String, pageUrl: String): List<String> {
         if (!isHttpUrl(url)) continue
         if (prefix == "A" && !isDownloadableUrl(url)) continue
         out.add(url)
+        if (out.size >= DOM_MAX_CANDIDATES) break
     }
     return out.toList()
 }
@@ -588,4 +687,25 @@ fun addSniffCandidate(
     // Mantém os candidatos mais recentes quando atinge o teto.
     return (current + SniffedLink(trimmed, deriveDownloadFileName(trimmed, null), pageUrl.trim()))
         .takeLast(BROWSER_MAX_SNIFFED)
+}
+
+/** Adiciona um lote de URLs em uma passada (HashSet evita O(n²)). */
+fun addSniffCandidates(
+    current: List<SniffedLink>,
+    urls: List<String>,
+    pageUrl: String = ""
+): List<SniffedLink> {
+    if (urls.isEmpty()) return current
+    val seen = HashSet<String>(current.size + urls.size)
+    for (entry in current) seen.add(entry.url)
+    val out = current.toMutableList()
+    val cleanPage = pageUrl.trim()
+    for (raw in urls) {
+        val u = raw.trim()
+        if (!isHttpUrl(u)) continue
+        if (seen.add(u)) {
+            out.add(SniffedLink(u, deriveDownloadFileName(u, null), cleanPage))
+        }
+    }
+    return if (out.size > BROWSER_MAX_SNIFFED) out.takeLast(BROWSER_MAX_SNIFFED) else out
 }

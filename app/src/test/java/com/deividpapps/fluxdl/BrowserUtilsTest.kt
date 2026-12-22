@@ -1,6 +1,9 @@
 package com.deividpapps.fluxdl
 
 import com.deividpapps.fluxdl.data.BROWSER_MAX_HISTORY
+import com.deividpapps.fluxdl.data.DOM_MAX_CANDIDATES
+import com.deividpapps.fluxdl.data.DOM_MAX_JSON_CHARS
+import com.deividpapps.fluxdl.data.DOM_SNIFF_SCRIPT
 import com.deividpapps.fluxdl.data.BROWSER_MAX_SNIFFED
 import com.deividpapps.fluxdl.data.BROWSER_SEARCH_URL_PREFIX
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
@@ -8,6 +11,7 @@ import com.deividpapps.fluxdl.data.FALLBACK_DESKTOP_USER_AGENT
 import com.deividpapps.fluxdl.data.SniffedLink
 import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.addSniffCandidate
+import com.deividpapps.fluxdl.data.addSniffCandidates
 import com.deividpapps.fluxdl.data.buildBrowserHeaders
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.deriveDownloadFileName
@@ -32,6 +36,7 @@ import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
+import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -586,7 +591,13 @@ class BrowserUtilsTest {
         )
         assertEquals("https://a.example/files/video%20final.mp4?x=1", sameHost.url)
         assertEquals("video final.mp4", sameHost.fileName)
-        assertEquals(headers, sameHost.headersText)
+        // Mesmo host mantém Authorization/Proxy-Authorization; CookieManager
+        // mescla/sobrescreve o Cookie existente sem duplicar.
+        assertTrue(sameHost.headersText.contains("Authorization: Bearer x"))
+        assertTrue(sameHost.headersText.contains("Proxy-Authorization: Basic y"))
+        assertTrue(sameHost.headersText.contains("Cookie: sid=novo"))
+        assertFalse(sameHost.headersText.contains("Cookie: sid=a"))
+        assertEquals(1, sameHost.headersText.lines().count { it.startsWith("Cookie:") })
 
         // Usuário editou o nome: nunca sobrescreve.
         val edited = resolveProbeOutcome(
@@ -667,4 +678,129 @@ class BrowserUtilsTest {
             )
         )
     }
+    @Test
+    fun probeResolutionCookiesJarPrecedenceAndNameSource() {
+        val headers = "User-Agent: UA\nCookie: hop=old; a=1; sid=a\n" +
+            "Authorization: Bearer x\nReferer: https://a.example/page"
+
+        // Mesmo host: jar (hop=1) > CookieManager (a=2; sid=m) > existente (a=1; b=old).
+        val same = resolveProbeOutcome(
+            initialUrl = "https://a.example/start",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://a.example/file",
+            contentDisposition = null,
+            cookieForFinalHost = "a=2; sid=m",
+            probeCookies = mapOf("hop" to "1", "a" to "3"),
+            nameFromDisposition = false
+        )
+        assertTrue(same.headersText.contains("Authorization: Bearer x"))
+        assertTrue(same.headersText.contains("Cookie: a=3; hop=1; sid=m"))
+        assertEquals(1, same.headersText.lines().count { it.startsWith("Cookie:") })
+
+        // Cross-host: não vaza o Cookie/Authorization original; injeta jar + manager do host final.
+        val cross = resolveProbeOutcome(
+            initialUrl = "https://a.example/start",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            contentDisposition = null,
+            cookieForFinalHost = "sid=cdn",
+            probeCookies = mapOf("hop" to "1", "sid" to "jar"),
+            nameFromDisposition = false
+        )
+        assertFalse(cross.headersText.contains("Authorization"))
+        assertFalse(cross.headersText.contains("sid=a"))
+        assertTrue(cross.headersText.contains("Cookie: hop=1; sid=jar"))
+
+        // Nome vindo de Content-Disposition do listener é preservado quando o
+        // probe não traz Content-Disposition, mesmo mudando a URL.
+        val cdPreserved = resolveProbeOutcome(
+            initialUrl = "https://a.example/start",
+            currentFileName = "Nome Final.mp4",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            contentDisposition = null,
+            cookieForFinalHost = null,
+            probeCookies = emptyMap(),
+            nameFromDisposition = true
+        )
+        assertEquals("Nome Final.mp4", cdPreserved.fileName)
+
+        // Content-Disposition do probe vence o nome do listener.
+        val cdProbe = resolveProbeOutcome(
+            initialUrl = "https://a.example/start",
+            currentFileName = "Nome Final.mp4",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            contentDisposition = "attachment; filename=\"Probe Name.mp4\"",
+            cookieForFinalHost = null,
+            probeCookies = emptyMap(),
+            nameFromDisposition = true
+        )
+        assertEquals("Probe Name.mp4", cdProbe.fileName)
+
+        // Nome genérico (= fileNameFromUrl da URL inicial) acompanha finalUrl.
+        val generic = resolveProbeOutcome(
+            initialUrl = "https://a.example/get?id=1",
+            currentFileName = "get",
+            userEditedName = false,
+            currentHeadersText = "User-Agent: UA",
+            finalUrl = "https://a.example/files/real%20name.mkv",
+            contentDisposition = null,
+            cookieForFinalHost = null,
+            probeCookies = emptyMap(),
+            nameFromDisposition = false
+        )
+        assertEquals("real name.mkv", generic.fileName)
+        assertTrue(shouldApplyProbeResult(" https://a.example/get ", "https://a.example/get"))
+        assertFalse(shouldApplyProbeResult("https://a.example/other", "https://a.example/get"))
+    }
+
+    @Test
+    fun addSniffCandidates_batchDedupAndDomLimits() {
+        val current = listOf(SniffedLink("https://a.example/one.mp4", "one.mp4", "https://p/"))
+        val added = addSniffCandidates(
+            current,
+            listOf(
+                "https://a.example/one.mp4",
+                "https://a.example/two.mp4",
+                " https://a.example/two.mp4 ",
+                "ftp://a.example/ignored.mp4",
+                "https://a.example/three.mp3"
+            ),
+            "https://p/2"
+        )
+        assertEquals(
+            listOf(
+                "https://a.example/one.mp4",
+                "https://a.example/two.mp4",
+                "https://a.example/three.mp3"
+            ),
+            added.map { it.url }
+        )
+        assertEquals("https://p/2", added[2].pageUrl)
+        assertEquals(current, addSniffCandidates(current, emptyList(), "https://p/"))
+
+        // JSON grande demais é ignorado antes do parse.
+        val huge = "[" + "\"M|https://cdn.example/" + "a".repeat(DOM_MAX_JSON_CHARS) + "\"]"
+        assertEquals(emptyList<String>(), extractDomCandidates(huge, "https://site.example/"))
+
+        // Limite de candidatos no parser.
+        val many = (1..(DOM_MAX_CANDIDATES + 10)).joinToString(",", "[", "]") {
+            "\"M|https://cdn.example/v$it.mp4\""
+        }
+        assertEquals(DOM_MAX_CANDIDATES, extractDomCandidates(many, "https://site.example/").size)
+
+        // Script não varre <picture><source> (apenas video/audio source) e limita a 200.
+        assertTrue(DOM_SNIFF_SCRIPT.contains("video source[src],audio source[src]"))
+        assertFalse(DOM_SNIFF_SCRIPT.contains("picture"))
+        assertTrue(DOM_SNIFF_SCRIPT.contains("MAX=200"))
+        assertTrue(DOM_SNIFF_SCRIPT.contains("a[href][download]"))
+    }
+
 }

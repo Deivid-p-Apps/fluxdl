@@ -7,6 +7,7 @@ use reqwest::header::{
     LOCATION, RANGE,
 };
 use reqwest::{Client, Method, Proxy};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -555,17 +556,23 @@ impl CoreEngine {
         let headers = spec.headers.clone();
         let url = spec.url.clone();
         let handle = self.runtime_handle().ok_or("motor encerrado")?;
-        handle.block_on(async move { probe_remote(&client, &url, &headers).await })
+        handle.block_on(async move {
+            let mut jar: CookieJar = CookieJar::new();
+            probe_remote_with_jar(&client, &url, &headers, &mut jar).await
+        })
     }
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        for ctl in self.tasks.lock().unwrap().values() {
-            ctl.cancel.store(true, Ordering::Relaxed);
+        if let Ok(tasks) = self.tasks.lock() {
+            for ctl in tasks.values() {
+                ctl.cancel.store(true, Ordering::Relaxed);
+            }
         }
-        let rt = self.runtime.lock().unwrap().take();
-        if let Some(rt) = rt {
-            rt.shutdown_background();
+        if let Ok(mut g) = self.runtime.lock() {
+            if let Some(rt) = g.take() {
+                rt.shutdown_background();
+            }
         }
     }
 
@@ -635,11 +642,10 @@ impl CoreEngine {
         self.emit_force(id);
 
         // Jar persistido (retomada) + sondagem com coleta de Set-Cookie.
-        let mut jar: HashMap<String, HashMap<String, String>> =
-            serde_json::from_str(&row.jar_json).unwrap_or_default();
+        let mut jar = load_jar(&row.jar_json);
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
         let probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar).await?;
-        let jar_json = serde_json::to_string(&jar).unwrap_or_else(|_| "{}".to_string());
+        let jar_json = serialize_jar(&jar);
         self.db.set_jar_json(id, &jar_json)?;
         row.jar_json = jar_json;
         let final_url = if probe.final_url.is_empty() {
@@ -725,25 +731,39 @@ impl CoreEngine {
             .as_ref()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_default();
+        let final_path = parsed_final
+            .as_ref()
+            .map(|u| u.path().to_string())
+            .unwrap_or_else(|| "/".to_string());
         let creds_allowed = is_same_host_no_downgrade(
             &original_scheme,
             &original_host,
             &final_scheme,
             &final_host,
         );
+        let downgrade = original_scheme.eq_ignore_ascii_case("https")
+            && final_scheme.eq_ignore_ascii_case("http");
         let mut merged_cookies: HashMap<String, String> = HashMap::new();
-        if creds_allowed {
-            if let Some(text) = header_map.get("cookie").and_then(|v| v.to_str().ok()) {
-                merged_cookies.extend(parse_cookie_pairs(text));
+        if !downgrade {
+            if creds_allowed {
+                if let Some(text) = header_map.get("cookie").and_then(|v| v.to_str().ok()) {
+                    merged_cookies.extend(parse_cookie_pairs(text));
+                }
             }
-        } else {
+            let jar_cookies = jar_cookie_pairs_for_request(
+                &jar,
+                &final_host,
+                &final_scheme,
+                &final_path,
+                now_ms() / 1000,
+            );
+            for (k, v) in jar_cookies {
+                merged_cookies.insert(k, v);
+            }
+        }
+        if !creds_allowed {
             let _ = header_map.remove("authorization");
             let _ = header_map.remove("proxy-authorization");
-        }
-        if let Some(host_cookies) = jar.get(&final_host) {
-            for (k, v) in host_cookies {
-                merged_cookies.insert(k.clone(), v.clone());
-            }
         }
         match format_cookie_header(&merged_cookies) {
             Some(value) => {
@@ -1393,7 +1413,126 @@ fn parse_cookie_pairs(raw: &str) -> HashMap<String, String> {
     out
 }
 
-fn parse_set_cookie(value: &str) -> Option<(String, String)> {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JarCookie {
+    value: String,
+    #[serde(default)]
+    secure: bool,
+    #[serde(default = "default_cookie_path")]
+    path: String,
+    /// Epoch em segundos; None = sem expiração.
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
+type CookieJar = HashMap<String, HashMap<String, JarCookie>>;
+
+fn serialize_jar(jar: &CookieJar) -> String {
+    serde_json::to_string(jar).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Carrega o jar novo (com metadados) ou o formato legado host -> nome=valor.
+fn load_jar(json: &str) -> CookieJar {
+    if let Ok(jar) = serde_json::from_str::<CookieJar>(json) {
+        return jar;
+    }
+    if let Ok(legacy) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(json) {
+        return legacy
+            .into_iter()
+            .map(|(host, cookies)| {
+                let converted = cookies
+                    .into_iter()
+                    .map(|(name, value)| {
+                        (
+                            name,
+                            JarCookie {
+                                value,
+                                secure: false,
+                                path: "/".to_string(),
+                                expires_at: None,
+                            },
+                        )
+                    })
+                    .collect();
+                (host, converted)
+            })
+            .collect();
+    }
+    HashMap::new()
+}
+
+fn month_from_abbr(s: &str) -> Option<i64> {
+    let lower = s.to_ascii_lowercase();
+    match lower.get(..3).unwrap_or("") {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Parse simples de Expires HTTP (ex.: "Wed, 21 Oct 2015 07:28:00 GMT").
+/// Retorna None se não reconhecer (cookie fica sem expiração).
+fn parse_http_date(s: &str) -> Option<i64> {
+    let mut day: Option<i64> = None;
+    let mut month: Option<i64> = None;
+    let mut year: Option<i64> = None;
+    let mut time: Option<&str> = None;
+    for tok in s.split_whitespace() {
+        let t = tok.trim_end_matches(',');
+        if t.contains(':') {
+            time = Some(t);
+        } else if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+            if t.len() == 4 {
+                year = t.parse::<i64>().ok();
+            } else {
+                day = t.parse::<i64>().ok();
+            }
+        } else if month.is_none() {
+            month = month_from_abbr(t);
+        }
+    }
+    let (y, m, d) = (year?, month?, day?);
+    let mut hms = time?.split(':');
+    let hh: i64 = hms.next()?.parse().ok()?;
+    let mm: i64 = hms.next()?.parse().ok()?;
+    let ss: i64 = hms.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Interpreta um Set-Cookie com metadados mínimos: Secure, Path, Max-Age,
+/// Expires. Domain é ignorado de propósito (cookie fica host-only/exato).
+/// Cookies recebidos via HTTPS são marcados secure (conservador).
+fn parse_set_cookie(
+    value: &str,
+    request_secure: bool,
+    now_secs: i64,
+) -> Option<(String, JarCookie)> {
     let first = value.split(';').next()?.trim();
     if first.is_empty() {
         return None;
@@ -1403,7 +1542,117 @@ fn parse_set_cookie(value: &str) -> Option<(String, String)> {
     if k.is_empty() {
         return None;
     }
-    Some((k.to_string(), v.trim().to_string()))
+    let mut secure = request_secure;
+    let mut path = "/".to_string();
+    let mut max_age: Option<i64> = None;
+    let mut expires_http: Option<i64> = None;
+    for attr in value.split(';').skip(1) {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        let (ak, av) = match attr.split_once('=') {
+            Some((a, b)) => (a.trim(), b.trim()),
+            None => (attr, ""),
+        };
+        if ak.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if ak.eq_ignore_ascii_case("path") && av.starts_with('/') {
+            path = av.to_string();
+        } else if ak.eq_ignore_ascii_case("max-age") {
+            if let Ok(secs) = av.parse::<i64>() {
+                max_age = Some(secs);
+            }
+        } else if ak.eq_ignore_ascii_case("expires") {
+            if let Some(ts) = parse_http_date(av) {
+                expires_http = Some(ts);
+            }
+        }
+        // Domain não é aplicado: cookie sempre pertence ao host exato que o definiu.
+    }
+    let expires_at = match max_age {
+        Some(secs) => Some(now_secs.saturating_add(secs)),
+        None => expires_http,
+    };
+    Some((
+        k.to_string(),
+        JarCookie {
+            value: v.trim().to_string(),
+            secure,
+            path,
+            expires_at,
+        },
+    ))
+}
+
+/// Regra de envio de um cookie do jar: Secure só em https, path por prefixo
+/// simples, expirados (now >= expires_at) descartados.
+pub fn cookie_applies(
+    scheme: &str,
+    request_path: &str,
+    secure: bool,
+    cookie_path: &str,
+    expires_at: Option<i64>,
+    now_secs: i64,
+) -> bool {
+    if secure && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if let Some(exp) = expires_at {
+        if now_secs >= exp {
+            return false;
+        }
+    }
+    let path = if cookie_path.is_empty() { "/" } else { cookie_path };
+    request_path.starts_with(path)
+}
+
+fn jar_cookie_pairs_for_request(
+    jar: &CookieJar,
+    host: &str,
+    scheme: &str,
+    path: &str,
+    now_secs: i64,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(host_jar) = jar.get(host) else {
+        return out;
+    };
+    for (name, cookie) in host_jar {
+        if cookie_applies(scheme, path, cookie.secure, &cookie.path, cookie.expires_at, now_secs)
+        {
+            out.insert(name.clone(), cookie.value.clone());
+        }
+    }
+    out
+}
+
+/// Seleciona cookies de um hop: em downgrade https->http não envia nada
+/// (nem original nem jar); jar tem precedência sobre o Cookie original.
+fn select_hop_cookies(
+    jar: &CookieJar,
+    original_cookies: &HashMap<String, String>,
+    creds_allowed: bool,
+    downgrade: bool,
+    host: &str,
+    scheme: &str,
+    path: &str,
+    now_secs: i64,
+) -> HashMap<String, String> {
+    let mut cookies: HashMap<String, String> = HashMap::new();
+    if downgrade {
+        return cookies;
+    }
+    if creds_allowed {
+        for (k, v) in original_cookies {
+            cookies.insert(k.clone(), v.clone());
+        }
+    }
+    let jar_cookies = jar_cookie_pairs_for_request(jar, host, scheme, path, now_secs);
+    for (k, v) in jar_cookies {
+        cookies.insert(k, v);
+    }
+    cookies
 }
 
 fn format_cookie_header(cookies: &HashMap<String, String>) -> Option<HeaderValue> {
@@ -1449,15 +1698,16 @@ pub fn is_same_host_no_downgrade(
 /// - `Authorization`/`Proxy-Authorization` originais só vão para host EXATO e
 ///   sem downgrade https -> http;
 /// - `Cookie` original só vai para host EXATO e sem downgrade;
-/// - cookies recebidos via `Set-Cookie` ficam no `jar` (host exato -> pares,
-///   sem Domain/Path/PSL) e só são reenviados para o mesmo host.
+/// - cookies recebidos via `Set-Cookie` ficam no `jar` (host exato, com
+///   Secure/Path/expiração; Domain ignorado/PSL não usado);
+/// - em downgrade https -> http nenhum cookie (original ou do jar) é enviado.
 async fn send_following_with_jar(
     client: &Client,
     method: Method,
     url: &str,
     headers: &HeaderMap,
     range: Option<&str>,
-    jar: &mut HashMap<String, HashMap<String, String>>,
+    jar: &mut CookieJar,
 ) -> Result<reqwest::Response, String> {
     let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
     let original_scheme = current.scheme().to_ascii_lowercase();
@@ -1478,34 +1728,37 @@ async fn send_following_with_jar(
         static_headers.insert(name.clone(), value.clone());
     }
     let mut method = method;
+    let now_secs = now_ms() / 1000;
     for _ in 0..=10 {
         let scheme = current.scheme().to_ascii_lowercase();
         let host = current
             .host_str()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let path = current.path().to_string();
         let creds_allowed = is_same_host_no_downgrade(
             &original_scheme,
             &original_host,
             &scheme,
             &host,
         );
+        let downgrade = original_scheme.eq_ignore_ascii_case("https")
+            && scheme.eq_ignore_ascii_case("http");
         let mut hop_headers = static_headers.clone();
         if !creds_allowed {
             let _ = hop_headers.remove("authorization");
             let _ = hop_headers.remove("proxy-authorization");
         }
-        let mut cookies: HashMap<String, String> = HashMap::new();
-        if creds_allowed {
-            for (k, v) in &original_cookies {
-                cookies.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some(host_jar) = jar.get(&host) {
-            for (k, v) in host_jar {
-                cookies.insert(k.clone(), v.clone());
-            }
-        }
+        let cookies = select_hop_cookies(
+            jar,
+            &original_cookies,
+            creds_allowed,
+            downgrade,
+            &host,
+            &scheme,
+            &path,
+            now_secs,
+        );
         match format_cookie_header(&cookies) {
             Some(value) => {
                 hop_headers.insert(HeaderName::from_static("cookie"), value);
@@ -1521,11 +1774,22 @@ async fn send_following_with_jar(
             req = req.header(RANGE, range);
         }
         let resp = req.send().await.map_err(|e| format!("rede: {e}"))?;
-        // Captura Set-Cookie para o jar deste host (simples, sem Domain/Path).
+        // Captura Set-Cookie com metadados para o jar deste host exato.
         for value in resp.headers().get_all("set-cookie") {
             if let Ok(text) = value.to_str() {
-                if let Some((k, v)) = parse_set_cookie(text) {
-                    jar.entry(host.clone()).or_default().insert(k, v);
+                if let Some((name, cookie)) =
+                    parse_set_cookie(text, scheme.eq_ignore_ascii_case("https"), now_secs)
+                {
+                    let expired = cookie
+                        .expires_at
+                        .map(|exp| now_secs >= exp)
+                        .unwrap_or(false);
+                    let host_jar = jar.entry(host.clone()).or_default();
+                    if expired {
+                        host_jar.remove(&name);
+                    } else {
+                        host_jar.insert(name, cookie);
+                    }
                 }
             }
         }
@@ -1561,7 +1825,7 @@ async fn send_following(
     headers: &HeaderMap,
     range: Option<&str>,
 ) -> Result<reqwest::Response, String> {
-    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut jar: CookieJar = CookieJar::new();
     send_following_with_jar(client, method, url, headers, range, &mut jar).await
 }
 
@@ -1585,7 +1849,7 @@ async fn probe_remote_with_jar(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
-    jar: &mut HashMap<String, HashMap<String, String>>,
+    jar: &mut CookieJar,
 ) -> Result<ProbeResult, String> {
     let header_map = build_headers(headers)?;
     // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
@@ -1612,6 +1876,7 @@ async fn probe_remote_with_jar(
                     final_url: resp.url().to_string(),
                     content_type: header_str(resp.headers(), "content-type"),
                     content_disposition: header_str(resp.headers(), "content-disposition"),
+                    cookies_json: serialize_jar(&*jar),
                 });
             }
             // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
@@ -1641,6 +1906,7 @@ async fn probe_remote_with_jar(
             final_url,
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
+            cookies_json: serialize_jar(&*jar),
         })
     } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Recurso vazio: Content-Range: bytes */0
@@ -1655,6 +1921,7 @@ async fn probe_remote_with_jar(
             final_url,
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
+            cookies_json: serialize_jar(&*jar),
         })
     } else if status.is_success() {
         Ok(ProbeResult {
@@ -1665,6 +1932,7 @@ async fn probe_remote_with_jar(
             final_url,
             content_type: header_str(&headers_resp, "content-type"),
             content_disposition: header_str(&headers_resp, "content-disposition"),
+            cookies_json: serialize_jar(&*jar),
         })
     } else {
         Err(format!("HTTP {}", status.as_u16()))
@@ -1676,7 +1944,7 @@ pub async fn probe_remote(
     url: &str,
     headers: &HashMap<String, String>,
 ) -> Result<ProbeResult, String> {
-    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut jar: CookieJar = CookieJar::new();
     probe_remote_with_jar(client, url, headers, &mut jar).await
 }
 
@@ -1736,4 +2004,108 @@ pub fn free_space_for_path_str(path: &str) -> i64 {
 
 pub fn default_download_dir() -> PathBuf {
     std::env::temp_dir()
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::*;
+
+    fn jar_with(host: &str, name: &str, cookie: JarCookie) -> CookieJar {
+        let mut jar: CookieJar = HashMap::new();
+        jar.entry(host.to_string()).or_default().insert(name.to_string(), cookie);
+        jar
+    }
+
+    #[test]
+    fn parse_set_cookie_metadata() {
+        let (name, c) = parse_set_cookie(
+            "hop=1; Secure; Path=/admin; Max-Age=60; Domain=other.example",
+            false,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(name, "hop");
+        assert_eq!(c.value, "1");
+        assert!(c.secure);
+        assert_eq!(c.path, "/admin");
+        assert_eq!(c.expires_at, Some(1060));
+
+        let (_, c2) = parse_set_cookie(
+            "a=b; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+            false,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(c2.expires_at, Some(1445412480));
+        assert_eq!(c2.path, "/");
+
+        // Recebido via HTTPS sem atributo Secure => marcado secure (conservador).
+        let (_, c3) = parse_set_cookie("x=1", true, 1000).unwrap();
+        assert!(c3.secure);
+    }
+
+    #[test]
+    fn cookie_applies_rules() {
+        // Secure não vai para http, vai para https.
+        assert!(!cookie_applies("http", "/x", true, "/", None, 100));
+        assert!(cookie_applies("https", "/x", true, "/", None, 100));
+        // Path por prefixo.
+        assert!(!cookie_applies("https", "/public", false, "/admin", None, 100));
+        assert!(cookie_applies("https", "/admin/file", false, "/admin", None, 100));
+        // Expirado.
+        assert!(!cookie_applies("https", "/x", false, "/", Some(90), 100));
+        assert!(cookie_applies("https", "/x", false, "/", Some(110), 100));
+    }
+
+    #[test]
+    fn downgrade_drops_original_and_jar_cookies() {
+        let jar = jar_with(
+            "a.example",
+            "hop",
+            JarCookie {
+                value: "1".into(),
+                secure: false,
+                path: "/".into(),
+                expires_at: None,
+            },
+        );
+        let mut original = HashMap::new();
+        original.insert("sid".to_string(), "abc".to_string());
+        let downgrade = select_hop_cookies(
+            &jar,
+            &original,
+            false,
+            true,
+            "a.example",
+            "http",
+            "/file",
+            100,
+        );
+        assert!(downgrade.is_empty(), "downgrade não pode enviar cookies: {downgrade:?}");
+        // Mesmo host https (sem downgrade) mantém o cookie do jar.
+        let https = select_hop_cookies(
+            &jar,
+            &original,
+            true,
+            false,
+            "a.example",
+            "https",
+            "/file",
+            100,
+        );
+        assert_eq!(https.get("hop").map(String::as_str), Some("1"));
+        assert_eq!(https.get("sid").map(String::as_str), Some("abc"));
+        // Cross-host: original não vai, jar do outro host não aparece.
+        let cross = select_hop_cookies(
+            &jar,
+            &original,
+            false,
+            false,
+            "b.example",
+            "https",
+            "/file",
+            100,
+        );
+        assert!(cross.is_empty());
+    }
 }

@@ -83,6 +83,12 @@ object DownloadRuntime {
                     try {
                         runCatching {
                             created.resumeDownload(snap.id, fd)
+                        }.onFailure { err ->
+                            Log.w(
+                                "FluxDL",
+                                "resumeDownload falhou para ${snap.id}: ${err.message}",
+                                err
+                            )
                         }
                     } finally {
                         closeFdQuietly(fd)

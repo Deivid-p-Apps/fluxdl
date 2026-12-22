@@ -78,6 +78,8 @@ pub struct ProbeResult {
     pub final_url: String,
     pub content_type: Option<String>,
     pub content_disposition: Option<String>,
+    /// Jar de cookies coletado no probe (JSON host -> nome -> metadados).
+    pub cookies_json: String,
 }
 
 /// Um segmento (chunk) do mapa de conexões exibido nos Detalhes.
