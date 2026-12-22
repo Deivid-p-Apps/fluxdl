@@ -1155,17 +1155,25 @@ pub async fn probe_remote(
     // para um GET com Range de 1 byte.
     if let Ok(resp) = client.request(Method::HEAD, url).headers(header_map.clone()).send().await {
         if resp.status().is_success() {
-            let total = resp.content_length().map(|v| v as i64).unwrap_or(-1);
+            // Em respostas HEAD o corpo é vazio por definição: o tamanho vem do
+            // cabeçalho Content-Length, não do size-hint do corpo.
+            let total = header_str(resp.headers(), "content-length")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(-1);
             let ranges = header_str(resp.headers(), ACCEPT_RANGES.as_str())
                 .map(|v| v.to_lowercase().contains("bytes"))
                 .unwrap_or(false);
-            return Ok(ProbeResult {
-                total_bytes: total,
-                supports_ranges: ranges,
-                etag: header_str(resp.headers(), ETAG.as_str()),
-                last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
-                final_url: resp.url().to_string(),
-            });
+            if total > 0 {
+                return Ok(ProbeResult {
+                    total_bytes: total,
+                    supports_ranges: ranges,
+                    etag: header_str(resp.headers(), ETAG.as_str()),
+                    last_modified: header_str(resp.headers(), LAST_MODIFIED.as_str()),
+                    final_url: resp.url().to_string(),
+                });
+            }
+            // total 0/ausente no HEAD: confirma com um GET Range de 1 byte abaixo
+            // (arquivo realmente vazio volta como 416 com total 0).
         }
     }
     let resp = client
@@ -1182,6 +1190,18 @@ pub async fn probe_remote(
         let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
             .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
             .unwrap_or(-1);
+        Ok(ProbeResult {
+            total_bytes: total,
+            supports_ranges: true,
+            etag: header_str(&headers_resp, ETAG.as_str()),
+            last_modified: header_str(&headers_resp, LAST_MODIFIED.as_str()),
+            final_url,
+        })
+    } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        // Recurso vazio: Content-Range: bytes */0
+        let total = header_str(&headers_resp, CONTENT_RANGE.as_str())
+            .and_then(|v| v.rsplit('/').next().and_then(|t| t.trim().parse::<i64>().ok()))
+            .unwrap_or(0);
         Ok(ProbeResult {
             total_bytes: total,
             supports_ranges: true,

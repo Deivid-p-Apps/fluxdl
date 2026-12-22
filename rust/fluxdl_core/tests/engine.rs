@@ -189,13 +189,21 @@ async fn wait_for(
     secs: u64,
 ) -> fluxdl_core::model::DownloadSnapshot {
     let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let mut last_status = String::new();
     loop {
         if let Some(snap) = engine.get_download(id) {
+            last_status = format!(
+                "status={} baixados={} total={} erro={:?} msg={:?}",
+                snap.status, snap.downloaded_bytes, snap.total_bytes, snap.error, snap.message
+            );
             if pred(&snap) {
                 return snap;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "timeout aguardando download {id}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timeout aguardando download {id} (último: {last_status})"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
