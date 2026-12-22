@@ -399,6 +399,8 @@ struct TestServerConfig {
     redirect_to: Option<String>,
     redirect_on_path: Option<String>,
     redirect_set_cookie: Option<String>,
+    require_cookie: None,
+    require_cookie: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -488,6 +490,19 @@ async fn start_behavior_server(
                         return;
                     }
                 }
+                if let Some(required) = &cfg.require_cookie {
+                    let ok = headers
+                        .get("cookie")
+                        .map(|c| c.split(';').any(|p| p.trim() == required.as_str()))
+                        .unwrap_or(false);
+                    if !ok {
+                        let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                }
                 let total = cfg.data.len();
                 let mut status_line = "200 OK";
                 let mut extra = String::new();
@@ -555,6 +570,7 @@ async fn headers_reach_probe_and_download() {
             redirect_to: None,
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen.clone(),
     )
@@ -613,6 +629,7 @@ async fn redirect_cross_host_isolates_credentials() {
             redirect_to: None,
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen_b.clone(),
     )
@@ -628,6 +645,7 @@ async fn redirect_cross_host_isolates_credentials() {
             redirect_to: Some(target),
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen_a.clone(),
     )
@@ -700,6 +718,7 @@ async fn same_host_redirect_forwards_set_cookie_to_next_hop() {
             redirect_to: Some("/file.bin".to_string()),
             redirect_on_path: Some("/start".to_string()),
             redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+            require_cookie: None,
         },
         seen.clone(),
     )
@@ -751,6 +770,7 @@ async fn head_without_ranges_confirms_with_get() {
             redirect_to: None,
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen.clone(),
     )
@@ -780,6 +800,7 @@ async fn range_ignored_mid_download_falls_back_to_single() {
             redirect_to: None,
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen.clone(),
     )
@@ -829,6 +850,7 @@ async fn probe_reports_content_type_and_disposition() {
             redirect_to: None,
             redirect_on_path: None,
             redirect_set_cookie: None,
+            require_cookie: None,
         },
         seen.clone(),
     )
@@ -851,4 +873,146 @@ async fn probe_reports_content_type_and_disposition() {
         Some("attachment; filename=\"file.bin\"")
     );
     assert_eq!(probe.final_url, format!("{base}/file.bin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_cookie_jar_survives_probe_and_segmented_download() {
+    let data = pattern(600_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: Some("/file".to_string()),
+            redirect_on_path: Some("/start".to_string()),
+            redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+            require_cookie: Some("hop=1".to_string()),
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("jar-segmented");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(format!("{base}/start"), &out, 2, None), None)
+        .unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert_file_eq(&out, &data);
+    let reqs = seen.lock().unwrap().clone();
+    let file_reqs: Vec<_> = reqs.iter().filter(|r| r.path == "/file").collect();
+    assert!(!file_reqs.is_empty(), "nenhum request a /file");
+    assert!(file_reqs.iter().any(|r| r.method == "HEAD"));
+    assert!(file_reqs.iter().any(|r| r.method == "GET" && r.headers.get("range").is_some()));
+    for r in &file_reqs {
+        let has = r
+            .headers
+            .get("cookie")
+            .map(|c| c.split(';').any(|p| p.trim() == "hop=1"))
+            .unwrap_or(false);
+        assert!(has, "cookie do jar ausente em {} {}: {:?}", r.method, r.path, r.headers.get("cookie"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_cookie_jar_survives_probe_and_single_download() {
+    let data = pattern(300_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: false,
+            range_mode: RangeMode::Ignore,
+            redirect_to: Some("/file".to_string()),
+            redirect_on_path: Some("/start".to_string()),
+            redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+            require_cookie: Some("hop=1".to_string()),
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("jar-single");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(format!("{base}/start"), &out, 4, None), None)
+        .unwrap();
+    let snap = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    assert!(!snap.supports_ranges);
+    assert_file_eq(&out, &data);
+    let reqs = seen.lock().unwrap().clone();
+    for r in reqs.iter().filter(|r| r.path == "/file") {
+        let has = r
+            .headers
+            .get("cookie")
+            .map(|c| c.split(';').any(|p| p.trim() == "hop=1"))
+            .unwrap_or(false);
+        assert!(has, "cookie ausente em {} /file", r.method);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_cookie_jar_survives_pause_and_resume() {
+    let data = pattern(1_500_000, 0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let base = start_behavior_server(
+        TestServerConfig {
+            data: data.clone(),
+            head_ranges: true,
+            range_mode: RangeMode::Honor,
+            redirect_to: Some("/file".to_string()),
+            redirect_on_path: Some("/start".to_string()),
+            redirect_set_cookie: Some("hop=1; Path=/".to_string()),
+            require_cookie: Some("hop=1".to_string()),
+        },
+        seen.clone(),
+    )
+    .await;
+    let dir = test_dir("jar-resume");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(format!("{base}/start"), &out, 2, None, 400_000), None)
+        .unwrap();
+    let _ = wait_for(
+        &engine,
+        &id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 0,
+        15,
+    )
+    .await;
+    engine.pause_download(&id).unwrap();
+    let _ = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    let reqs = seen.lock().unwrap().clone();
+    for r in reqs.iter().filter(|r| r.path == "/file") {
+        let has = r
+            .headers
+            .get("cookie")
+            .map(|c| c.split(';').any(|p| p.trim() == "hop=1"))
+            .unwrap_or(false);
+        assert!(has, "cookie perdido após retomada em {} /file", r.method);
+    }
+}
+
+#[test]
+fn redirect_credential_policy_is_exact_host_no_downgrade() {
+    use fluxdl_core::engine::is_same_host_no_downgrade as allowed;
+    assert!(allowed("https", "example.com", "https", "example.com"));
+    assert!(allowed("https", "Example.COM", "https", "example.com"));
+    assert!(allowed("http", "example.com", "https", "example.com"));
+    assert!(!allowed("https", "example.com", "http", "example.com"));
+    assert!(!allowed("https", "example.com", "https", "cdn.example.com"));
+    assert!(!allowed("https", "a.example.com", "https", "b.example.com"));
+    assert!(!allowed("https", "example.com", "https", "example.org"));
+    assert!(!allowed("https", "", "https", "example.com"));
 }

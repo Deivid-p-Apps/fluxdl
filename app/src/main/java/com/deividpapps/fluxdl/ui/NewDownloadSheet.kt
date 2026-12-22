@@ -47,15 +47,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
-import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
+import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersToText
-import com.deividpapps.fluxdl.data.hostFromUrl
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.isSameHostNoDowngrade
 import com.deividpapps.fluxdl.data.parseHeadersText
-import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
+import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import kotlinx.coroutines.launch
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
@@ -105,6 +105,8 @@ fun NewDownloadSheet(
     var probeInfo by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
+    // Em autoProbe=true o botão Adicionar aguarda o probe terminar (ou falhar).
+    var probeResolved by remember(initialUrl, autoProbe) { mutableStateOf(!autoProbe) }
     val rangesYes = stringResource(R.string.ranges_yes)
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
@@ -114,6 +116,7 @@ fun NewDownloadSheet(
     val probeFailedFmt = stringResource(R.string.probe_failed)
     val addFailedFmt = stringResource(R.string.add_failed)
     val invalidHeaderFmt = stringResource(R.string.invalid_header)
+    val isManifest = extensionFromUrl(url) == "m3u8" || extensionFromUrl(url) == "mpd"
 
     LaunchedEffect(url) {
         if (!nameEdited && url.isNotBlank()) {
@@ -131,11 +134,13 @@ fun NewDownloadSheet(
         if (probing) return
         val trimmed = url.trim()
         if (!isHttpUrl(trimmed)) {
+            probeResolved = true
             reportError(invalidUrlMsg)
             return
         }
         val badHeader = invalidHeaderLine(headersText)
         if (badHeader != null) {
+            probeResolved = true
             reportError(invalidHeaderFmt.format(badHeader))
             return
         }
@@ -145,29 +150,34 @@ fun NewDownloadSheet(
         scope.launch {
             val result = vm.probeResult(trimmed, parseHeadersText(headersText))
             probing = false
+            probeResolved = true
             result.onSuccess { info ->
                 val finalUrl = info.finalUrl.trim()
                     .takeIf { it.isNotEmpty() } ?: trimmed
-                if (finalUrl != url.trim()) {
-                    val hostChanged = hostFromUrl(trimmed) != hostFromUrl(finalUrl)
-                    url = finalUrl
-                    if (hostChanged) {
-                        // Não leva Cookie do host antigo para o host final.
-                        val cookie = try {
-                            cookieProvider(finalUrl)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        headersText = stripSensitiveHeadersForHostChange(headersText, cookie)
+                val cookie = if (!isSameHostNoDowngrade(trimmed, finalUrl)) {
+                    try {
+                        cookieProvider(finalUrl)
+                    } catch (_: Exception) {
+                        null
                     }
+                } else {
+                    null
                 }
+                val resolution = resolveProbeOutcome(
+                    initialUrl = trimmed,
+                    currentFileName = fileName,
+                    userEditedName = userEditedName,
+                    currentHeadersText = headersText,
+                    finalUrl = finalUrl,
+                    contentDisposition = info.contentDisposition,
+                    cookieForFinalHost = cookie
+                )
+                url = resolution.url
+                headersText = resolution.headersText
                 if (!userEditedName) {
-                    val dispName = fileNameFromContentDisposition(info.contentDisposition)
-                    if (dispName != null && dispName.isNotBlank()) {
-                        fileName = dispName
-                        // Evita que LaunchedEffect(url) sobrescreva com o nome da URL.
-                        nameEdited = true
-                    }
+                    fileName = resolution.fileName
+                    // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
+                    nameEdited = true
                 }
                 val size = formatBytes(info.totalBytes)
                 val ranges = if (info.supportsRanges) rangesYes else rangesNo
@@ -236,6 +246,15 @@ fun NewDownloadSheet(
                 singleLine = false,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            if (isManifest) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.hls_manifest_warning),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             if (localError != null) {
                 Spacer(Modifier.height(6.dp))
@@ -368,7 +387,7 @@ fun NewDownloadSheet(
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
-                    enabled = !adding,
+                    enabled = !adding && (probeResolved || !autoProbe),
                     onClick = {
                         val trimmed = url.trim()
                         if (!isHttpUrl(trimmed)) {
@@ -407,7 +426,10 @@ fun NewDownloadSheet(
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(stringResource(R.string.add))
+                    Text(
+                        if (autoProbe && !probeResolved) searchingMsg
+                        else stringResource(R.string.add)
+                    )
                 }
             }
             Spacer(Modifier.height(24.dp))

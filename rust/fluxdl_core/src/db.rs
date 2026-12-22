@@ -30,6 +30,8 @@ pub struct DownloadRow {
     pub expected_sha256: Option<String>,
     pub actual_sha256: Option<String>,
     pub headers_json: String,
+    /// Jar de cookies (host -> pares nome/valor) coletado no probe/redirects.
+    pub jar_json: String,
     pub proxy: Option<String>,
     pub error: Option<String>,
     pub message: Option<String>,
@@ -57,6 +59,7 @@ fn row_map(r: &Row) -> rusqlite::Result<DownloadRow> {
         expected_sha256: r.get("expected_sha256")?,
         actual_sha256: r.get("actual_sha256")?,
         headers_json: r.get("headers_json")?,
+        jar_json: r.get("jar_json")?,
         proxy: r.get("proxy")?,
         error: r.get("error")?,
         message: r.get("message")?,
@@ -68,7 +71,8 @@ fn row_map(r: &Row) -> rusqlite::Result<DownloadRow> {
 
 const COLS: &str = "id,url,file_name,output_uri,output_path,status,total_bytes,downloaded_bytes,\
 supports_ranges,etag,last_modified,connections,priority,per_item_speed_bps,expected_sha256,\
-actual_sha256,headers_json,proxy,error,message,scheduled_at_ms,created_at_ms,segments_total";
+actual_sha256,headers_json,proxy,error,message,scheduled_at_ms,created_at_ms,segments_total,\
+jar_json";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -90,7 +94,8 @@ impl Db {
                priority INTEGER NOT NULL DEFAULT 0,
                per_item_speed_bps INTEGER NOT NULL DEFAULT 0,
                expected_sha256 TEXT, actual_sha256 TEXT,
-               headers_json TEXT NOT NULL DEFAULT '{}', proxy TEXT,
+               headers_json TEXT NOT NULL DEFAULT '{}', jar_json TEXT NOT NULL DEFAULT '{}',
+               proxy TEXT,
                error TEXT, message TEXT,
                scheduled_at_ms INTEGER NOT NULL DEFAULT 0,
                created_at_ms INTEGER NOT NULL,
@@ -105,6 +110,11 @@ impl Db {
                download_id TEXT NOT NULL, ts INTEGER NOT NULL, message TEXT NOT NULL);",
         )
         .map_err(|e| format!("SQLite schema: {e}"))?;
+        // Migração tolerante para bancos criados antes da coluna jar_json.
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN jar_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(Db {
             conn: Mutex::new(conn),
         })
@@ -113,13 +123,14 @@ impl Db {
     pub fn insert_download(&self, row: &DownloadRow) -> Result<(), String> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"),
+            &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"),
             params![
                 row.id, row.url, row.file_name, row.output_uri, row.output_path, row.status,
                 row.total_bytes, row.downloaded_bytes, row.supports_ranges as i64, row.etag,
                 row.last_modified, row.connections, row.priority, row.per_item_speed_bps,
                 row.expected_sha256, row.actual_sha256, row.headers_json, row.proxy, row.error,
-                row.message, row.scheduled_at_ms, row.created_at_ms, row.segments_total
+                row.message, row.scheduled_at_ms, row.created_at_ms, row.segments_total,
+                row.jar_json
             ],
         )
         .map_err(|e| format!("SQLite insert: {e}"))?;
@@ -235,6 +246,17 @@ impl Db {
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
         c.execute(&sql, rusqlite::params_from_iter(refs))
             .map_err(|e| format!("SQLite update: {e}"))?;
+        Ok(())
+    }
+
+    /// Persiste o jar de cookies coletado no probe/redirects.
+    pub fn set_jar_json(&self, id: &str, jar_json: &str) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE downloads SET jar_json=?1 WHERE id=?2",
+            params![jar_json, id],
+        )
+        .map_err(|e| format!("SQLite jar: {e}"))?;
         Ok(())
     }
 

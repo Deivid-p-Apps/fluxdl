@@ -90,6 +90,25 @@ pub struct CoreEngine {
     self_weak: OnceLock<Weak<CoreEngine>>,
 }
 
+impl Drop for CoreEngine {
+    fn drop(&mut self) {
+        // Não pode derrubar Runtime sincronamente se o último Arc cair dentro
+        // de um contexto async (ex.: fim de um #[tokio::test]): shutdown_background
+        // não bloqueia e é seguro em qualquer contexto. Idempotente com shutdown().
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Ok(tasks) = self.tasks.lock() {
+            for ctl in tasks.values() {
+                ctl.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut g) = self.runtime.lock() {
+            if let Some(rt) = g.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+}
+
 impl CoreEngine {
     pub fn new(db_path: &str, sink: Option<Arc<dyn ProgressSink>>) -> Result<Arc<Self>, String> {
         let db = Db::open(std::path::Path::new(db_path))?;
@@ -371,6 +390,7 @@ impl CoreEngine {
             expected_sha256: spec.expected_sha256.clone(),
             actual_sha256: None,
             headers_json,
+            jar_json: "{}".to_string(),
             proxy: spec.proxy.clone(),
             error: None,
             message: None,
@@ -614,8 +634,14 @@ impl CoreEngine {
         )?;
         self.emit_force(id);
 
+        // Jar persistido (retomada) + sondagem com coleta de Set-Cookie.
+        let mut jar: HashMap<String, HashMap<String, String>> =
+            serde_json::from_str(&row.jar_json).unwrap_or_default();
         // Sondagem + validação de retomada (Range / ETag / Last-Modified).
-        let probe = probe_remote(&probe_client, &row.url, &headers).await?;
+        let probe = probe_remote_with_jar(&probe_client, &row.url, &headers, &mut jar).await?;
+        let jar_json = serde_json::to_string(&jar).unwrap_or_else(|_| "{}".to_string());
+        self.db.set_jar_json(id, &jar_json)?;
+        row.jar_json = jar_json;
         let final_url = if probe.final_url.is_empty() {
             row.url.clone()
         } else {
@@ -677,21 +703,55 @@ impl CoreEngine {
 
         let per_item = Arc::new(RateLimiter::new(row.per_item_speed_bps));
         let mut header_map = build_headers(&headers)?;
-        // Se o probe terminou num host cross-site, as requisições de download
-        // vão direto para o final_url: não leve Cookie/Authorization do host
-        // original para o host final.
-        let original_host = reqwest::Url::parse(&row.url)
-            .ok()
+        // Requisições de download vão direto para o final_url. Credenciais
+        // originais só seguem para host exato e sem downgrade https->http;
+        // cookies do jar do host final (coletados no probe) são mesclados no
+        // header Cookie para o host final.
+        let parsed_original = reqwest::Url::parse(&row.url).ok();
+        let parsed_final = reqwest::Url::parse(&final_url).ok();
+        let original_scheme = parsed_original
+            .as_ref()
+            .map(|u| u.scheme().to_ascii_lowercase())
+            .unwrap_or_default();
+        let original_host = parsed_original
+            .as_ref()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_default();
-        let final_host = reqwest::Url::parse(&final_url)
-            .ok()
+        let final_scheme = parsed_final
+            .as_ref()
+            .map(|u| u.scheme().to_ascii_lowercase())
+            .unwrap_or_default();
+        let final_host = parsed_final
+            .as_ref()
             .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_default();
-        if !same_site_host(&original_host, &final_host) {
+        let creds_allowed = is_same_host_no_downgrade(
+            &original_scheme,
+            &original_host,
+            &final_scheme,
+            &final_host,
+        );
+        let mut merged_cookies: HashMap<String, String> = HashMap::new();
+        if creds_allowed {
+            if let Some(text) = header_map.get("cookie").and_then(|v| v.to_str().ok()) {
+                merged_cookies.extend(parse_cookie_pairs(text));
+            }
+        } else {
             let _ = header_map.remove("authorization");
             let _ = header_map.remove("proxy-authorization");
-            let _ = header_map.remove("cookie");
+        }
+        if let Some(host_cookies) = jar.get(&final_host) {
+            for (k, v) in host_cookies {
+                merged_cookies.insert(k.clone(), v.clone());
+            }
+        }
+        match format_cookie_header(&merged_cookies) {
+            Some(value) => {
+                header_map.insert(HeaderName::from_static("cookie"), value);
+            }
+            None => {
+                let _ = header_map.remove("cookie");
+            }
         }
 
         if probe.total_bytes == 0 {
@@ -1364,30 +1424,43 @@ fn format_cookie_header(cookies: &HashMap<String, String>) -> Option<HeaderValue
     HeaderValue::from_str(&parts.join("; ")).ok()
 }
 
-/// Comparação simples de host (sem PSL): mesmo host ou subdomínio do host
-/// original (`sub.host`). Irmãos como `a.exemplo.com` -> `b.exemplo.com` não
-/// são considerados same-site (conservador).
-fn same_site_host(original_host: &str, host: &str) -> bool {
+/// Política de credenciais originais em redirect/navegação:
+/// host EXATO (subdomínio não é same-site) e sem downgrade https -> http
+/// (http -> https é permitido). Sem PSL: comparação direta de strings.
+pub fn is_same_host_no_downgrade(
+    original_scheme: &str,
+    original_host: &str,
+    scheme: &str,
+    host: &str,
+) -> bool {
     if original_host.is_empty() || host.is_empty() {
         return false;
     }
-    host == original_host || host.ends_with(&format!(".{original_host}"))
+    if !original_host.eq_ignore_ascii_case(host) {
+        return false;
+    }
+    let downgrade = original_scheme.eq_ignore_ascii_case("https")
+        && scheme.eq_ignore_ascii_case("http");
+    !downgrade
 }
 
 /// Envia a requisição seguindo redirects manualmente (até 10) com isolamento
 /// de credenciais:
-/// - `Authorization`/`Proxy-Authorization` são removidos em redirect cross-host;
-/// - `Cookie` original só é reenviado em host igual ou subdomínio do original;
-/// - cookies recebidos via `Set-Cookie` ficam num jar simples por host (sem
-///   Domain/Path/PSL) e só são reenviados para o mesmo host.
-async fn send_following(
+/// - `Authorization`/`Proxy-Authorization` originais só vão para host EXATO e
+///   sem downgrade https -> http;
+/// - `Cookie` original só vai para host EXATO e sem downgrade;
+/// - cookies recebidos via `Set-Cookie` ficam no `jar` (host exato -> pares,
+///   sem Domain/Path/PSL) e só são reenviados para o mesmo host.
+async fn send_following_with_jar(
     client: &Client,
     method: Method,
     url: &str,
     headers: &HeaderMap,
     range: Option<&str>,
+    jar: &mut HashMap<String, HashMap<String, String>>,
 ) -> Result<reqwest::Response, String> {
     let mut current = reqwest::Url::parse(url).map_err(|e| format!("URL inválida: {e}"))?;
+    let original_scheme = current.scheme().to_ascii_lowercase();
     let original_host = current
         .host_str()
         .unwrap_or("")
@@ -1404,21 +1477,26 @@ async fn send_following(
         }
         static_headers.insert(name.clone(), value.clone());
     }
-    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut method = method;
     for _ in 0..=10 {
+        let scheme = current.scheme().to_ascii_lowercase();
         let host = current
             .host_str()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let same_site = same_site_host(&original_host, &host);
+        let creds_allowed = is_same_host_no_downgrade(
+            &original_scheme,
+            &original_host,
+            &scheme,
+            &host,
+        );
         let mut hop_headers = static_headers.clone();
-        if !same_site {
+        if !creds_allowed {
             let _ = hop_headers.remove("authorization");
             let _ = hop_headers.remove("proxy-authorization");
         }
         let mut cookies: HashMap<String, String> = HashMap::new();
-        if same_site {
+        if creds_allowed {
             for (k, v) in &original_cookies {
                 cookies.insert(k.clone(), v.clone());
             }
@@ -1474,6 +1552,19 @@ async fn send_following(
     Err("muitos redirecionamentos".to_string())
 }
 
+/// Variante para downloads: jar local à requisição (o cookie do host final já
+/// vai mesclado no header_map pelo run_inner).
+async fn send_following(
+    client: &Client,
+    method: Method,
+    url: &str,
+    headers: &HeaderMap,
+    range: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
+    send_following_with_jar(client, method, url, headers, range, &mut jar).await
+}
+
 fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
     let mut out = HeaderMap::new();
     for (k, v) in map {
@@ -1490,16 +1581,19 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string())
 }
 
-pub async fn probe_remote(
+async fn probe_remote_with_jar(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
+    jar: &mut HashMap<String, HashMap<String, String>>,
 ) -> Result<ProbeResult, String> {
     let header_map = build_headers(headers)?;
     // HEAD primeiro; vários servidores/CDNs rejeitam HEAD, então caímos
     // para um GET com Range de 1 byte. Se o HEAD declarar tamanho mas não
     // declarar Accept-Ranges, confirmamos com GET Range (não confiamos só no HEAD).
-    if let Ok(resp) = send_following(client, Method::HEAD, url, &header_map, None).await {
+    if let Ok(resp) =
+        send_following_with_jar(client, Method::HEAD, url, &header_map, None, &mut *jar).await
+    {
         if resp.status().is_success() {
             // Em respostas HEAD o corpo é vazio por definição: o tamanho vem do
             // cabeçalho Content-Length, não do size-hint do corpo.
@@ -1523,12 +1617,13 @@ pub async fn probe_remote(
             // total 0/ausente ou sem Accept-Ranges: confirma com GET Range 0-0.
         }
     }
-    let resp = send_following(
+    let resp = send_following_with_jar(
         client,
         Method::GET,
         url,
         &header_map,
         Some("bytes=0-0"),
+        &mut *jar,
     )
     .await?;
     let status = resp.status();
@@ -1574,6 +1669,15 @@ pub async fn probe_remote(
     } else {
         Err(format!("HTTP {}", status.as_u16()))
     }
+}
+
+pub async fn probe_remote(
+    client: &Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<ProbeResult, String> {
+    let mut jar: HashMap<String, HashMap<String, String>> = HashMap::new();
+    probe_remote_with_jar(client, url, headers, &mut jar).await
 }
 
 fn sha256_of_target(target: &Target, total: i64) -> Result<String, String> {

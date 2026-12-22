@@ -25,11 +25,13 @@ import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.isValidHeaderName
+import com.deividpapps.fluxdl.data.extractDomCandidates
+import com.deividpapps.fluxdl.data.isSameHostNoDowngrade
 import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
-import com.deividpapps.fluxdl.data.replaceCookieHeader
+import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -371,21 +373,9 @@ class BrowserUtilsTest {
     fun hostCookieAndMaskHelpers() {
         assertEquals("example.com", hostFromUrl("https://Example.com:8443/a/b?x=1"))
         assertEquals("localhost", hostFromUrl("http://localhost:8080/x"))
+        assertEquals("example.com", hostFromUrl("https://example.com/a b"))
+        assertEquals("exemplo.com", hostFromUrl("https://exemplo.com/café"))
         assertNull(hostFromUrl("not a url"))
-
-        val original = "User-Agent: UA\nCookie: sid=old; x=1\nReferer: https://ref.example/"
-        assertEquals(
-            "User-Agent: UA\nReferer: https://ref.example/\nCookie: sid=new; y=2",
-            replaceCookieHeader(original, "sid=new; y=2")
-        )
-        assertEquals(
-            "User-Agent: UA\nReferer: https://ref.example/",
-            replaceCookieHeader(original, null)
-        )
-        assertEquals(
-            "User-Agent: UA\nCookie: sid=new",
-            replaceCookieHeader("User-Agent: UA", "sid=new")
-        )
 
         val masked = maskSensitiveHeaders(
             linkedMapOf(
@@ -560,5 +550,121 @@ class BrowserUtilsTest {
         assertEquals("https://e.com/101.mp4", capped.last().url)
         assertEquals("https://site.example/", capped.last().pageUrl)
         assertFalse(capped.any { it.url == "https://e.com/1.mp4" })
+    }
+
+    @Test
+    fun probeResolutionHostPolicyAndNames() {
+        val headers = "User-Agent: UA\nCookie: sid=a\nAuthorization: Bearer x\n" +
+            "Proxy-Authorization: Basic y\nReferer: https://a.example/page"
+
+        // Host diferente: remove sensíveis e injeta Cookie do host final.
+        val cross = resolveProbeOutcome(
+            initialUrl = "https://a.example/start",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            contentDisposition = "attachment; filename=\"Final Video.mp4\"",
+            cookieForFinalHost = "sid=cdn"
+        )
+        assertEquals("https://cdn.example/file", cross.url)
+        assertEquals("Final Video.mp4", cross.fileName)
+        assertEquals(
+            "User-Agent: UA\nReferer: https://a.example/page\nCookie: sid=cdn",
+            cross.headersText
+        )
+
+        // Mesmo host, sem Content-Disposition e nome genérico: nome acompanha finalUrl.
+        val sameHost = resolveProbeOutcome(
+            initialUrl = "https://a.example/get?id=1",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://a.example/files/video%20final.mp4?x=1",
+            contentDisposition = null,
+            cookieForFinalHost = "sid=novo"
+        )
+        assertEquals("https://a.example/files/video%20final.mp4?x=1", sameHost.url)
+        assertEquals("video final.mp4", sameHost.fileName)
+        assertEquals(headers, sameHost.headersText)
+
+        // Usuário editou o nome: nunca sobrescreve.
+        val edited = resolveProbeOutcome(
+            initialUrl = "https://a.example/get",
+            currentFileName = "meu nome.mp4",
+            userEditedName = true,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.example/file",
+            contentDisposition = "attachment; filename=\"outro.mp4\"",
+            cookieForFinalHost = null
+        )
+        assertEquals("meu nome.mp4", edited.fileName)
+        assertEquals("User-Agent: UA\nReferer: https://a.example/page", edited.headersText)
+
+        // Downgrade https->http e subdomínio removem credenciais.
+        val downgrade = resolveProbeOutcome(
+            initialUrl = "https://a.example/get",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "http://a.example/file.mp4",
+            contentDisposition = null,
+            cookieForFinalHost = null
+        )
+        assertEquals("file.mp4", downgrade.fileName)
+        assertFalse(downgrade.headersText.contains("Authorization"))
+        assertFalse(downgrade.headersText.contains("Cookie"))
+        assertTrue(downgrade.headersText.contains("Referer:"))
+
+        val sub = resolveProbeOutcome(
+            initialUrl = "https://a.example/get",
+            currentFileName = "download",
+            userEditedName = false,
+            currentHeadersText = headers,
+            finalUrl = "https://cdn.a.example/file.mp4",
+            contentDisposition = null,
+            cookieForFinalHost = "sid=sub"
+        )
+        assertFalse(sub.headersText.contains("Authorization"))
+        assertTrue(sub.headersText.contains("Cookie: sid=sub"))
+
+        assertTrue(isSameHostNoDowngrade("https://a.example/x", "https://a.example/y"))
+        assertTrue(isSameHostNoDowngrade("http://a.example/x", "https://a.example/y"))
+        assertFalse(isSameHostNoDowngrade("https://a.example/x", "http://a.example/y"))
+        assertFalse(isSameHostNoDowngrade("https://a.example/x", "https://cdn.a.example/y"))
+        assertFalse(isSameHostNoDowngrade("https://a.example/x", "https://b.example/y"))
+    }
+
+    @Test
+    fun extractDomCandidates_filtersAndPrefersAbsolute() {
+        val json = "[" +
+            "\"M|https://cdn.example/video?id=123\"," +
+            "\"M|https://cdn.example/audio.mp3\"," +
+            "\"D|https://files.example/get?id=1\"," +
+            "\"A|https://site.example/page.html\"," +
+            "\"A|https://site.example/movie.mp4\"," +
+            "\"A|/rel/path.mkv\"," +
+            "\"M|javascript:alert(1)\"," +
+            "\"M|blob:https://site.example/abc\"" +
+            "]"
+        assertEquals(
+            listOf(
+                "https://cdn.example/video?id=123",
+                "https://cdn.example/audio.mp3",
+                "https://files.example/get?id=1",
+                "https://site.example/movie.mp4",
+                "https://site.example/rel/path.mkv"
+            ),
+            extractDomCandidates(json, "https://site.example/watch")
+        )
+        assertEquals(emptyList<String>(), extractDomCandidates("[]", "https://site.example/"))
+        assertEquals(emptyList<String>(), extractDomCandidates("lixo", "https://site.example/"))
+        assertEquals(
+            listOf("https://cdn.example/a\"b.mp4"),
+            extractDomCandidates(
+                "[\"M|https://cdn.example/a\\\"b.mp4\"]",
+                "https://site.example/"
+            )
+        )
     }
 }

@@ -95,6 +95,7 @@ import com.deividpapps.fluxdl.data.buildBrowserHeaders
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.deriveDownloadFileName
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
+import com.deividpapps.fluxdl.data.extractDomCandidates
 import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
@@ -106,8 +107,19 @@ private data class PendingBrowserDownload(
     val url: String,
     val fileName: String,
     val headers: Map<String, String>,
-    val autoProbe: Boolean = false
+    val autoProbe: Boolean = true
 )
+
+private const val DOM_SNIFF_SCRIPT = """(function(){try{
+var out=[];
+function abs(u){try{var h=new URL(u,location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
+function add(p,u){var h=abs(u);if(h)out.push(p+'|'+h)}
+var m=document.querySelectorAll('video[src],audio[src],source[src]');
+for(var i=0;i<m.length;i++){add('M',m[i].getAttribute('src')||m[i].src)}
+var a=document.querySelectorAll('a[href]');
+for(var j=0;j<a.length;j++){var el=a[j];var u=el.getAttribute('href');if(!u)continue;add(el.hasAttribute('download')?'D':'A',u)}
+return out;
+}catch(e){return [];}})()"""
 
 private class FileChooserHolder {
     var callback: ValueCallback<Array<Uri>>? = null
@@ -257,6 +269,25 @@ fun BrowserScreen(
             },
             referer = ref
         )
+    }
+
+    fun scanDom(view: WebView?) {
+        val wv = view ?: return
+        val pageUrl = webViewHolder.pageUrl
+        if (pageUrl.isBlank()) return
+        try {
+            wv.evaluateJavascript(DOM_SNIFF_SCRIPT) { raw ->
+                // Callback na main thread; descarta se a página já mudou.
+                if (pageUrl == webViewHolder.pageUrl) {
+                    var list = sniffedState.value
+                    for (u in extractDomCandidates(raw.orEmpty(), pageUrl)) {
+                        list = addSniffCandidate(list, u, pageUrl)
+                    }
+                    sniffedState.value = list
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun onDownloadButton() {
@@ -593,6 +624,7 @@ fun BrowserScreen(
                                         progressState.value = 100
                                         if (errorState.value == null) {
                                             vm.recordBrowserHistory(pageUrl, shown)
+                                            scanDom(view)
                                         }
                                     }
                                 }
@@ -612,6 +644,7 @@ fun BrowserScreen(
                                         }
                                         canGoBackState.value = view?.canGoBack() == true
                                         canGoForwardState.value = view?.canGoForward() == true
+                                        if (!isReload) scanDom(view)
                                     }
                                 }
 

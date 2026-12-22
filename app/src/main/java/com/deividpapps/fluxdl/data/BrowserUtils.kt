@@ -279,31 +279,184 @@ fun invalidHeaderLine(text: String): String? {
     return null
 }
 
-/** Host em minúsculas de uma URL (sem porta), ou null se não for possível. */
+/** Host em minúsculas de uma URL (sem porta). Parser tolerante a espaços/não-ASCII. */
 fun hostFromUrl(url: String): String? {
-    return try {
-        java.net.URI(url.trim()).host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+    val trimmed = url.trim()
+    val uriHost = try {
+        java.net.URI(trimmed).host?.lowercase(Locale.ROOT)
     } catch (_: Exception) {
         null
     }
+    if (!uriHost.isNullOrBlank()) return uriHost
+    // Fallback manual: scheme://[user@]host[:porta]/...
+    val schemeEnd = trimmed.indexOf("://")
+    val afterScheme = if (schemeEnd >= 0) trimmed.substring(schemeEnd + 3) else trimmed
+    val authority = afterScheme
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+    val hostPort = authority.substringAfterLast('@')
+    val host = if (hostPort.startsWith("[")) {
+        hostPort.substringBefore(']').trimStart('[')
+    } else {
+        hostPort.substringBefore(':')
+    }
+    return host.trim().lowercase(Locale.ROOT)
+        .takeIf { it.isNotBlank() && it.none { ch -> ch.isWhitespace() } }
+}
+
+/** Esquema http/https em minúsculas, ou null. */
+fun schemeFromUrl(url: String): String? {
+    val trimmed = url.trim()
+    val idx = trimmed.indexOf("://")
+    if (idx <= 0) return null
+    val scheme = trimmed.substring(0, idx).lowercase(Locale.ROOT)
+    return scheme.takeIf { it == "http" || it == "https" }
 }
 
 /**
- * Substitui/remove a linha `Cookie:` do texto de headers (case-insensitive),
- * preservando as demais linhas. Usado quando o probe muda de host.
+ * Credenciais originais (Cookie/Authorization/Proxy-Authorization) só podem
+ * seguir para o MESMO host e sem downgrade https -> http (subdomínio conta
+ * como host diferente; sem PSL).
  */
-fun replaceCookieHeader(headersText: String, cookie: String?): String {
-    val kept = headersText.lineSequence()
-        .filter { it.isNotBlank() }
-        .filterNot { line ->
-            val idx = line.indexOf(':')
-            idx > 0 && line.substring(0, idx).trim().equals("Cookie", ignoreCase = true)
-        }
-        .toMutableList()
-    if (!cookie.isNullOrBlank()) {
-        kept.add("Cookie: ${cookie.trim()}")
+fun isSameHostNoDowngrade(fromUrl: String, toUrl: String): Boolean {
+    val fromHost = hostFromUrl(fromUrl) ?: return false
+    val toHost = hostFromUrl(toUrl) ?: return false
+    if (fromHost != toHost) return false
+    val fromScheme = schemeFromUrl(fromUrl) ?: return false
+    val toScheme = schemeFromUrl(toUrl) ?: return false
+    return !(fromScheme == "https" && toScheme == "http")
+}
+
+data class ProbeResolution(
+    val url: String,
+    val fileName: String,
+    val headersText: String
+)
+
+/**
+ * Lógica pura do sucesso do probe no sheet:
+ * - URL passa a ser o final_url (se não vazio);
+ * - se host mudou, subdomínio ou houve downgrade https->http, remove headers
+ *   sensíveis antigos e injeta o Cookie do host final (se houver);
+ * - nome: se o usuário editou, mantém; senão usa Content-Disposition, ou o
+ *   nome derivado do final_url quando a URL mudou ou o nome atual é genérico.
+ */
+fun resolveProbeOutcome(
+    initialUrl: String,
+    currentFileName: String,
+    userEditedName: Boolean,
+    currentHeadersText: String,
+    finalUrl: String,
+    contentDisposition: String?,
+    cookieForFinalHost: String?
+): ProbeResolution {
+    val start = initialUrl.trim()
+    val resolvedUrl = finalUrl.trim().ifBlank { start }
+    val headers = if (isSameHostNoDowngrade(start, resolvedUrl)) {
+        currentHeadersText
+    } else {
+        stripSensitiveHeadersForHostChange(currentHeadersText, cookieForFinalHost)
     }
-    return kept.joinToString("\n")
+    val fileName = if (userEditedName) {
+        currentFileName
+    } else {
+        val disp = fileNameFromContentDisposition(contentDisposition)
+        when {
+            disp != null && disp.isNotBlank() -> disp
+            resolvedUrl != start || currentFileName.isBlank() || currentFileName == "download" ->
+                sanitizeFileName(fileNameFromUrl(resolvedUrl))
+            else -> currentFileName
+        }
+    }
+    return ProbeResolution(url = resolvedUrl, fileName = fileName, headersText = headers)
+}
+
+/**
+ * Interpreta o array JSON retornado pelo scan de DOM do WebView. Cada item é
+ * uma string "M|url" (mídia: video/audio/source, sempre incluída),
+ * "D|url" (link com atributo download, sempre incluído) ou "A|url" (link
+ * comum, incluído só se isDownloadableUrl(url)). URLs relativas são
+ * resolvidas contra pageUrl como fallback (o JS já resolve com new URL).
+ */
+fun extractDomCandidates(json: String, pageUrl: String): List<String> {
+    val out = LinkedHashSet<String>()
+    var i = 0
+    while (i < json.length) {
+        if (json[i] != '"') {
+            i++
+            continue
+        }
+        i++
+        val sb = StringBuilder()
+        while (i < json.length && json[i] != '"') {
+            val c = json[i]
+            if (c == '\\' && i + 1 < json.length) {
+                val n = json[i + 1]
+                when (n) {
+                    '"', '\\', '/' -> {
+                        sb.append(n)
+                        i += 2
+                    }
+                    'n' -> {
+                        sb.append('\n')
+                        i += 2
+                    }
+                    'r' -> {
+                        sb.append('\r')
+                        i += 2
+                    }
+                    't' -> {
+                        sb.append('\t')
+                        i += 2
+                    }
+                    'u' -> {
+                        if (i + 5 < json.length) {
+                            val code = json.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                            } else {
+                                i += 2
+                            }
+                        } else {
+                            i += 2
+                        }
+                    }
+                    else -> {
+                        sb.append(n)
+                        i += 2
+                    }
+                }
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        i++
+        val raw = sb.toString()
+        val prefix = when {
+            raw.startsWith("M|") -> "M"
+            raw.startsWith("D|") -> "D"
+            raw.startsWith("A|") -> "A"
+            else -> continue
+        }
+        val urlPart = raw.substring(2).trim()
+        if (urlPart.isEmpty()) continue
+        val url = if (isHttpUrl(urlPart)) {
+            urlPart
+        } else {
+            try {
+                java.net.URI(pageUrl).resolve(urlPart).toString()
+            } catch (_: Exception) {
+                null
+            }
+        } ?: continue
+        if (!isHttpUrl(url)) continue
+        if (prefix == "A" && !isDownloadableUrl(url)) continue
+        out.add(url)
+    }
+    return out.toList()
 }
 
 private const val MASKED_HEADER_VALUE = "••••"
