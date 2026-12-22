@@ -152,11 +152,15 @@ jobs:
             app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
 
-      # clean antes do assemble: nos runs 28/29 o assembleDebug terminou
+      # clean em invocacao separada: nos runs 28/29 o assembleDebug terminou
       # "success" com tarefas UP-TO-DATE e nenhum APK em outputs (cache do
       # Gradle restaurado de outro run). Limpar forca o empacotamento real.
+      # NUNCA na mesma invocacao: clean+assemble juntos nao tem ordem
+      # garantida e o clean pode apagar o APK depois de empacotar (run 30).
       - name: Compilar APK de debug (universal)
-        run: ./gradlew :app:clean :app:assembleDebug --stacktrace 2>&1 | tee gradle-assemble.log
+        run: |
+          ./gradlew :app:clean
+          ./gradlew :app:assembleDebug --stacktrace 2>&1 | tee gradle-assemble.log
 
       - name: Resumir falha da compilacao do APK
         if: failure()
@@ -172,8 +176,9 @@ jobs:
           find app/build/outputs -name '*.apk' -exec ls -la {} \; || true
           if ! ls app/build/outputs/apk/debug/*.apk > /dev/null 2>&1; then
             echo "::error::assembleDebug terminou sem APK em app/build/outputs/apk/debug/"
-            { ls -R app/build/outputs 2>/dev/null | head -n 30; df -h . | tail -n 1
-              grep -E 'Task :app:(packageDebug|assembleDebug|clean)' gradle-assemble.log
+            { ls -R app/build/outputs 2>/dev/null | head -n 20; df -h . | tail -n 1
+              grep -E 'Task :app:(packageDebug|assembleDebug)($| )' gradle-assemble.log
+              tail -n 25 gradle-assemble.log
             } \
               | while IFS= read -r linha; do echo "::error::${linha//%/%25}"; done
             exit 1
