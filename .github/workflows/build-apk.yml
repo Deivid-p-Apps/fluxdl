@@ -51,7 +51,7 @@ jobs:
         working-directory: rust/fluxdl_core
         run: |
           set -o pipefail
-          cargo test 2>&1 | tee ../../cargo-test.log
+          CARGO_TERM_COLOR=never cargo test 2>&1 | tee ../../cargo-test.log
 
       - name: Resumir falha dos testes Rust
         if: failure()
@@ -75,7 +75,7 @@ jobs:
         working-directory: rust/fluxdl_core
         run: |
           set -o pipefail
-          cargo clippy --all-targets 2>&1 | tee ../../cargo-clippy.log
+          CARGO_TERM_COLOR=never cargo clippy --all-targets 2>&1 | tee ../../cargo-clippy.log
 
       - name: Resumir falha do Clippy
         if: failure()
