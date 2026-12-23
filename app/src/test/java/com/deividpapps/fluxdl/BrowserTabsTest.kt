@@ -129,6 +129,17 @@ class BrowserTabsTest {
         assertEquals(listOf("a"), filterBrowserTabs(tabs, "vídeo").map { it.id })
         assertEquals(listOf("b"), filterBrowserTabs(tabs, "github").map { it.id })
         assertEquals(2, filterBrowserTabs(tabs, "").size)
+        // Guia nova sem título: encontra pelo nome exibido ("Nova guia").
+        val withBlank = tabs + tab("c")
+        assertEquals(
+            listOf("c"),
+            filterBrowserTabs(withBlank, "nova guia", "Nova guia")
+                .map { it.id }
+        )
+        assertEquals(
+            listOf("c"),
+            filterBrowserTabs(withBlank, "NOVA", "Nova guia").map { it.id }
+        )
     }
 
     @Test

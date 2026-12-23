@@ -70,12 +70,10 @@ internal fun BottomNavItem(
         modifier = modifier
             .clip(MaterialTheme.shapes.small)
             .semantics(mergeDescendants = true) {
-                contentDescription =
-                    if (badgeCount > 0 && !alertDot) {
-                        "$accessibilityLabel, $badgeCount"
-                    } else {
-                        accessibilityLabel
-                    }
+                // O contador do badge entra pelo accessibilityLabel de
+                // quem chama (plural e significado corretos), nunca como
+                // número solto depois do rótulo.
+                contentDescription = accessibilityLabel
                 if (selected) this.selected = true
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -181,9 +179,18 @@ internal fun BrowserErrorOverlay(
 
 @Composable
 internal fun HistoryRow(entry: BrowserHistoryEntry, onClick: () -> Unit) {
+    val displayUrl = formatAddressForDisplay(entry.url)
+    val description = if (entry.title.isBlank() || entry.title == displayUrl) {
+        displayUrl
+    } else {
+        "${entry.title}, $displayUrl"
+    }
     Row(
         Modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
             .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 52.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -198,13 +205,13 @@ internal fun HistoryRow(entry: BrowserHistoryEntry, onClick: () -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = entry.title.ifBlank { formatAddressForDisplay(entry.url) },
+                text = entry.title.ifBlank { displayUrl },
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = formatAddressForDisplay(entry.url),
+                text = displayUrl,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -221,9 +228,21 @@ internal fun SuggestionRow(
     isShortcut: Boolean,
     onClick: () -> Unit
 ) {
+    val displayUrl = formatAddressForDisplay(url)
+    val description = if (isShortcut) {
+        stringResource(R.string.browser_shortcut_description, title) +
+            ", $displayUrl"
+    } else if (title == displayUrl) {
+        displayUrl
+    } else {
+        "$title, $displayUrl"
+    }
     Row(
         Modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
             .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 52.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -244,12 +263,46 @@ internal fun SuggestionRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = formatAddressForDisplay(url),
+                text = displayUrl,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+/** Estado vazio único das folhas: ícone, título e explicação centrados. */
+@Composable
+internal fun BrowserEmptyState(
+    icon: ImageVector,
+    title: String,
+    description: String
+) {
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 32.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(40.dp)
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = description,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
     }
 }

@@ -166,7 +166,6 @@
     <string name="browser_menu_short">Menu</string>
     <string name="browser_address_label">Endereço ou busca</string>
     <string name="browser_found_links">Links encontrados</string>
-    <string name="browser_found_count">%1$d link(s) encontrado(s)</string>
     <string name="browser_no_links">Nenhum link de mídia ou arquivo detectado nesta página ainda. Navegue um pouco e tente de novo.</string>
     <string name="browser_download_action">Baixar</string>
     <string name="browser_history">Histórico</string>
@@ -177,17 +176,15 @@
     <string name="browser_load_error">Não foi possível carregar a página. Verifique sua conexão e tente de novo.</string>
     <string name="browser_invalid_address">Digite um endereço válido ou um termo de busca.</string>
     <string name="browser_http_error">A página retornou um erro HTTP.</string>
-    <string name="browser_blob_unsupported">Downloads blob:/data: não são suportados pelo navegador; use o link direto do arquivo.</string>
+    <string name="browser_blob_unsupported">Este tipo de download não é suportado aqui. Use o link direto do arquivo.</string>
     <string name="browser_renderer_gone">O processo de renderização da página foi encerrado. Recarregue para continuar.</string>
-    <string name="browser_download_current">Baixar URL atual</string>
+    <string name="browser_download_current">Baixar o endereço atual</string>
     <string name="browser_clear_links">Limpar</string>
     <string name="browser_stop">Parar</string>
     <string name="browser_home">Página inicial</string>
     <string name="browser_links_short">Links</string>
     <string name="browser_clear_address">Limpar endereço</string>
     <string name="browser_paste_address">Colar endereço</string>
-    <string name="browser_secure">Conexão segura</string>
-    <string name="browser_not_secure">Conexão não segura</string>
     <string name="browser_home_subtitle">Busque ou cole um link para baixar sem anúncios.</string>
     <string name="browser_shortcuts">Atalhos</string>
     <string name="browser_recent">Recentes</string>
@@ -218,8 +215,8 @@
     <string name="settings_wifi_only_on">Somente Wi-Fi</string>
     <string name="settings_any_network">Qualquer rede</string>
     <string name="settings_simultaneous">%1$d simultâneos</string>
-    <string name="settings_desktop_on">Modo desktop ativado</string>
-    <string name="settings_desktop_off">Modo móvel</string>
+    <string name="settings_desktop_on">Ativado para novas guias</string>
+    <string name="settings_desktop_off">Desativado para novas guias (versão móvel)</string>
     <string name="settings_history_cleared">Histórico, cookies e cache limpos. Guias abertas continuam.</string>
     <string name="settings_version">Versão</string>
     <string name="settings_engine">Motor de download</string>
@@ -235,18 +232,16 @@
     <string name="browser_tabs">Guias</string>
     <string name="browser_tabs_title">Guias (%1$d)</string>
     <string name="browser_tabs_search">Buscar nas guias</string>
-    <string name="browser_tabs_no_result">Nenhuma guia encontrada.</string>
+    <string name="browser_tabs_no_result">Tente outro título ou endereço.</string>
     <string name="browser_close_tab">Fechar guia %1$s</string>
     <string name="browser_tabs_limit">Limite de %1$d guias atingido. Feche uma guia para abrir outra.</string>
     <string name="browser_videos_title">Vídeos nesta página</string>
     <string name="browser_videos_short">Vídeos</string>
-    <string name="browser_videos_count">%1$d vídeo(s) detectado(s)</string>
-    <string name="browser_videos_badge_description">Vídeos nesta página, %1$d detectado(s). Toque para ver e baixar.</string>
     <string name="browser_videos_empty_title">Nenhum vídeo ainda</string>
     <string name="browser_videos_empty">Nenhum vídeo detectado nesta página ainda. Dê play no vídeo do site e tente de novo.</string>
     <string name="browser_video_preview">Prévia</string>
     <string name="browser_video_preview_error">Não foi possível tocar a prévia deste vídeo. Você ainda pode tentar baixar.</string>
-    <string name="browser_video_playlist_note">Streaming: o download salva a playlist/manifesto, não os segmentos unidos.</string>
+    <string name="browser_video_playlist_note">Este vídeo é transmitido em partes: o download salva só o arquivo de lista, não o vídeo completo.</string>
     <string name="browser_video_download_m3u8">Baixar .m3u8</string>
     <string name="browser_video_download_mpd">Baixar .mpd</string>
     <string name="browser_cross_host_message">Esta página quer te levar para %1$s. Só continue se você reconhece o destino.</string>
@@ -264,8 +259,6 @@
     <string name="browser_file_chooser_open">Escolher arquivo</string>
     <string name="browser_download_confirm_message">A página pediu para baixar %1$s de %2$s. Nada foi baixado ainda. Só continue se você reconhece o destino.</string>
     <string name="browser_pending_limit">Muitas pendências nesta guia. Resolva ou feche uma para continuar.</string>
-    <string name="browser_pending_badge_description">%1$d pendência(s) aguardando sua decisão nesta guia</string>
-    <string name="browser_tabs_pending_description">Guias, %1$d pendência(s) aguardando sua decisão em outra guia</string>
     <string name="settings_history_count_one">1 página visitada</string>
     <string name="settings_history_count_many">%1$d páginas visitadas</string>
     <string name="delete_selected_title">Excluir selecionados</string>
@@ -347,4 +340,45 @@
     <string name="adblocker_support_title">O que é suportado</string>
     <string name="adblocker_support_desc">Regras de domínio e caminho do EasyList (||dominio^, ||dominio/caminho), exceções @@, opções de terceiro/primeiro e formato hosts. Regras cosméticas (esconder elemento da página) e opções avançadas são contadas como ignoradas em cada lista, sem fingir suporte. Hosts essenciais de download e CDN continuam protegidos. Listas ativadas são atualizadas automaticamente ao abrir esta tela quando passam de 7 dias. Redirecionamento de servidor público para a sua rede local é barrado; um nome público que aponte para IP local via DNS (rebinding) não é detectado.</string>
     <string name="adblocker_toggle_list">Ativar ou desativar a lista %1$s</string>
+    <string name="browser_clear_data_title">Limpar histórico e dados?</string>
+    <string name="browser_clear_data_message">Isso apaga o histórico de páginas, os cookies (você sai das contas dos sites), os dados salvos pelos sites e o cache. As guias abertas e os downloads continuam. Não dá para desfazer.</string>
+    <string name="browser_clear_data_confirm">Apagar</string>
+    <string name="browser_download_named">Baixar %1$s</string>
+    <string name="browser_video_preview_named">Ver prévia de %1$s</string>
+    <string name="browser_video_close_preview_named">Fechar prévia de %1$s</string>
+    <string name="browser_clear_links_named">Limpar links encontrados</string>
+    <string name="browser_clear_videos_named">Limpar vídeos detectados</string>
+    <string name="browser_close_named">Fechar %1$s</string>
+    <string name="browser_tab_description">Guia %1$s</string>
+    <string name="browser_shortcut_description">Atalho para %1$s</string>
+    <string name="browser_address_secure_label">Endereço ou busca, conexão segura</string>
+    <string name="browser_address_not_secure_label">Endereço ou busca, conexão não segura</string>
+    <string name="browser_desktop_mode_tab">Modo desktop nesta guia</string>
+    <string name="browser_desktop_mode_tab_desc">As páginas desta guia abrem na versão de computador. Também vira o padrão das novas guias.</string>
+    <string name="browser_history_empty_title">Nenhum histórico ainda</string>
+    <string name="browser_tabs_no_result_title">Nenhuma guia encontrada</string>
+    <plurals name="browser_found_count">
+        <item quantity="one">%1$d link encontrado</item>
+        <item quantity="other">%1$d links encontrados</item>
+    </plurals>
+    <plurals name="browser_videos_count">
+        <item quantity="one">%1$d vídeo detectado</item>
+        <item quantity="other">%1$d vídeos detectados</item>
+    </plurals>
+    <plurals name="browser_videos_badge_description">
+        <item quantity="one">Vídeos nesta página, %1$d detectado. Toque para ver e baixar.</item>
+        <item quantity="other">Vídeos nesta página, %1$d detectados. Toque para ver e baixar.</item>
+    </plurals>
+    <plurals name="browser_pending_badge_description">
+        <item quantity="one">%1$d pendência aguardando sua decisão nesta guia</item>
+        <item quantity="other">%1$d pendências aguardando sua decisão nesta guia</item>
+    </plurals>
+    <plurals name="browser_tabs_pending_description">
+        <item quantity="one">Guias, %1$d pendência aguardando sua decisão em outra guia</item>
+        <item quantity="other">Guias, %1$d pendências aguardando sua decisão em outra guia</item>
+    </plurals>
+    <plurals name="browser_tabs_count_description">
+        <item quantity="one">Guias, %1$d aberta</item>
+        <item quantity="other">Guias, %1$d abertas</item>
+    </plurals>
 </resources>

@@ -1,6 +1,7 @@
 package com.deividpapps.fluxdl.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,9 +50,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
@@ -73,10 +75,12 @@ internal fun SheetHeader(title: String, onDismiss: () -> Unit) {
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.weight(1f)
         )
-        IconButton(onClick = onDismiss) {
+        IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
             Icon(
                 Icons.Filled.Close,
-                contentDescription = stringResource(R.string.close)
+                contentDescription = stringResource(
+                    R.string.browser_close_named, title
+                )
             )
         }
     }
@@ -90,6 +94,7 @@ internal fun LinksSheet(
     onClear: () -> Unit,
     onDownload: (SniffedLink) -> Unit
 ) {
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -97,53 +102,46 @@ internal fun LinksSheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .heightIn(max = sheetMaxHeight)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
         ) {
             SheetHeader(stringResource(R.string.browser_found_links), onDismiss)
             if (links.isEmpty()) {
-                Column(
-                    Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        Icons.Filled.Link,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(40.dp)
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = stringResource(R.string.browser_links_empty_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = stringResource(R.string.browser_no_links),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
+                BrowserEmptyState(
+                    icon = Icons.Filled.Link,
+                    title = stringResource(R.string.browser_links_empty_title),
+                    description = stringResource(R.string.browser_no_links)
+                )
             } else {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = stringResource(R.string.browser_found_count, links.size),
+                        text = pluralStringResource(
+                            R.plurals.browser_found_count, links.size, links.size
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = onClear) {
+                    val clearLinksDescription = stringResource(
+                        R.string.browser_clear_links_named
+                    )
+                    TextButton(
+                        onClick = onClear,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = clearLinksDescription
+                            }
+                    ) {
                         Text(stringResource(R.string.browser_clear_links))
                     }
                 }
                 Column(
                     Modifier
-                        .heightIn(max = 480.dp)
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
                 ) {
                     links.forEach { link ->
@@ -169,7 +167,14 @@ internal fun LinksSheet(
                                 }
                             }
                             Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
+                            val linkHost = hostFromUrl(link.url) ?: link.url
+                            Column(
+                                Modifier.weight(1f)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription =
+                                            "${link.fileName}, $linkHost"
+                                    }
+                            ) {
                                 Text(
                                     text = link.fileName,
                                     style = MaterialTheme.typography.titleSmall,
@@ -177,7 +182,7 @@ internal fun LinksSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = hostFromUrl(link.url) ?: link.url,
+                                    text = linkHost,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -185,7 +190,16 @@ internal fun LinksSheet(
                                 )
                             }
                             Spacer(Modifier.width(8.dp))
-                            Button(onClick = { onDownload(link) }) {
+                            val downloadDescription = stringResource(
+                                R.string.browser_download_named, link.fileName
+                            )
+                            Button(
+                                onClick = { onDownload(link) },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = downloadDescription
+                                    }
+                            ) {
                                 Text(stringResource(R.string.browser_download_action))
                             }
                         }
@@ -204,6 +218,7 @@ internal fun HistorySheet(
     onClear: () -> Unit,
     onOpen: (BrowserHistoryEntry) -> Unit
 ) {
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -211,26 +226,29 @@ internal fun HistorySheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .heightIn(max = sheetMaxHeight)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
         ) {
             SheetHeader(stringResource(R.string.browser_history), onDismiss)
             if (entries.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.browser_history_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 24.dp)
+                BrowserEmptyState(
+                    icon = Icons.Filled.History,
+                    title = stringResource(R.string.browser_history_empty_title),
+                    description = stringResource(R.string.browser_history_empty)
                 )
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onClear) {
+                    TextButton(
+                        onClick = onClear,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
                         Text(stringResource(R.string.browser_clear_history))
                     }
                 }
                 Column(
                     Modifier
-                        .heightIn(max = 480.dp)
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
                 ) {
                     entries.forEach { entry ->
@@ -269,6 +287,9 @@ internal fun MenuRow(
         Modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.small)
+            .semantics(mergeDescendants = true) {
+                contentDescription = label
+            }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 52.dp)
             .padding(horizontal = 8.dp, vertical = 8.dp),
@@ -304,6 +325,7 @@ internal fun MenuSheet(
     onDesktopMode: (Boolean) -> Unit,
     onClearHistory: () -> Unit
 ) {
+    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -311,6 +333,7 @@ internal fun MenuSheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .heightIn(max = sheetMaxHeight)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
@@ -398,10 +421,16 @@ internal fun MenuSheet(
 
             HorizontalDivider(Modifier.padding(top = 12.dp))
             MenuSectionLabel(stringResource(R.string.browser_menu_options))
+            // Linha inteira alterna (rótulo incluso), um nó Switch só:
+            // antes só o interruptor respondia ao toque.
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .semantics(mergeDescendants = true) {}
+                    .toggleable(
+                        value = desktopMode,
+                        role = Role.Switch,
+                        onValueChange = onDesktopMode
+                    )
                     .heightIn(min = 52.dp)
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -412,12 +441,21 @@ internal fun MenuSheet(
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(Modifier.width(16.dp))
-                Text(
-                    text = stringResource(R.string.browser_desktop_mode),
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.weight(1f)
-                )
-                Switch(checked = desktopMode, onCheckedChange = onDesktopMode)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.browser_desktop_mode_tab),
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.browser_desktop_mode_tab_desc
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(checked = desktopMode, onCheckedChange = null)
             }
             MenuRow(
                 Icons.Filled.Close,
@@ -429,6 +467,7 @@ internal fun MenuSheet(
             Row(
                 Modifier
                     .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {}
                     .padding(horizontal = 8.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,6 +51,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -536,6 +538,7 @@ private fun BrowserSettings(
     }
     val clearedMsg = stringResource(R.string.settings_history_cleared)
     val context = LocalContext.current
+    var showClearConfirm by rememberSaveable { mutableStateOf(false) }
     SettingsPage {
         SectionCard(title = stringResource(R.string.settings_browser)) {
             SettingsRow(
@@ -569,14 +572,9 @@ private fun BrowserSettings(
             )
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
-                onClick = {
-                    // Histórico + cookies/storage/cache de verdade
-                    // (WebViews vivas do navegador limpam junto pelo
-                    // cache global; sessão de site cai).
-                    vm.clearBrowserHistory()
-                    clearBrowserWebData(context, emptyList())
-                    onFeedback(clearedMsg)
-                },
+                // Destrutivo nunca em 1 toque: confirma nomeando o que
+                // apaga, igual aos pontos dentro do navegador.
+                onClick = { showClearConfirm = true },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
             ) {
                 Icon(Icons.Filled.Delete, contentDescription = null)
@@ -584,6 +582,40 @@ private fun BrowserSettings(
                 Text(stringResource(R.string.browser_clear_history))
             }
         }
+    }
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = {
+                Text(stringResource(R.string.browser_clear_data_title))
+            },
+            text = {
+                Text(stringResource(R.string.browser_clear_data_message))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        // Histórico + cookies/storage/cache de verdade
+                        // (WebViews vivas do navegador limpam junto pelo
+                        // cache global; sessão de site cai).
+                        vm.clearBrowserHistory()
+                        clearBrowserWebData(context, emptyList())
+                        onFeedback(clearedMsg)
+                    }
+                ) {
+                    Text(
+                        stringResource(R.string.browser_clear_data_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
     }
 }
 

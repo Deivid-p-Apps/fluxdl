@@ -16,13 +16,21 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -88,9 +96,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
@@ -194,6 +204,8 @@ fun BrowserScreen(
     settings: AppSettings,
     initialUrl: String? = null,
     onExitToHome: () -> Unit = {},
+    // Avisos pelo Snackbar padrão do app (nada de Toast fora do padrão).
+    onFeedback: (String) -> Unit = {},
     visible: Boolean = true
 ) {
     val context = LocalContext.current
@@ -362,6 +374,14 @@ fun BrowserScreen(
     var showTabs by rememberSaveable { mutableStateOf(false) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var showMenu by rememberSaveable { mutableStateOf(false) }
+    // Limpar histórico/dados nunca é 1 toque: confirmação nomeando o
+    // que apaga (histórico, cookies, dados dos sites, cache).
+    var showClearDataConfirm by rememberSaveable { mutableStateOf(false) }
+    // Avisos disparados com folha/diálogo modal aberto (ou navegador
+    // oculto): o Snackbar vive na janela principal e expiraria escondido
+    // atrás do modal. Esperam aqui — sem duplicar idêntico — e saem
+    // quando o modal fecha (efeito junto ao frontKind).
+    var deferredMessages by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
@@ -422,7 +442,7 @@ fun BrowserScreen(
         liveState.snapshot().visible && frontPendingKind() == null &&
             pendingFileChooser?.tabId == tabsState.activeId &&
             !showLinks && !showVideos && !showTabs &&
-            !showHistory && !showMenu
+            !showHistory && !showMenu && !showClearDataConfirm
 
     /** Pendências por guia (badge da grade e da barra de guias). */
     fun pendingCountsByTab(): Map<String, Int> = browserPendingCountsByTab(
@@ -600,8 +620,22 @@ fun BrowserScreen(
         pendingCrossHosts = pendingCrossHosts.filterNot { it.tabId == tabId }
     }
 
-    fun toast(message: String) {
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    fun showMessage(message: String) {
+        // Modal na frente (folha do usuário, diálogo/folha pendente da
+        // guia ativa, chooser, limpar dados) ou navegador oculto atrás
+        // da Home: adia em vez de nascer escondido e expirar. Quem já
+        // fechou a folha antes de avisar (menu, links, vídeos, grade)
+        // cai direto no Snackbar.
+        val overlayOpen = !visible || showLinks || showVideos ||
+            showTabs || showHistory || showMenu || showClearDataConfirm ||
+            frontPendingKind() != null || isFileChooserFront()
+        if (overlayOpen) {
+            if (message !in deferredMessages) {
+                deferredMessages = deferredMessages + message
+            }
+        } else {
+            onFeedback(message)
+        }
     }
 
     fun clipboardTextOrNull(): String? = try {
@@ -796,7 +830,7 @@ fun BrowserScreen(
     fun navigateTo(raw: String, tabId: String = tabsState.activeId) {
         val normalized = normalizeBrowserInput(raw)
         if (normalized == null) {
-            toast(invalidAddressMsg)
+            showMessage(invalidAddressMsg)
             return
         }
         val tab = tabById(tabId) ?: return
@@ -847,12 +881,16 @@ fun BrowserScreen(
      * attachment SEM extensão nessa URL abrir a folha direto em vez de
      * pedir uma segunda confirmação pelo que já foi decidido. O teto da
      * cadeia continua contando desse carimbo — redirect não renova.
+     * True = guia aberta; false = limite atingido (nada abriu).
      */
     fun newTab(
         url: String? = null,
         refuseAtLimit: Boolean = false,
-        seedUserGesture: Boolean = false
-    ) {
+        seedUserGesture: Boolean = false,
+        // Grade de guias avisa por conta própria DEPOIS de fechar a
+        // folha: aviso de dentro nasceria atrás dela.
+        notifyAtLimit: Boolean = true
+    ): Boolean {
         val id = "tab-" + System.nanoTime().toString(36)
         val tab = BrowserTabState(
             id = id,
@@ -870,9 +908,9 @@ fun BrowserScreen(
         if (next == null) {
             // Popup no limite é recusado com aviso: nunca sequestra a guia
             // que o usuário está lendo.
-            toast(tabsLimitMsg)
+            if (notifyAtLimit) showMessage(tabsLimitMsg)
             if (url != null && !refuseAtLimit) navigateTo(url)
-            return
+            return false
         }
         captureThumbnail(tabsState.activeId, force = true)
         pauseTab(tabsState.activeId)
@@ -895,6 +933,7 @@ fun BrowserScreen(
         enforceLiveWebViewLimit()
         showTabs = false
         showMenu = false
+        return true
     }
 
     fun deliverFileChooser(uris: Array<Uri>?) {
@@ -1139,7 +1178,7 @@ fun BrowserScreen(
             // blob:/intent: do DownloadListener merece aviso, não
             // contador silencioso; popunder barrado conta como bloqueado.
             if (!isHttpUrl(url)) {
-                toast(blobUnsupportedMsg)
+                showMessage(blobUnsupportedMsg)
             } else {
                 countBlocked()
             }
@@ -1164,7 +1203,7 @@ fun BrowserScreen(
             needsConfirmation =
                 disposition == BrowserDownloadDisposition.PEND_CONFIRMATION
         ))
-        // Fila cheia: pedido da página é descartado e contado, sem toast
+        // Fila cheia: pedido da página é descartado e contado, sem aviso
         // (anúncio em rajada não vira spam de aviso).
         if (!enqueued) countBlocked()
     }
@@ -1176,7 +1215,7 @@ fun BrowserScreen(
      */
     fun clearBrowserData() {
         vm.clearBrowserHistory()
-        toast(dataClearedMsg)
+        showMessage(dataClearedMsg)
         // Pendências/sniff/vídeos saem pelo hook registrado abaixo —
         // o mesmo caminho de Configurações, sem divergência.
         clearBrowserWebData(
@@ -1213,7 +1252,7 @@ fun BrowserScreen(
                     )
                 )
             ) {
-                toast(pendingLimitMsg)
+                showMessage(pendingLimitMsg)
             }
         }
     }
@@ -1672,12 +1711,24 @@ fun BrowserScreen(
     // página inicial interna -> Home do app (guias preservadas).
     BackHandler(enabled = visible) { handleBack() }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(
+        Modifier.fillMaxSize()
+            .windowInsetsPadding(
+                WindowInsets.ime.exclude(WindowInsets.navigationBars)
+            )
+    ) {
         if (!showHome) {
             // Barra única em pill: endereço ocupa quase toda a largura.
             Surface(
                 shape = MaterialTheme.shapes.extraLarge,
                 color = MaterialTheme.colorScheme.surfaceVariant,
+                // Anel de foco visível: sem ele, quem usa teclado/
+                // TalkBack não vê onde está o foco na pill.
+                border = if (isAddressFocused) {
+                    BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                } else {
+                    null
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1688,15 +1739,24 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val secure = currentUrl.startsWith("https://", ignoreCase = true)
+                    // Cadeado decorativo: o estado da conexão vai no
+                    // rótulo do campo (um nó só, sem fragmentar a pill).
+                    val addressLabel = when {
+                        !hasPage -> addressFieldLabel
+                        secure -> stringResource(
+                            R.string.browser_address_secure_label
+                        )
+                        else -> stringResource(
+                            R.string.browser_address_not_secure_label
+                        )
+                    }
                     Icon(
                         imageVector = when {
                             secure -> Icons.Filled.Lock
                             hasPage -> Icons.Filled.LockOpen
                             else -> Icons.Filled.Language
                         },
-                        contentDescription = stringResource(
-                            if (secure) R.string.browser_secure else R.string.browser_not_secure
-                        ),
+                        contentDescription = null,
                         tint = if (secure) {
                             MaterialTheme.colorScheme.primary
                         } else {
@@ -1720,7 +1780,10 @@ fun BrowserScreen(
                             onGo = { navigateTo(addressField.text) }
                         ),
                         decorationBox = { inner ->
-                            Box(Modifier.fillMaxWidth()) {
+                            Box(
+                                Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
                                 if (addressField.text.isEmpty()) {
                                     Text(
                                         text = stringResource(R.string.browser_address_hint),
@@ -1735,9 +1798,13 @@ fun BrowserScreen(
                         },
                         modifier = Modifier
                             .weight(1f)
+                            // Alvo de toque de verdade: o campo ocupa a
+                            // altura inteira da pill (antes ~20dp, só a
+                            // linha do texto recebia o toque).
+                            .fillMaxHeight()
                             .padding(horizontal = 10.dp)
                             .semantics {
-                                contentDescription = addressFieldLabel
+                                contentDescription = addressLabel
                             }
                             .onFocusChanged { state ->
                                 val gained = state.isFocused && !isAddressFocused
@@ -1757,6 +1824,7 @@ fun BrowserScreen(
                     )
                     if (hasPage && !isAddressFocused) {
                         IconButton(
+                            modifier = Modifier.size(48.dp),
                             onClick = {
                                 val share = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
@@ -1773,7 +1841,7 @@ fun BrowserScreen(
                                         )
                                     )
                                 } catch (_: Exception) {
-                                    toast(externalFailedMsg)
+                                    showMessage(externalFailedMsg)
                                 }
                             }
                         ) {
@@ -1787,7 +1855,8 @@ fun BrowserScreen(
                     }
                     when {
                         isAddressFocused && addressField.text.isNotEmpty() -> IconButton(
-                            onClick = { addressField = TextFieldValue("") }
+                            onClick = { addressField = TextFieldValue("") },
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 Icons.Filled.Close,
@@ -1795,6 +1864,7 @@ fun BrowserScreen(
                             )
                         }
                         isAddressFocused && clipboardText != null -> IconButton(
+                            modifier = Modifier.size(48.dp),
                             onClick = {
                                 val text = clipboardText.orEmpty()
                                 addressField = TextFieldValue(
@@ -1808,7 +1878,8 @@ fun BrowserScreen(
                             )
                         }
                         isLoading -> IconButton(
-                            onClick = { webViewHolder.webView?.stopLoading() }
+                            onClick = { webViewHolder.webView?.stopLoading() },
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 Icons.Filled.Close,
@@ -1816,6 +1887,7 @@ fun BrowserScreen(
                             )
                         }
                         hasPage -> IconButton(
+                            modifier = Modifier.size(48.dp),
                             onClick = {
                                 updateActive { it.copy(error = null) }
                                 reloadActivePage()
@@ -1835,7 +1907,10 @@ fun BrowserScreen(
                     LinearProgressIndicator(
                         progress = { progressState.intValue / 100f },
                         color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        // surfaceVariant sobre o fundo dava ~1,2:1; o
+                        // trilho precisa ser visível (>= 3:1).
+                        trackColor = MaterialTheme.colorScheme
+                            .onSurfaceVariant.copy(alpha = 0.65f),
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -2255,7 +2330,7 @@ fun BrowserScreen(
                 BrowserHome(
                     history = historyEntries,
                     onNavigate = { navigateTo(it) },
-                    onClearHistory = { clearBrowserData() }
+                    onClearHistory = { showClearDataConfirm = true }
                 )
             }
 
@@ -2277,7 +2352,15 @@ fun BrowserScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        Column(Modifier.padding(vertical = 4.dp)) {
+                        Column(
+                            Modifier
+                                .heightIn(
+                                    max = (LocalConfiguration.current
+                                        .screenHeightDp * 0.45f).dp
+                                )
+                                .verticalScroll(rememberScrollState())
+                                .padding(vertical = 4.dp)
+                        ) {
                             suggestions.forEach { suggestion ->
                                 SuggestionRow(
                                     title = suggestion.title,
@@ -2305,8 +2388,9 @@ fun BrowserScreen(
             // Badge de vídeos estilo 1DM: só aparece quando há vídeo na
             // página; nunca baixa sozinho.
             if (detectedVideos.isNotEmpty() && !showHome) {
-                val videosBadgeDescription = stringResource(
-                    R.string.browser_videos_badge_description, detectedVideos.size
+                val videosBadgeDescription = pluralStringResource(
+                    R.plurals.browser_videos_badge_description,
+                    detectedVideos.size, detectedVideos.size
                 )
                 Surface(
                     shape = MaterialTheme.shapes.extraLarge,
@@ -2337,8 +2421,9 @@ fun BrowserScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = stringResource(
-                                R.string.browser_videos_count, detectedVideos.size
+                            text = pluralStringResource(
+                                R.plurals.browser_videos_count,
+                                detectedVideos.size, detectedVideos.size
                             ),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -2410,12 +2495,15 @@ fun BrowserScreen(
                     icon = Icons.Filled.Tab,
                     label = stringResource(R.string.browser_tabs),
                     accessibilityLabel = if (backgroundPendingCount > 0) {
-                        stringResource(
-                            R.string.browser_tabs_pending_description,
-                            backgroundPendingCount
+                        pluralStringResource(
+                            R.plurals.browser_tabs_pending_description,
+                            backgroundPendingCount, backgroundPendingCount
                         )
                     } else {
-                        stringResource(R.string.browser_tabs)
+                        pluralStringResource(
+                            R.plurals.browser_tabs_count_description,
+                            tabsState.tabs.size, tabsState.tabs.size
+                        )
                     },
                     enabled = true,
                     selected = false,
@@ -2447,11 +2535,24 @@ fun BrowserScreen(
     // Folha aberta pelo usuário (links/vídeos/guias/histórico/menu)
     // também não empilha com pendente: ele espera a folha fechar.
     val frontKind = if (visible && !showLinks && !showVideos && !showTabs &&
-        !showHistory && !showMenu
+        !showHistory && !showMenu && !showClearDataConfirm
     ) {
         frontPendingKind()
     } else {
         null
+    }
+
+    // Aviso adiado atrás de modal sai assim que nada modal está na
+    // frente (folha fechou e nenhum pendente tomou o lugar dela).
+    val messageOverlayOpen = !visible || showLinks || showVideos ||
+        showTabs || showHistory || showMenu || showClearDataConfirm ||
+        frontKind != null || isFileChooserFront()
+    LaunchedEffect(messageOverlayOpen, deferredMessages) {
+        if (!messageOverlayOpen && deferredMessages.isNotEmpty()) {
+            val toShow = deferredMessages
+            deferredMessages = emptyList()
+            toShow.forEach { onFeedback(it) }
+        }
     }
 
     // Troca de site sem clique claro (redirect tardio/popunder): confirma
@@ -2629,7 +2730,7 @@ fun BrowserScreen(
                             ) {
                                 navigateTo(fallback, pendingExt.tabId)
                             } else {
-                                toast(externalFailedMsg)
+                                showMessage(externalFailedMsg)
                             }
                         }
                     }
@@ -2669,7 +2770,7 @@ fun BrowserScreen(
                         )
                     )
                 ) {
-                    toast(pendingLimitMsg)
+                    showMessage(pendingLimitMsg)
                 }
             }
         )
@@ -2704,7 +2805,7 @@ fun BrowserScreen(
                         )
                     )
                 ) {
-                    toast(pendingLimitMsg)
+                    showMessage(pendingLimitMsg)
                 }
             }
         )
@@ -2719,7 +2820,15 @@ fun BrowserScreen(
             onDismiss = { showTabs = false },
             onSelect = { selectTab(it) },
             onClose = { closeTab(it) },
-            onNewTab = { newTab() }
+            onNewTab = {
+                // No limite, fecha a grade ANTES do aviso: Snackbar
+                // atrás da folha expiraria escondido e toque repetido
+                // enfileiraria cópias (dedupe no FluxApp cobre o resto).
+                if (!newTab(notifyAtLimit = false)) {
+                    showTabs = false
+                    showMessage(tabsLimitMsg)
+                }
+            }
         )
     }
 
@@ -2727,10 +2836,8 @@ fun BrowserScreen(
         HistorySheet(
             entries = historyEntries,
             onDismiss = { showHistory = false },
-            onClear = {
-                clearBrowserData()
-                showHistory = false
-            },
+            // Confirmação por cima da folha; cancelar volta pra ela.
+            onClear = { showClearDataConfirm = true },
             onOpen = { entry ->
                 showHistory = false
                 navigateTo(entry.url)
@@ -2753,7 +2860,7 @@ fun BrowserScreen(
             onCopyLink = {
                 showMenu = false
                 copyToClipboard(currentUrl)
-                toast(linkCopiedMsg)
+                showMessage(linkCopiedMsg)
             },
             onShareLink = {
                 showMenu = false
@@ -2769,7 +2876,7 @@ fun BrowserScreen(
                         Intent.createChooser(share, activeTab.title.ifBlank { currentUrl })
                     )
                 } catch (_: Exception) {
-                    toast(externalFailedMsg)
+                    showMessage(externalFailedMsg)
                 }
             },
             onOpenExternal = {
@@ -2779,7 +2886,7 @@ fun BrowserScreen(
                         Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl))
                     )
                 } catch (_: Exception) {
-                    toast(externalFailedMsg)
+                    showMessage(externalFailedMsg)
                 }
             },
             onVideos = {
@@ -2815,7 +2922,40 @@ fun BrowserScreen(
             },
             onClearHistory = {
                 showMenu = false
-                clearBrowserData()
+                showClearDataConfirm = true
+            }
+        )
+    }
+
+    // Limpar histórico e dados: confirmação nomeando o que apaga e o
+    // que fica (guias abertas e downloads continuam).
+    if (visible && showClearDataConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearDataConfirm = false },
+            title = {
+                Text(stringResource(R.string.browser_clear_data_title))
+            },
+            text = {
+                Text(stringResource(R.string.browser_clear_data_message))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearDataConfirm = false
+                        showHistory = false
+                        clearBrowserData()
+                    }
+                ) {
+                    Text(
+                        stringResource(R.string.browser_clear_data_confirm),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearDataConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
             }
         )
     }

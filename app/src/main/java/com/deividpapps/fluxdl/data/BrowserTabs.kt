@@ -227,9 +227,11 @@ data class BrowserTabState(
     val lastUserNavAtMs: Long = 0L
 ) {
     val hasPage: Boolean get() = isHttpUrl(url)
+    // Vazio = guia nova sem título: quem exibe substitui pelo recurso
+    // localizado (nada de texto de UI hardcoded na camada de dados).
     val displayTitle: String
         get() = title.ifBlank {
-            if (hasPage) formatAddressForDisplay(url) else "Nova guia"
+            if (hasPage) formatAddressForDisplay(url) else ""
         }
 }
 
@@ -284,15 +286,21 @@ fun updateBrowserTab(
     tabs = state.tabs.map { if (it.id == id) transform(it) else it }
 )
 
-/** Busca nas guias (grade): título ou URL, sem diferenciar caixa. */
+/**
+ * Busca nas guias (grade): título exibido ou URL, sem diferenciar
+ * caixa. [blankTitle] é o nome localizado de quem exibe pra guia nova
+ * sem título (displayTitle vazio): buscar por esse nome encontra ela.
+ */
 fun filterBrowserTabs(
     tabs: List<BrowserTabState>,
-    query: String
+    query: String,
+    blankTitle: String = ""
 ): List<BrowserTabState> {
     val q = query.trim().lowercase(Locale.ROOT)
     if (q.isEmpty()) return tabs
     return tabs.filter {
-        it.displayTitle.lowercase(Locale.ROOT).contains(q) ||
+        it.displayTitle.ifBlank { blankTitle }
+            .lowercase(Locale.ROOT).contains(q) ||
             it.url.lowercase(Locale.ROOT).contains(q)
     }
 }

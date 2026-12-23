@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -65,9 +67,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -117,7 +121,13 @@ internal fun TabsGridSheet(
     onNewTab: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    val shown = remember(tabs, query) { filterBrowserTabs(tabs, query) }
+    val tabsSearchLabel = stringResource(R.string.browser_tabs_search)
+    // Guia nova sem título aparece como "Nova guia": a busca precisa
+    // encontrar pelo nome exibido, não só por título/URL crus.
+    val newTabLabel = stringResource(R.string.browser_new_tab)
+    val shown = remember(tabs, query, newTabLabel) {
+        filterBrowserTabs(tabs, query, newTabLabel)
+    }
     val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -134,16 +144,19 @@ internal fun TabsGridSheet(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onNewTab) {
+                IconButton(onClick = onNewTab, modifier = Modifier.size(48.dp)) {
                     Icon(
                         Icons.Filled.Add,
                         contentDescription = stringResource(R.string.browser_new_tab)
                     )
                 }
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                     Icon(
                         Icons.Filled.Close,
-                        contentDescription = stringResource(R.string.close)
+                        contentDescription = stringResource(
+                            R.string.browser_close_named,
+                            stringResource(R.string.browser_tabs)
+                        )
                     )
                 }
             }
@@ -157,18 +170,35 @@ internal fun TabsGridSheet(
                     shape = MaterialTheme.shapes.extraLarge,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = tabsSearchLabel
+                        }
                 )
             }
             if (shown.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.browser_tabs_no_result),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 24.dp)
-                )
+                // Rolável e encolhível como as listas de links/histórico:
+                // em paisagem/tela baixa o vazio (~390dp com cabeçalho,
+                // busca e botão) estourava os 88% e cortava o Nova guia.
+                Column(
+                    Modifier.weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    BrowserEmptyState(
+                        icon = Icons.Filled.Search,
+                        title = stringResource(
+                            R.string.browser_tabs_no_result_title
+                        ),
+                        description = stringResource(
+                            R.string.browser_tabs_no_result
+                        )
+                    )
+                }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 150.dp),
+                    // 132dp: em 320dp (280dp úteis) cabem 2 colunas;
+                    // com 150dp caía pra 1 coluna gigante.
+                    columns = GridCells.Adaptive(minSize = 132.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f, fill = false).padding(top = 8.dp)
@@ -186,7 +216,10 @@ internal fun TabsGridSheet(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = onNewTab, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onNewTab,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
                 Icon(Icons.Filled.Add, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.browser_new_tab))
@@ -205,6 +238,25 @@ private fun TabCard(
     onClose: () -> Unit
 ) {
     val host = hostFromUrl(tab.url)
+    val tabTitle = tab.displayTitle.ifBlank {
+        stringResource(R.string.browser_new_tab)
+    }
+    val pendingDescription = if (pendingCount > 0) {
+        pluralStringResource(
+            R.plurals.browser_pending_badge_description,
+            pendingCount, pendingCount
+        )
+    } else {
+        null
+    }
+    val cardDescription = listOfNotNull(
+        // "Atual" quem anuncia é o selected abaixo: repetir "Guia
+        // atual," na descrição fazia o TalkBack falar duas vezes.
+        stringResource(R.string.browser_tab_description, tabTitle),
+        host?.takeIf { it != tabTitle },
+        pendingDescription
+    ).joinToString(", ")
+    Box(Modifier.fillMaxWidth()) {
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -221,12 +273,19 @@ private fun TabCard(
                 }
             )
             .clip(MaterialTheme.shapes.medium)
-            // Sem mergeDescendants: o fechar é nó próprio do TalkBack.
+            // Um nó só: título, host, pendências e o estado "atual"
+            // (selected) — antes a guia ativa era só a borda. O fechar
+            // fica fora da fusão, como irmão sobreposto abaixo.
+            .semantics(mergeDescendants = true) {
+                contentDescription = cardDescription
+                if (selected) this.selected = true
+            }
             .clickable(role = Role.Button, onClick = onSelect)
     ) {
         Column {
             Row(
-                Modifier.fillMaxWidth().padding(start = 12.dp, top = 6.dp, end = 2.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .padding(start = 12.dp, end = 50.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface) {
@@ -245,21 +304,12 @@ private fun TabCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = tab.displayTitle,
+                    text = tabTitle,
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = stringResource(
-                            R.string.browser_close_tab, tab.displayTitle
-                        ),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
             }
             Box(
                 Modifier.fillMaxWidth().aspectRatio(4f / 3f)
@@ -298,17 +348,10 @@ private fun TabCard(
                     }
                 }
                 if (pendingCount > 0) {
-                    val pendingDescription = stringResource(
-                        R.string.browser_pending_badge_description,
-                        pendingCount
-                    )
                     Badge(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
-                            .semantics {
-                                contentDescription = pendingDescription
-                            }
                     ) {
                         Text(
                             if (pendingCount > 99) {
@@ -321,6 +364,19 @@ private fun TabCard(
                 }
             }
         }
+    }
+    IconButton(
+        onClick = onClose,
+        modifier = Modifier.align(Alignment.TopEnd).size(48.dp)
+    ) {
+        Icon(
+            Icons.Filled.Close,
+            contentDescription = stringResource(
+                R.string.browser_close_tab, tabTitle
+            ),
+            modifier = Modifier.size(18.dp)
+        )
+    }
     }
 }
 
@@ -362,39 +418,27 @@ internal fun VideosSheet(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(
                             Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.close)
+                            contentDescription = stringResource(
+                                R.string.browser_close_named,
+                                stringResource(R.string.browser_videos_title)
+                            )
                         )
                     }
                 }
             }
             if (videos.isEmpty()) {
                 item {
-                    Column(
-                        Modifier.fillMaxWidth().padding(vertical = 32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            Icons.Filled.Movie,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(40.dp)
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = stringResource(R.string.browser_videos_empty_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = stringResource(R.string.browser_videos_empty),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    BrowserEmptyState(
+                        icon = Icons.Filled.Movie,
+                        title = stringResource(R.string.browser_videos_empty_title),
+                        description = stringResource(R.string.browser_videos_empty)
+                    )
                 }
             } else {
                 item {
@@ -403,17 +447,27 @@ internal fun VideosSheet(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = stringResource(
-                                R.string.browser_videos_count, videos.size
+                            text = pluralStringResource(
+                                R.plurals.browser_videos_count,
+                                videos.size, videos.size
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = {
-                            preview = null
-                            onClear()
-                        }) {
+                        val clearVideosDescription = stringResource(
+                            R.string.browser_clear_videos_named
+                        )
+                        TextButton(
+                            onClick = {
+                                preview = null
+                                onClear()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = clearVideosDescription
+                                }
+                        ) {
                             Text(stringResource(R.string.browser_clear_links))
                         }
                     }
@@ -458,7 +512,9 @@ private fun VideoRow(
         ) {
             PosterThumb(video = video, headers = headers)
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
+            Column(
+                Modifier.weight(1f).semantics(mergeDescendants = true) {}
+            ) {
                 Text(
                     text = video.displayTitle,
                     style = MaterialTheme.typography.titleSmall,
@@ -497,10 +553,17 @@ private fun VideoRow(
         ) {
             // Prévia só de arquivo direto: playlist HLS/DASH buscaria
             // segmentos sem política (ver resolvePreviewUrl).
+            val previewDescription = stringResource(
+                R.string.browser_video_preview_named, video.displayTitle
+            )
             OutlinedButton(
                 onClick = onPreview,
                 enabled = !isPreviewing &&
-                    video.kind == DetectedMediaKind.VIDEO
+                    video.kind == DetectedMediaKind.VIDEO,
+                modifier = Modifier.heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = previewDescription
+                    }
             ) {
                 Icon(
                     Icons.Filled.PlayArrow,
@@ -511,7 +574,16 @@ private fun VideoRow(
                 Text(stringResource(R.string.browser_video_preview))
             }
             Spacer(Modifier.width(8.dp))
-            Button(onClick = onDownload) {
+            val downloadDescription = stringResource(
+                R.string.browser_download_named, video.displayTitle
+            )
+            Button(
+                onClick = onDownload,
+                modifier = Modifier.heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = downloadDescription
+                    }
+            ) {
                 Icon(
                     Icons.Filled.Download,
                     contentDescription = null,
@@ -867,7 +939,16 @@ private fun VideoPreview(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            TextButton(onClick = onClose) {
+            val closePreviewDescription = stringResource(
+                R.string.browser_video_close_preview_named, video.displayTitle
+            )
+            TextButton(
+                onClick = onClose,
+                modifier = Modifier.heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = closePreviewDescription
+                    }
+            ) {
                 Text(stringResource(R.string.close))
             }
         }

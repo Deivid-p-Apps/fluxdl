@@ -1,10 +1,10 @@
 package com.deividpapps.fluxdl.ui
 
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,7 +23,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -51,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.browserSuggestions
+import com.deividpapps.fluxdl.data.hostFromUrl
 
 /** Página inicial interna do navegador e atalhos. */
 internal data class BrowserShortcut(val label: String, val url: String)
@@ -70,6 +70,7 @@ internal fun BrowserHome(
     onClearHistory: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    val searchFieldLabel = stringResource(R.string.browser_address_label)
     Surface(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
@@ -133,6 +134,9 @@ internal fun BrowserHome(
                 ),
                 keyboardActions = KeyboardActions(onGo = { onNavigate(query) }),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .semantics {
+                        contentDescription = searchFieldLabel
+                    }
             )
             if (query.isNotBlank()) {
                 val suggestions = browserSuggestions(
@@ -167,18 +171,25 @@ internal fun BrowserHome(
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                // Em 320dp sobram 272dp: 4 itens de 76dp estouravam a
+                // linha. Item encolhe até caber, teto de 76dp no resto.
+                val itemWidth = minOf(76.dp, maxWidth / BROWSER_SHORTCUTS.size)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
                 BROWSER_SHORTCUTS.forEach { shortcut ->
+                    val shortcutDescription = stringResource(
+                        R.string.browser_shortcut_description, shortcut.label
+                    ) + ", " + (hostFromUrl(shortcut.url) ?: shortcut.url)
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(76.dp)
+                            .width(itemWidth)
                             .clip(MaterialTheme.shapes.medium)
                             .semantics(mergeDescendants = true) {
-                                contentDescription = shortcut.label
+                                contentDescription = shortcutDescription
                             }
                             .clickable(role = Role.Button) { onNavigate(shortcut.url) }
                             .padding(vertical = 8.dp)
@@ -205,6 +216,7 @@ internal fun BrowserHome(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
                 }
             }
             Spacer(Modifier.height(28.dp))
