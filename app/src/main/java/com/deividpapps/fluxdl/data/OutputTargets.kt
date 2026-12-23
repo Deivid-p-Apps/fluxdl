@@ -32,17 +32,26 @@ class OutputTargets(private val context: Context) {
         return File(base, "FluxDL").apply { mkdirs() }
     }
 
+    /**
+     * Reserva o nome criando o arquivo atomicamente (`createNewFile`
+     * falha se já existe): dois adds simultâneos com o mesmo nome não
+     * podem cair no mesmo arquivo e escrever um por cima do outro —
+     * o check-then-create anterior tinha essa corrida.
+     */
     private fun uniqueFile(dir: File, fileName: String): File {
-        var candidate = File(dir, fileName)
-        if (!candidate.exists()) return candidate
         val stem = fileName.substringBeforeLast('.', fileName)
         val ext = fileName.substringAfterLast('.', "")
-        var n = 1
-        while (candidate.exists()) {
-            candidate = File(dir, if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext")
+        var n = 0
+        while (true) {
+            val name = when {
+                n == 0 -> fileName
+                ext.isEmpty() -> "$stem ($n)"
+                else -> "$stem ($n).$ext"
+            }
+            val candidate = File(dir, name)
+            if (candidate.createNewFile()) return candidate
             n++
         }
-        return candidate
     }
 
     private fun deleteUriQuietly(uri: Uri?) {
@@ -85,10 +94,24 @@ class OutputTargets(private val context: Context) {
                         break
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 deleteUriQuietly(createdUri)
-                // cai para o padrão abaixo
+                // Pasta ESCOLHIDA pelo usuário que falha (permissão
+                // revogada, URI inválida, provedor fora) NÃO cai em
+                // silêncio para Downloads: o arquivo iria para outro
+                // lugar sem o usuário saber. Erro honesto, com a
+                // saída (escolher a pasta de novo).
+                throw IllegalStateException(
+                    "Não foi possível gravar na pasta escolhida. " +
+                        "Confira a pasta em Configurações → Armazenamento.",
+                    e
+                )
             }
+            // createDocument recusou todos os nomes candidatos.
+            throw IllegalStateException(
+                "Não foi possível gravar na pasta escolhida. " +
+                    "Confira a pasta em Configurações → Armazenamento."
+            )
         }
 
         // 2) MediaStore (Downloads/FluxDL), Android 10+.
@@ -116,9 +139,8 @@ class OutputTargets(private val context: Context) {
             }
         }
 
-        // 3) Arquivo comum.
+        // 3) Arquivo comum (nome já reservado por uniqueFile).
         val file = uniqueFile(appDir(), sanitizeFileName(fileName))
-        if (!file.exists()) file.createNewFile()
         return Created(null, file.absolutePath, -1)
     }
 
@@ -133,38 +155,84 @@ class OutputTargets(private val context: Context) {
         }
     }
 
-    /** MediaStore: sai do estado pendente ao concluir. */
-    fun markComplete(outputUri: String?) {
-        if (outputUri.isNullOrBlank() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        try {
-            val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-            context.contentResolver.update(Uri.parse(outputUri), values, null, null)
-        } catch (_: Exception) {
-            // URI pode ser SAF: nada a marcar.
+    /**
+     * MediaStore: sai do estado pendente ao concluir. False = a
+     * atualização falhou (arquivo pode ficar invisível em Downloads);
+     * quem chama loga — engolir em silêncio escondia o arquivo
+     * concluído. Só a autoridade "media" tem IS_PENDING: URI SAF não
+     * passa por aqui (update nela retornaria 0 sem ser falha). Na
+     * autoridade media, 0 linhas = entrada sumiu/não é nossa: falha
+     * de verdade, não sucesso.
+     */
+    fun markComplete(outputUri: String?): Boolean {
+        if (outputUri.isNullOrBlank() ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+        ) {
+            return true
         }
+        val uri = try {
+            Uri.parse(outputUri)
+        } catch (_: Exception) {
+            return false
+        }
+        if (uri.authority != MediaStore.AUTHORITY) return true
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            context.contentResolver.update(uri, values, null, null) > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** O documento ainda existe/abre? Só p/ desempatar delete=0. */
+    private fun uriStillExists(uri: Uri): Boolean = try {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { true }
+            ?: false
+    } catch (_: java.io.FileNotFoundException) {
+        false
+    } catch (_: Exception) {
+        // Sem permissão/provedor fora: não dá para afirmar que sumiu.
+        true
     }
 
     /**
      * Em falha, não deixa a entrada do MediaStore presa em IS_PENDING, mas
      * mantém o arquivo parcial para permitir retomada/retry.
      */
-    fun markFailed(outputUri: String?) {
-        markComplete(outputUri)
-    }
+    fun markFailed(outputUri: String?): Boolean = markComplete(outputUri)
 
-    fun deleteOutput(outputUri: String?, outputPath: String?) {
+    /**
+     * Apaga o arquivo de destino. False = algo que devia sumir
+     * continua lá (permissão revogada, arquivo travado): quem pediu
+     * "excluir arquivo" precisa saber, não receber sucesso mentiroso.
+     * Arquivo já ausente é sucesso (objetivo atingido).
+     */
+    fun deleteOutput(outputUri: String?, outputPath: String?): Boolean {
+        var ok = true
         if (!outputUri.isNullOrBlank()) {
             try {
-                context.contentResolver.delete(Uri.parse(outputUri), null, null)
+                val uri = Uri.parse(outputUri)
+                val rows = context.contentResolver.delete(uri, null, null)
+                // 0 linhas não é sucesso automático: ou já tinha
+                // sumido (objetivo atingido) ou o provedor recusou e
+                // o arquivo continua lá. Desempata abrindo: alguns
+                // provedores SAF retornam 0 mesmo apagando.
+                if (rows == 0 && uriStillExists(uri)) ok = false
             } catch (_: Exception) {
+                ok = false
             }
         }
         if (!outputPath.isNullOrBlank()) {
             try {
-                File(outputPath).delete()
+                val file = File(outputPath)
+                if (file.exists() && !file.delete()) ok = false
             } catch (_: Exception) {
+                ok = false
             }
         }
+        return ok
     }
 
     /** Uri legível para abrir/compartilhar o arquivo concluído. */

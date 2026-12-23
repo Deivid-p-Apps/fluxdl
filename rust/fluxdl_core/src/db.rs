@@ -3,7 +3,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::model::{
     now_ms, redact_headers_json, redact_secrets, redact_url, ChunkInfo, DownloadSnapshot,
@@ -91,8 +91,8 @@ const SCHEMA_VERSION: i64 = 1;
 
 /// Migração por degraus a partir do `user_version` gravado:
 /// - banco novo (0) e banco antigo sem versão (0) sobem degrau a degrau;
-/// - banco de versão futura (> atual) NÃO é rebaixado nem tocado além das
-///   tabelas `IF NOT EXISTS` — quem escreveu é mais novo que este binário;
+/// - banco de versão futura (> atual) NÃO é rebaixado; só as tabelas e
+///   índices `IF NOT EXISTS` são garantidos — quem escreveu é mais novo;
 /// - dentro do degrau, colunas novas entram de forma tolerante (erro de
 ///   "coluna já existe" ignorado) e os índices só são criados DEPOIS,
 ///   também tolerantes: índice sobre coluna que um banco muito antigo
@@ -101,9 +101,6 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| format!("SQLite user_version: {e}"))?;
-    if version >= SCHEMA_VERSION {
-        return Ok(());
-    }
     if version < 1 {
         for alter in [
             "ALTER TABLE downloads ADD COLUMN jar_json TEXT NOT NULL DEFAULT '{}'",
@@ -114,18 +111,24 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         ] {
             let _ = conn.execute(alter, []);
         }
-        for index in [
-            "CREATE INDEX IF NOT EXISTS idx_logs_download_id \
-             ON logs(download_id, id DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_downloads_runnable \
-             ON downloads(status, priority DESC, created_at_ms ASC)",
-            "CREATE INDEX IF NOT EXISTS idx_downloads_list \
-             ON downloads(priority DESC, created_at_ms DESC)",
-        ] {
-            let _ = conn.execute(index, []);
-        }
         conn.execute_batch("PRAGMA user_version=1;")
             .map_err(|e| format!("SQLite user_version=1: {e}"))?;
+    }
+    // Índices FORA do degrau de versão, tentados a cada abertura:
+    // antes, um índice que falhasse na migração (coluna ausente num
+    // banco muito antigo, disco cheio) nunca era retentado, porque o
+    // user_version já tinha subido — a fila/logs ficavam sem índice
+    // para sempre, em silêncio. IF NOT EXISTS + tolerante: banco de
+    // versão futura sem a coluna não impede o app de abrir.
+    for index in [
+        "CREATE INDEX IF NOT EXISTS idx_logs_download_id \
+         ON logs(download_id, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_downloads_runnable \
+         ON downloads(status, priority DESC, created_at_ms ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_downloads_list \
+         ON downloads(priority DESC, created_at_ms DESC)",
+    ] {
+        let _ = conn.execute(index, []);
     }
     Ok(())
 }
@@ -179,8 +182,43 @@ impl Db {
         })
     }
 
+    /// Conexão tolerante a poison (B5 rodada 4, B6b rodada 5):
+    /// panic de worker segurando o lock envenenava o Mutex e todo
+    /// acesso seguinte — inclusive a transição FAILED do pai —
+    /// panificava no unwrap, prendendo o download em DOWNLOADING.
+    ///
+    /// Recuperar exige desfazer transação manual aberta: só a
+    /// transação do rusqlite (`c.transaction()`) desfaz no Drop
+    /// durante o unwind (o `Transaction` dropa antes do guard do
+    /// Mutex). O fill de `next_runnable_page` usa SAVEPOINT manual
+    /// (`fluxdl_fill_ids`) sem objeto guard: panic no meio dele
+    /// deixava savepoint + transação implícita abertos, e a conexão
+    /// recuperada escreveria sem commit para sempre (escritas
+    /// invisíveis a outra conexão e perdidas no fechamento). Por
+    /// isso, ao adquirir o lock, se a conexão não está em
+    /// autocommit, ROLLBACK antes de devolver o guard: descarta o
+    /// que ficou aberto (ids temporários e qualquer escrita não
+    /// commitada — por definição não confirmada) e devolve a
+    /// conexão limpa. Vale também sem poison: cobre o RELEASE que
+    /// falhou junto com o ROLLBACK TO do fill. Na operação correta
+    /// a conexão SEMPRE está em autocommit ao adquirir o lock
+    /// (transação legítima só existe com o guard já segurado, e o
+    /// Mutex exclui outro acesso), então transação aberta aqui é
+    /// vazamento por construção. ROLLBACK falhando é ignorado: o
+    /// próximo acesso tenta de novo pelo mesmo caminho.
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.is_autocommit() {
+            let _ = guard.execute_batch("ROLLBACK");
+        }
+        guard
+    }
+
     pub fn insert_download(&self, row: &DownloadRow) -> Result<(), String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         c.execute(
             &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"),
             params![
@@ -197,7 +235,7 @@ impl Db {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<DownloadRow>, String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         c.query_row(
             &format!("SELECT {COLS} FROM downloads WHERE id=?1"),
             params![id],
@@ -208,7 +246,7 @@ impl Db {
     }
 
     pub fn list(&self) -> Result<Vec<DownloadRow>, String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         let mut stmt = c
             .prepare(&format!(
                 "SELECT {COLS} FROM downloads ORDER BY priority DESC, created_at_ms DESC"
@@ -268,7 +306,7 @@ impl Db {
         pending_ids: &[String],
         deleting_ids: &[String],
     ) -> Result<Vec<(DownloadRow, i64)>, String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         // Prioridade efetiva discreta: +1 a cada 10 min inteiros, teto +3.
         let eff = "(priority + MIN(3, MAX(0, (?1 - CASE WHEN status='SCHEDULED' \
                     THEN COALESCE(scheduled_at_ms, created_at_ms) \
@@ -276,31 +314,84 @@ impl Db {
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
         let mut next_param = 2usize;
         let mut eligibility = String::new();
+        // pending/deleting vão para tabelas temporárias, NÃO para
+        // placeholders `IN (?2,?3,...)`: sem teto, uma fila com
+        // milhares de fds SAF pendentes estourava o limite de
+        // variáveis do SQLite (999 em builds antigos) e o tick inteiro
+        // falhava — nenhum download começava. A conexão é única
+        // (Mutex), então as temporárias são privadas deste tick e são
+        // limpas ao fim, mesmo em erro.
+        let mut temp_filled = false;
         if require_target {
+            let fill = |table: &str, ids: &[String]| -> Result<(), String> {
+                c.execute_batch(&format!(
+                    "CREATE TEMP TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY); \
+                     DELETE FROM {table};"
+                ))
+                .map_err(|e| format!("SQLite next: {e}"))?;
+                // Milhares de INSERTs numa transação só (savepoint:
+                // funciona dentro ou fora de transação externa):
+                // fora dela cada insert era um commit implícito
+                // segurando o Mutex do DB contra os workers.
+                c.execute_batch("SAVEPOINT fluxdl_fill_ids")
+                    .map_err(|e| format!("SQLite next: {e}"))?;
+                let inserted = (|| -> Result<(), String> {
+                    let mut stmt = c
+                        .prepare(&format!(
+                            "INSERT OR IGNORE INTO {table}(id) VALUES (?1)"
+                        ))
+                        .map_err(|e| format!("SQLite next: {e}"))?;
+                    for id in ids {
+                        stmt.execute(params![id])
+                            .map_err(|e| format!("SQLite next: {e}"))?;
+                    }
+                    Ok(())
+                })();
+                match inserted {
+                    Ok(()) => match c.execute_batch("RELEASE fluxdl_fill_ids") {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            // RELEASE falhando deixaria o savepoint (e
+                            // a transação implícita) aberto na conexão
+                            // única: toda escrita seguinte entraria
+                            // nela sem commit. Desfaz e libera antes
+                            // de propagar o erro original.
+                            let _ = c.execute_batch(
+                                "ROLLBACK TO fluxdl_fill_ids; \
+                                 RELEASE fluxdl_fill_ids;",
+                            );
+                            Err(format!("SQLite next: {e}"))
+                        }
+                    },
+                    Err(e) => {
+                        let _ = c.execute_batch(
+                            "ROLLBACK TO fluxdl_fill_ids; \
+                             RELEASE fluxdl_fill_ids;",
+                        );
+                        Err(e)
+                    }
+                }
+            };
+            temp_filled = true;
+            if let Err(e) = fill("fluxdl_pending_ids", pending_ids)
+                .and_then(|()| fill("fluxdl_deleting_ids", deleting_ids))
+            {
+                let _ = c.execute_batch(
+                    "DELETE FROM fluxdl_pending_ids; DELETE FROM fluxdl_deleting_ids;",
+                );
+                return Err(e);
+            }
             if pending_ids.is_empty() {
                 eligibility.push_str(" AND output_path IS NOT NULL");
             } else {
-                let placeholders: Vec<String> = (0..pending_ids.len())
-                    .map(|i| format!("?{}", next_param + i))
-                    .collect();
-                next_param += pending_ids.len();
-                eligibility.push_str(&format!(
-                    " AND (output_path IS NOT NULL OR id IN ({}))",
-                    placeholders.join(",")
-                ));
-                for id in pending_ids {
-                    values.push(Box::new(id.clone()));
-                }
+                eligibility.push_str(
+                    " AND (output_path IS NOT NULL OR id IN \
+                     (SELECT id FROM fluxdl_pending_ids))",
+                );
             }
             if !deleting_ids.is_empty() {
-                let placeholders: Vec<String> = (0..deleting_ids.len())
-                    .map(|i| format!("?{}", next_param + i))
-                    .collect();
-                next_param += deleting_ids.len();
-                eligibility.push_str(&format!(" AND id NOT IN ({})", placeholders.join(",")));
-                for id in deleting_ids {
-                    values.push(Box::new(id.clone()));
-                }
+                eligibility
+                    .push_str(" AND id NOT IN (SELECT id FROM fluxdl_deleting_ids)");
             }
         }
         let mut cursor_sql = String::new();
@@ -318,26 +409,35 @@ impl Db {
         }
         let limit_param = next_param;
         values.push(Box::new(limit));
-        let mut stmt = c
-            .prepare(&format!(
-                "SELECT {COLS}, {eff} AS eff_priority FROM downloads \
-                 WHERE (status='QUEUED' OR (status='SCHEDULED' \
-                   AND COALESCE(scheduled_at_ms, created_at_ms) <= ?1))\
-                 {eligibility}{cursor_sql} \
-                 ORDER BY eff_priority DESC, created_at_ms ASC, id ASC LIMIT ?{limit_param}"
-            ))
-            .map_err(|e| format!("SQLite next: {e}"))?;
-        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(refs), |r| {
-                Ok((row_map(r)?, r.get::<_, i64>("eff_priority")?))
-            })
-            .map_err(|e| format!("SQLite next: {e}"))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+        let result = (|| -> Result<Vec<(DownloadRow, i64)>, String> {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {COLS}, {eff} AS eff_priority FROM downloads \
+                     WHERE (status='QUEUED' OR (status='SCHEDULED' \
+                       AND COALESCE(scheduled_at_ms, created_at_ms) <= ?1))\
+                     {eligibility}{cursor_sql} \
+                     ORDER BY eff_priority DESC, created_at_ms ASC, id ASC LIMIT ?{limit_param}"
+                ))
+                .map_err(|e| format!("SQLite next: {e}"))?;
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|b| b.as_ref()).collect();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(refs), |r| {
+                    Ok((row_map(r)?, r.get::<_, i64>("eff_priority")?))
+                })
+                .map_err(|e| format!("SQLite next: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        })();
+        if temp_filled {
+            let _ = c.execute_batch(
+                "DELETE FROM fluxdl_pending_ids; DELETE FROM fluxdl_deleting_ids;",
+            );
         }
-        Ok(out)
+        result
     }
 
     /// Claim atômico para o agendador: QUEUED (ou SCHEDULED vencido) vira
@@ -346,7 +446,7 @@ impl Db {
     /// entre a listagem de candidatos e aqui, o claim falha e nada é
     /// disparado (download pausado/cancelado nunca ressuscita pelo tick).
     pub fn claim_runnable(&self, id: &str) -> Result<bool, String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         let changed = c
             .execute(
                 "UPDATE downloads SET status='DOWNLOADING' WHERE id=?1 AND \
@@ -376,7 +476,7 @@ impl Db {
             values.push(Box::new(s.to_string()));
         }
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         let changed = c
             .execute(&sql, rusqlite::params_from_iter(refs))
             .map_err(|e| format!("SQLite transition: {e}"))?;
@@ -413,7 +513,7 @@ impl Db {
             values.push(Box::new(s.to_string()));
         }
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         let changed = c
             .execute(&sql, rusqlite::params_from_iter(refs))
             .map_err(|e| format!("SQLite requeue: {e}"))?;
@@ -437,7 +537,7 @@ impl Db {
         url: Option<&str>,
     ) -> Result<(), String> {
         let mut sets: Vec<String> = Vec::new();
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         // Monta um único UPDATE com placeholders posicionais.
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let push = |sets: &mut Vec<String>, values: &mut Vec<Box<dyn rusqlite::ToSql>>, v: Box<dyn rusqlite::ToSql>| {
@@ -486,7 +586,7 @@ impl Db {
 
     /// Persiste o jar de cookies coletado no probe/redirects.
     pub fn set_jar_json(&self, id: &str, jar_json: &str) -> Result<(), String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         c.execute(
             "UPDATE downloads SET jar_json=?1 WHERE id=?2",
             params![jar_json, id],
@@ -498,7 +598,7 @@ impl Db {
     pub fn delete(&self, id: &str) -> Result<(), String> {
         // Transacional (C6): ou some tudo (download, chunks, logs), ou
         // nada — queda no meio não deixa órfãos apontando para um id morto.
-        let mut c = self.conn.lock().unwrap();
+        let mut c = self.conn();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM downloads WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -510,7 +610,7 @@ impl Db {
     }
 
     pub fn replace_chunks(&self, id: &str, chunks: &[ChunkInfo]) -> Result<(), String> {
-        let mut c = self.conn.lock().unwrap();
+        let mut c = self.conn();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM chunks WHERE download_id=?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -525,7 +625,7 @@ impl Db {
     }
 
     pub fn load_chunks(&self, id: &str) -> Result<Vec<ChunkInfo>, String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         let mut stmt = c
             .prepare("SELECT idx,start_bytes,end_bytes,done_bytes FROM chunks WHERE download_id=?1 ORDER BY start_bytes, idx")
             .map_err(|e| e.to_string())?;
@@ -558,7 +658,7 @@ impl Db {
         new_chunk: &ChunkInfo,
         segments_total: i32,
     ) -> Result<(), String> {
-        let mut c = self.conn.lock().unwrap();
+        let mut c = self.conn();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         let changed = tx
             .execute(
@@ -583,7 +683,7 @@ impl Db {
     }
 
     pub fn update_chunk_done(&self, id: &str, idx: i32, done: i64) -> Result<(), String> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn();
         c.execute(
             "UPDATE chunks SET done_bytes=?1 WHERE download_id=?2 AND idx=?3",
             params![done, id, idx],
@@ -600,7 +700,8 @@ impl Db {
         const KEEP_LOGS_PER_DOWNLOAD: i64 = 200;
         let redacted = redact_secrets(message);
         let capped: String = redacted.chars().take(MAX_LOG_CHARS).collect();
-        if let Ok(c) = self.conn.lock() {
+        {
+            let c = self.conn();
             let _ = c.execute(
                 "INSERT INTO logs(download_id,ts,message) VALUES(?1,?2,?3)",
                 params![id, now_ms(), capped],
@@ -614,10 +715,7 @@ impl Db {
     }
 
     pub fn recent_logs(&self, id: &str, limit: i32) -> Vec<String> {
-        let c = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
+        let c = self.conn();
         let mut stmt = match c.prepare(
             "SELECT ts,message FROM logs WHERE download_id=?1 ORDER BY id DESC LIMIT ?2",
         ) {
@@ -628,22 +726,179 @@ impl Db {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         });
         let mut out = Vec::new();
-        if let Ok(rows) = rows {
-            for r in rows.flatten() {
-                // Logs antigos (antes da redação na escrita) também saem
-                // mascarados para a UI.
-                out.push(format!("[{}] {}", r.0, redact_secrets(&r.1)));
+        match rows {
+            Ok(rows) => {
+                for r in rows {
+                    match r {
+                        Ok(r) => {
+                            // Logs antigos (antes da redação na
+                            // escrita) também saem mascarados.
+                            out.push(format!(
+                                "[{}] {}",
+                                r.0,
+                                redact_secrets(&r.1)
+                            ));
+                        }
+                        Err(e) => {
+                            eprintln!("recent_logs({id}): linha ilegível: {e}")
+                        }
+                    }
+                }
             }
+            Err(e) => eprintln!("recent_logs({id}): consulta falhou: {e}"),
         }
         out.reverse();
         out
     }
 
+    /// segments_done dos ids da página, em lote: a lista de
+    /// snapshots fazia 2 consultas extras POR item a cada emissão.
+    /// Filtrado pelos ids pedidos (antes varria chunks/logs de
+    /// TODOS os downloads, inclusive os fora da lista, segurando o
+    /// Mutex). Lotes de 400 placeholders: abaixo do limite de
+    /// variáveis de builds antigos do SQLite (999). Erro de linha/
+    /// consulta vai para eprintln best-effort (pode não chegar ao
+    /// logcat no Android), nunca engolido por flatten().
+    pub fn segments_done_map(
+        &self,
+        ids: &[String],
+    ) -> std::collections::HashMap<String, i32> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return out;
+        }
+        let c = self.conn();
+        for batch in ids.chunks(400) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT download_id, COUNT(*) FROM chunks \
+                 WHERE download_id IN ({placeholders}) \
+                 AND done_bytes>=(end_bytes-start_bytes+1) \
+                 GROUP BY download_id"
+            );
+            let mut stmt = match c.prepare(&sql) {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    eprintln!("segments_done_map: prepare falhou: {e}");
+                    continue;
+                }
+            };
+            let values: Vec<Box<dyn rusqlite::ToSql>> = batch
+                .iter()
+                .map(|id| Box::new(id.clone()) as Box<dyn rusqlite::ToSql>)
+                .collect();
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|b| b.as_ref()).collect();
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(refs),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
+            );
+            match rows {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(row) => {
+                                out.insert(row.0, row.1);
+                            }
+                            Err(e) => eprintln!(
+                                "segments_done_map: linha ilegível: {e}"
+                            ),
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("segments_done_map: consulta falhou: {e}")
+                }
+            }
+        }
+        out
+    }
+
+    /// Últimos `limit` logs de cada download da página (window
+    /// function filtrada pelos ids — antes varria a tabela logs
+    /// inteira a cada list_downloads), já redigidos e em ordem
+    /// cronológica por id. Erros em eprintln best-effort (pode não
+    /// chegar ao logcat no Android), nunca flatten() mudo.
+    pub fn recent_logs_map(
+        &self,
+        limit: i32,
+        ids: &[String],
+    ) -> std::collections::HashMap<String, String> {
+        let mut grouped: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        if ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let c = self.conn();
+        for batch in ids.chunks(400) {
+            // ?1 = limit; ids começam em ?2.
+            let placeholders: Vec<String> = (0..batch.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect();
+            let sql = format!(
+                "SELECT download_id, ts, message FROM (\
+                   SELECT download_id, ts, message, id, \
+                     ROW_NUMBER() OVER (PARTITION BY download_id \
+                       ORDER BY id DESC) AS rn \
+                   FROM logs WHERE download_id IN ({})) \
+                 WHERE rn <= ?1 ORDER BY download_id, id ASC",
+                placeholders.join(",")
+            );
+            let mut stmt = match c.prepare(&sql) {
+                Ok(stmt) => stmt,
+                Err(e) => {
+                    eprintln!("recent_logs_map: prepare falhou: {e}");
+                    continue;
+                }
+            };
+            let mut values: Vec<Box<dyn rusqlite::ToSql>> =
+                vec![Box::new(limit)];
+            for id in batch {
+                values.push(Box::new(id.clone()));
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|b| b.as_ref()).collect();
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(refs),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            );
+            match rows {
+                Ok(rows) => {
+                    for row in rows {
+                        match row {
+                            Ok(row) => grouped
+                                .entry(row.0)
+                                .or_default()
+                                .push(format!(
+                                    "[{}] {}",
+                                    row.1,
+                                    redact_secrets(&row.2)
+                                )),
+                            Err(e) => eprintln!(
+                                "recent_logs_map: linha ilegível: {e}"
+                            ),
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("recent_logs_map: consulta falhou: {e}")
+                }
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|(id, lines)| (id, lines.join("\n")))
+            .collect()
+    }
+
     pub fn segments_done(&self, id: &str) -> i32 {
-        let c = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return 0,
-        };
+        let c = self.conn();
         c.query_row(
             "SELECT COUNT(*) FROM chunks WHERE download_id=?1 AND done_bytes>=(end_bytes-start_bytes+1)",
             params![id],
@@ -654,6 +909,16 @@ impl Db {
 }
 
 pub fn row_to_snapshot(row: &DownloadRow, db: &Db) -> DownloadSnapshot {
+    row_to_snapshot_with(row, db.segments_done(&row.id), db.recent_logs(&row.id, 30).join("\n"))
+}
+
+/// Como `row_to_snapshot`, mas com segmentos/logs já buscados em lote
+/// (listagem): nenhuma consulta por item.
+pub fn row_to_snapshot_with(
+    row: &DownloadRow,
+    segments_done: i32,
+    log_text: String,
+) -> DownloadSnapshot {
     // Snapshot sem segredos (C2): a URL sai com token/userinfo mascarados
     // (o motor continua usando a URL real do DB), headers sensíveis
     // mascarados e erro/mensagem/log redigidos. A UI só exibe.
@@ -683,8 +948,8 @@ pub fn row_to_snapshot(row: &DownloadRow, db: &Db) -> DownloadSnapshot {
         created_at_ms: row.created_at_ms,
         scheduled_at_ms: row.scheduled_at_ms,
         segments_total: row.segments_total,
-        segments_done: db.segments_done(&row.id),
-        log_text: db.recent_logs(&row.id, 30).join("\n"),
+        segments_done,
+        log_text,
     }
 }
 
@@ -728,6 +993,60 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         Db::open(&path).unwrap()
+    }
+
+    #[test]
+    fn poisoned_conn_with_open_savepoint_rolls_back_and_next_write_commits() {
+        // B6b: panic no fill de next_runnable_page deixa o SAVEPOINT
+        // manual (sem objeto guard) + transação implícita abertos e
+        // envenena o Mutex. Sem o ROLLBACK na recuperação, a conexão
+        // escreveria sem commit para sempre: a escrita seguinte
+        // ficaria invisível a outra conexão. Aqui o panic é
+        // simulado segurando o lock com savepoint aberto e uma
+        // escrita não commitada dentro dele.
+        let path = std::env::temp_dir().join(format!(
+            "fluxdl-db-test-{}-poison-savepoint.db",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let db = std::sync::Arc::new(Db::open(&path).unwrap());
+        let panicking = db.clone();
+        let handle = std::thread::spawn(move || {
+            let c = panicking.conn.lock().unwrap();
+            c.execute_batch(
+                "SAVEPOINT fluxdl_fill_ids; \
+                 INSERT INTO downloads(id,url,file_name,status,created_at_ms) \
+                 VALUES('ghost','http://127.0.0.1/x','x','QUEUED',0);",
+            )
+            .unwrap();
+            panic!("panic simulado no fill (B6b)");
+        });
+        assert!(handle.join().is_err(), "a thread deveria ter panicado");
+        // Escrita seguinte pela API normal: recupera o poison,
+        // desfaz o savepoint aberto e commita de verdade.
+        db.insert_download(&row("real", "QUEUED", 0)).unwrap();
+        assert!(
+            db.get("ghost").unwrap().is_none(),
+            "escrita não commitada do panic sobreviveu ao ROLLBACK"
+        );
+        // Visível de OUTRA conexão: prova commit, não só leitura na
+        // mesma conexão dentro de transação aberta.
+        let other = Connection::open(&path).unwrap();
+        let count: i64 = other
+            .query_row(
+                "SELECT COUNT(*) FROM downloads WHERE id='real'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "escrita pós-poison não commitou");
+        drop(other);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
@@ -986,6 +1305,86 @@ mod tests {
             plan.iter().any(|line| line.contains("idx_logs_download_id")),
             "plano sem índice: {plan:?}"
         );
+    }
+
+    #[test]
+    fn runnable_page_with_thousands_of_pending_ids() {
+        // Regressão: pending/deleting como placeholders IN estourava o
+        // limite de variáveis do SQLite e derrubava o tick inteiro.
+        let db = temp_db("pending-many");
+        let now = now_ms();
+        let mut r = row("alvo", "QUEUED", 0);
+        r.created_at_ms = now;
+        db.insert_download(&r).unwrap();
+        let pending: Vec<String> = (0..3000).map(|i| format!("pend-{i}")).collect();
+        let mut pending = pending;
+        pending.push("alvo".to_string());
+        let deleting: Vec<String> = (0..3000).map(|i| format!("del-{i}")).collect();
+        let page = db
+            .next_runnable_page(10, now, None, true, &pending, &deleting)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0.id, "alvo");
+        // Temporárias limpas: tick seguinte sem pending não enxerga o alvo.
+        let page = db.next_runnable_page(10, now, None, true, &[], &[]).unwrap();
+        assert!(page.is_empty());
+    }
+
+    #[test]
+    fn batch_maps_only_return_requested_ids() {
+        // Mapas da listagem filtrados pela página: id fora da lista
+        // não entra (antes varria logs/chunks de todos).
+        let db = temp_db("batch-maps");
+        for id in ["a", "b"] {
+            db.insert_download(&row(id, "QUEUED", 0)).unwrap();
+            db.log(id, &format!("log de {id}"));
+            db.replace_chunks(
+                id,
+                &[ChunkInfo {
+                    idx: 0,
+                    start_bytes: 0,
+                    end_bytes: 9,
+                    done_bytes: 10,
+                }],
+            )
+            .unwrap();
+        }
+        let ids = vec!["a".to_string()];
+        let logs = db.recent_logs_map(30, &ids);
+        assert!(logs["a"].contains("log de a"), "{logs:?}");
+        assert!(!logs.contains_key("b"), "{logs:?}");
+        let segments = db.segments_done_map(&ids);
+        assert_eq!(segments.get("a"), Some(&1));
+        assert!(!segments.contains_key("b"), "{segments:?}");
+        assert!(db.recent_logs_map(30, &[]).is_empty());
+        assert!(db.segments_done_map(&[]).is_empty());
+    }
+
+    #[test]
+    fn index_missing_after_migration_is_recreated_on_open() {
+        // Índice que falhou/apagado depois da migração volta na
+        // próxima abertura, mesmo com user_version já em 1.
+        let path = std::env::temp_dir().join(format!(
+            "fluxdl-db-test-{}-index-retry.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Db::open(&path).unwrap();
+            let c = db.conn.lock().unwrap();
+            c.execute_batch("DROP INDEX idx_downloads_runnable;").unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let c = db.conn.lock().unwrap();
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type='index' AND name='idx_downloads_runnable'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "índice não foi retentado na abertura");
     }
 
     #[test]

@@ -48,7 +48,10 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val initial = DownloadNotifications.build(this, DownloadRuntime.snapshots.value)
+        val initial = DownloadNotifications.build(
+            this, DownloadRuntime.snapshots.value,
+            DownloadRuntime.settingsStore?.current?.notifications ?: true
+        )
         if (!startForegroundCompat(initial)) {
             Log.w(TAG, "startForeground falhou nas duas tentativas; parando serviço")
             stopSelf(startId)
@@ -76,7 +79,11 @@ class DownloadForegroundService : Service() {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         } else {
-                            DownloadNotifications.notify(applicationContext, list)
+                            DownloadNotifications.notify(
+                                applicationContext, list,
+                                DownloadRuntime.settingsStore?.current
+                                    ?.notifications ?: true
+                            )
                         }
                     }
             }

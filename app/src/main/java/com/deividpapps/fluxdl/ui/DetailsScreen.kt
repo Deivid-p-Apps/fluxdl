@@ -51,7 +51,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.formatLogText
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
@@ -68,7 +70,15 @@ fun DetailsScreen(
     onBack: () -> Unit = {}
 ) {
     val item = state.downloads.firstOrNull { it.id == downloadId }
-    LaunchedEffect(downloadId) { vm.loadChunkMap(downloadId) }
+    // Mapa de segmentos vivo enquanto baixa: carregar uma vez só
+    // congelava o mapa no instante em que a tela abriu.
+    LaunchedEffect(downloadId, item?.status) {
+        vm.loadChunkMap(downloadId)
+        while (item?.isActive == true) {
+            kotlinx.coroutines.delay(1_000)
+            vm.loadChunkMap(downloadId)
+        }
+    }
 
     if (item == null) {
         if (state.loading) {
@@ -197,7 +207,12 @@ fun DetailsScreen(
 
         SectionCard(title = stringResource(R.string.connection_map)) {
             SpeedLineGraph(state.histories[item.id].orEmpty(), Modifier.padding(bottom = 8.dp))
-            val chunks = state.chunks
+            // Só o mapa DESTE download (troca de tela não mostra o anterior).
+            val chunks = if (state.chunksOwnerId == item.id) {
+                state.chunks
+            } else {
+                emptyList()
+            }
             if (chunks.isEmpty()) {
                 Text(
                     text = if (item.segmentsTotal > 0) {
@@ -278,7 +293,7 @@ fun DetailsScreen(
             InfoRow(stringResource(R.string.url), item.url)
             InfoRow(
                 stringResource(R.string.folder),
-                item.outputUri ?: item.outputPath ?: "—"
+                folderDisplayName(item.outputUri, item.outputPath)
             )
             InfoRow(
                 stringResource(R.string.connections),
@@ -325,7 +340,11 @@ fun DetailsScreen(
             ) {
                 androidx.compose.foundation.text.selection.SelectionContainer {
                     Text(
-                        text = item.logText.ifBlank { stringResource(R.string.no_log) },
+                        text = if (item.logText.isBlank()) {
+                            stringResource(R.string.no_log)
+                        } else {
+                            formatLogText(item.logText)
+                        },
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -366,7 +385,13 @@ fun DetailsScreen(
             else -> Unit
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { showUpdate = true }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+            FilledTonalButton(
+                onClick = { showUpdate = true },
+                // Concluído: atualizar o link reenfileirava e baixava
+                // de novo por cima do arquivo pronto.
+                enabled = item.status != "COMPLETED",
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+            ) {
                 Icon(
                     Icons.Filled.Link,
                     contentDescription = null,
@@ -375,7 +400,13 @@ fun DetailsScreen(
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.update_link), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            FilledTonalButton(onClick = { vm.retry(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+            FilledTonalButton(
+                onClick = { vm.retry(item.id) },
+                // Retry só onde faz sentido: em DOWNLOADING era no-op e
+                // em COMPLETED rebaixava o arquivo inteiro.
+                enabled = item.status in setOf("PAUSED", "FAILED", "CANCELLED"),
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+            ) {
                 Icon(
                     Icons.Filled.Refresh,
                     contentDescription = null,
@@ -416,7 +447,9 @@ fun DetailsScreen(
         Spacer(Modifier.height(24.dp))
     }
 
-    if (showUpdate) {
+    // Se concluiu com o diálogo aberto, não confirma por cima do
+    // arquivo pronto (o botão já desabilita em COMPLETED).
+    if (showUpdate && item.status != "COMPLETED") {
         UpdateLinkDialog(
             initialUrl = item.url,
             onDismiss = { showUpdate = false },
@@ -488,6 +521,7 @@ private fun parseHeaders(json: String): List<Pair<String, String>> {
         val obj = JSONObject(json)
         obj.keys().asSequence().sorted().map { key -> key to obj.optString(key) }.toList()
     } catch (_: Exception) {
-        if (json.isBlank() || json == "{}") emptyList() else listOf("headers" to json)
+        // JSON inválido nunca vira texto cru na tela.
+        emptyList()
     }
 }

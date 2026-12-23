@@ -8,10 +8,19 @@
 //! downloads além do necessário.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+
+/// Lock tolerante a poison (B6a): `reserve` pode panicar no
+/// overflow de `scheduled + span` SEGURANDO o lock — a atribuição
+/// não acontece, `next_ns` fica com o valor anterior consistente,
+/// e recuperar é seguro. `unwrap()` envenenaria o limitador
+/// global para sempre (todo download seguinte panificaria).
+fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub struct RateLimiter {
     limit_bps: AtomicI64,
@@ -45,7 +54,7 @@ impl RateLimiter {
 
     /// Reserva o instante de `bytes` bytes e devolve quanto esperar.
     fn reserve(&self, span: Duration) -> Duration {
-        let mut next = self.next_ns.lock().unwrap();
+        let mut next = lock_recover(&self.next_ns);
         let now = Instant::now();
         let scheduled = if *next < now { now } else { *next };
         *next = scheduled + span;
@@ -62,7 +71,7 @@ impl RateLimiter {
         if span.is_zero() {
             return;
         }
-        let mut next = self.next_ns.lock().unwrap();
+        let mut next = lock_recover(&self.next_ns);
         // Sem clamp para `now`: a cauda da fila pode estar no passado e
         // `reserve` já faz o max com o instante atual.
         if let Some(earlier) = (*next).checked_sub(span) {

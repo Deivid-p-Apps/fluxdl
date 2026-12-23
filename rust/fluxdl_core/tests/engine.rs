@@ -234,6 +234,18 @@ async fn segmented_complete_and_sha256() {
         .unwrap();
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "COMPLETED", "erro: {:?}", snap.error);
+    // Prova que o caminho foi o segmentado completo (não single):
+    // grade com mais de um segmento. É este caminho que o Drop
+    // incondicional do AbortHandles (rodada 2 da varredura) prendia
+    // em DOWNLOADING ligando o cancel no sucesso — com ele, o
+    // COMPLETED acima nunca chegava (timeout do wait_for).
+    // (segments_done não é asseverado: a persistência dele tem teto
+    // de frequência e pode lagar o estado vivo.)
+    assert!(
+        snap.segments_total > 1,
+        "esperava grade segmentada, veio {} segmento(s)",
+        snap.segments_total
+    );
     assert_eq!(snap.actual_sha256.as_deref(), Some(expected.as_str()));
     assert_file_eq(&out, &data);
 }
@@ -3421,7 +3433,12 @@ async fn tiny_progress_hits_unproductive_cap() {
         .iter()
         .filter(|(_, m)| m == "GET")
         .count();
-    assert!(gets <= 130, "teto anti-migalha estourou tarde: {gets} GETs");
+    // Limite inferior também: sem ele, falhar no 1º GET passaria no
+    // teto superior e a asserção não provaria o orçamento de ~120.
+    assert!(
+        (100..=130).contains(&gets),
+        "teto anti-migalha fora do esperado: {gets} GETs"
+    );
 }
 
 /// Monta um download já completo em disco (grade done, arquivo
@@ -4500,6 +4517,44 @@ async fn tick_pages_past_more_blocked_than_window() {
         "elegível escondido atrás dos bloqueados: {:?}",
         done.error
     );
+    assert_file_eq(&out, &data);
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_resume_and_update_url_never_redownload() {
+    // Rodada 2 da varredura: resume em lote / atualizar link em item
+    // COMPLETED reenfileirava e baixava por cima do arquivo pronto.
+    // Resume vira no-op; update_url é erro honesto; status e arquivo
+    // ficam intactos.
+    let data = pattern(200_000, 0);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data.clone(),
+        etag: "\"v1\"".to_string(),
+        no_range: false,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }));
+    let url = start_server(state).await;
+    let dir = test_dir("completed-guard");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec(url.clone(), &out, 2, None), None)
+        .unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+
+    engine.resume_download(&id, None).unwrap();
+    assert!(
+        engine.update_url(&id, &url, None).is_err(),
+        "update_url em COMPLETED tinha que recusar"
+    );
+    // Dá tempo de um tick indevido claimar, se a guarda falhar.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = engine.get_download(&id).unwrap();
+    assert_eq!(after.status, "COMPLETED", "concluído foi reenfileirado");
     assert_file_eq(&out, &data);
     engine.shutdown();
 }

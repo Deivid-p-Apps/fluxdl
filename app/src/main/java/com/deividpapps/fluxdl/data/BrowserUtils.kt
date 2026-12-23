@@ -1056,7 +1056,18 @@ fun stripSensitiveHeadersForHostChange(
                             !(scheme == "https" && targetScheme == "http")
                         ) {
                             val port = if (uri.port > 0) ":${uri.port}" else ""
-                            "$scheme://${uri.host}$port/"
+                            // IPv6 precisa de colchetes na origem
+                            // (http://::1:8080/ é inválido) e
+                            // URI.host pode vir com ou sem eles
+                            // conforme a plataforma: normalizar.
+                            val bareHost = uri.host
+                                .removePrefix("[").removeSuffix("]")
+                            val host = if (":" in bareHost) {
+                                "[$bareHost]"
+                            } else {
+                                bareHost
+                            }
+                            "$scheme://$host$port/"
                         } else {
                             null
                         }

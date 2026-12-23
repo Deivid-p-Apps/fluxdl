@@ -32,7 +32,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         applyWindowBackground()
         enableEdgeToEdge()
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+        // Só pede a permissão se o usuário quer notificações de
+        // progresso (ajuste desligado = notificação mínima do FGS,
+        // sem precisar de permissão para ser útil).
+        if (DownloadRuntime.settingsStore?.current?.notifications != false &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
@@ -127,13 +131,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        fun extractUrl(text: String?): String? {
-            if (text.isNullOrBlank()) return null
-            val start = listOf("https://", "http://")
-                .mapNotNull { scheme -> text.indexOf(scheme).takeIf { it >= 0 } }
-                .minOrNull() ?: return null
-            val end = text.indexOfAny(charArrayOf(' ', '\n', '\t', '\r'), start)
-            return (if (end < 0) text.substring(start) else text.substring(start, end)).trim()
-        }
+        fun extractUrl(text: String?): String? =
+            com.deividpapps.fluxdl.data.extractHttpUrl(text)
     }
 }

@@ -239,7 +239,9 @@ private fun humanizeEngineText(
             "Feche e abra o FluxDL; se continuar, reinicie o aparelho."
     }
     if ("no space" in lower || "espaço insuficiente" in lower ||
-        "sem espaço" in lower || "storage full" in lower
+        "espaço livre insuficiente" in lower ||
+        "sem espaço" in lower || "storage full" in lower ||
+        "disco cheio" in lower
     ) {
         return "Sem espaço livre no aparelho. Libere espaço e tente de novo."
     }
@@ -253,6 +255,34 @@ private fun humanizeEngineText(
     ) {
         return "Não consegui gravar na pasta escolhida. " +
             "Confira a pasta em Configurações → Armazenamento."
+    }
+    if ("sha-256 inválido" in lower || "sha256 inválido" in lower) {
+        return "O SHA-256 informado é inválido. " +
+            "Confira os 64 caracteres hexadecimais ou deixe o campo vazio."
+    }
+    if ("cabeçalho inválido" in lower || "headers demais" in lower ||
+        "valor longo demais" in lower || "valor inválido em" in lower
+    ) {
+        return "Um cabeçalho personalizado é inválido. " +
+            "Confira o formato Nome: valor, um por linha."
+    }
+    if ("muitos redirecionamentos" in lower ||
+        "redirect inválido" in lower
+    ) {
+        return "O servidor redirecionou demais ou para um endereço inválido. " +
+            "Pegue um link novo na página e tente de novo."
+    }
+    if ("progresso mínimo" in lower || "segmentos incompletos" in lower ||
+        "segmento interrompido" in lower
+    ) {
+        return "O servidor entregou o arquivo em pedaços pequenos demais " +
+            "e o download foi interrompido. Tente de novo em instantes."
+    }
+    if ("arquivo mudou no servidor" in lower ||
+        "remoto mudou" in lower
+    ) {
+        return "O arquivo mudou no servidor. " +
+            "Tente de novo para baixar a versão atual."
     }
     if ("motor rust indisponível" in lower || "motor indisponível" in lower) {
         return "O motor de downloads não iniciou neste aparelho. " +

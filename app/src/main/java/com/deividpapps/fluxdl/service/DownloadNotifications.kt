@@ -43,7 +43,17 @@ object DownloadNotifications {
         return PendingIntent.getBroadcast(context, (action + downloadId).hashCode(), intent, flags)
     }
 
-    fun build(context: Context, list: List<DownloadSnapshot>): Notification {
+    /**
+     * [showProgress] = ajuste "Mostrar progresso" do usuário. Desligado,
+     * a notificação continua existindo (FGS/UIDT exigem uma), mas sem
+     * nome de arquivo, velocidade nem botões — antes o ajuste era só
+     * persistido e não mudava nada.
+     */
+    fun build(
+        context: Context,
+        list: List<DownloadSnapshot>,
+        showProgress: Boolean = true
+    ): Notification {
         val actives = list.filter { it.status == "DOWNLOADING" || it.status == "VERIFYING" }
         val current = actives.maxByOrNull { it.speedBps } ?: actives.firstOrNull()
         val paused = list.filter { it.status == "PAUSED" }
@@ -66,6 +76,12 @@ object DownloadNotifications {
             )
 
         when {
+            !showProgress -> {
+                builder.setContentTitle(
+                    context.getString(R.string.notif_preparing)
+                )
+                builder.setProgress(0, 0, true)
+            }
             actives.size == 1 && current != null -> {
                 builder.setContentTitle(
                     context.getString(R.string.notif_title_one, current.fileName)
@@ -111,7 +127,7 @@ object DownloadNotifications {
             }
         }
 
-        if (current != null) {
+        if (showProgress && current != null) {
             builder.addAction(
                 0, context.getString(R.string.notif_action_pause),
                 actionPi(context, NotificationActionReceiver.ACTION_PAUSE, current.id)
@@ -121,7 +137,7 @@ object DownloadNotifications {
                 actionPi(context, NotificationActionReceiver.ACTION_CANCEL, current.id)
             )
         }
-        paused.firstOrNull()?.let { firstPaused ->
+        if (showProgress) paused.firstOrNull()?.let { firstPaused ->
             builder.addAction(
                 0, context.getString(R.string.notif_action_resume),
                 actionPi(context, NotificationActionReceiver.ACTION_RESUME, firstPaused.id)
@@ -130,10 +146,17 @@ object DownloadNotifications {
         return builder.build()
     }
 
-    fun notify(context: Context, list: List<DownloadSnapshot>) {
+    fun notify(
+        context: Context,
+        list: List<DownloadSnapshot>,
+        showProgress: Boolean = true
+    ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
-            nm.notify(DownloadForegroundService.NOTIF_ID, build(context, list))
+            nm.notify(
+                DownloadForegroundService.NOTIF_ID,
+                build(context, list, showProgress)
+            )
         } catch (e: Exception) {
             // POST_NOTIFICATIONS negada não lança aqui (só não exibe);
             // exceção de verdade fica logada em vez de sumir.

@@ -1,7 +1,7 @@
 //! Motor de download: fila com prioridade, segmentos dinâmicos, retomada
 //! validada, retry com espera exponencial, limites de velocidade e SHA-256.
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE,
     LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER,
@@ -11,17 +11,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Notify;
 
-use crate::db::{row_to_snapshot, Db, DownloadRow, RunnableCursor};
+use crate::db::{row_to_snapshot, row_to_snapshot_with, Db, DownloadRow, RunnableCursor};
 use crate::ffi::CookieProvider;
 use crate::model::{
-    now_ms, redact_secrets, sanitize_file_name, status as st, ChunkInfo,
-    DownloadSnapshot, DownloadSpec, ProbeOutcome, ProbeResult, REDACTED,
+    now_ms, redact_secrets, sanitize_file_name, status as st,
+    url_contains_redacted_marker, ChunkInfo, DownloadSnapshot, DownloadSpec,
+    ProbeOutcome, ProbeResult,
 };
 use crate::ratelimit::{wait_cancelled, RateLimiter};
 use crate::target::{SyncOutcome, Target};
@@ -100,6 +101,16 @@ const CLIENT_CACHE_MAX: usize = 4;
 /// Slots livres nunca passam daqui, então a página do tick
 /// (slots*4) tem no máximo 32 candidatos.
 const MAX_CONCURRENT: i32 = 8;
+/// Orçamento GLOBAL de conexões segmentadas simultâneas: sem ele,
+/// 8 downloads × 32 conexões = 256 sockets (mais buffers de escrita
+/// de 128 KiB por worker) disputando fd/memória/bateria. Workers
+/// além do orçamento esperam ANTES de reivindicar segmento (não
+/// seguram chunk parado) e acordam em cancel/fatal/conclusão.
+const MAX_ACTIVE_SEGMENT_WORKERS: usize = 64;
+/// Teto de segmentos da grade inicial: arquivo de 1 TB gerava
+/// ~16 mil chunks (grade no DB, claim linear, mapa na UI). Com o
+/// teto, o segmento cresce além de 64 MiB só quando necessário.
+const MAX_PARTITION_CHUNKS: i64 = 4096;
 /// Teto de candidatos examinados num tick (B5): a elegibilidade já
 /// filtra sem-destino/excluindo no SQL, então isto só limita o dano
 /// de uma fila gigante de itens que falham no claim/abertura — o
@@ -223,6 +234,126 @@ impl ChunkState {
     }
 }
 
+/// Lock tolerante a poison: panic de worker segurando um destes
+/// locks envenena o Mutex; quem sobrevive (pai aguardando handles,
+/// outros workers, guard de claim, UI no poll de Detalhes, tick
+/// pós-claim) precisa ler/escrever mesmo assim para registrar o
+/// erro e parar — `unwrap()` aqui transformava o panic de um filho
+/// em panic do pai/sobreviventes/UI (B5 rodada 4, B6a rodada 5:
+/// varredura de TODOS os locks de produção do motor).
+///
+/// Por que recuperar é seguro em cada família (análise da rodada 5,
+/// não troca mecânica):
+/// - Escalares/Option de atribuição única (`retry_not_before`,
+///   `last_emit`, `tick_cursor`, `ctl.target`, `ctl.chunks`,
+///   `running`, `split_lock`/`account_lock`/`done_lock`/`lifecycle`
+///   como `Mutex<()>`): panic segurando-os não deixa valor
+///   meio-escrito — a atribuição ou aconteceu ou não; no pior caso
+///   lê-se o valor anterior (cooldown velho, grade velha), que os
+///   caminhos seguintes já toleram. `lifecycle_lock` interrompido
+///   no meio de resume/update/delete: o que vale é o estado já
+///   commitado no DB e as transições condicionais; travar para
+///   sempre com `unwrap()` seria estritamente pior.
+/// - Coleções (`tasks`, `pending_targets`, `deleting`, `clients`,
+///   grade `states`): cada operação sob o lock é um insert/remove/
+///   get/clear único (alocação que falha aborta o processo, não
+///   unwind) ou leitura com closure trivial/`is_stale_path` (só
+///   metadata). Panic ali deixa a coleção como estava antes da
+///   operação — consistente. `clients`: remove+push de reordenação
+///   pode, no limite, perder a entrada do cache (recria na próxima).
+/// - `meter`: três atribuições sequenciais sem ponto de panic entre
+///   elas; mesmo um trio meio-atualizado só erra a velocidade de um
+///   snapshot e se corrige na janela seguinte (>= 0,8 s).
+/// - `limits`: três atribuições sem panic entre elas; pior caso é
+///   mistura de limites velho/novo por um tick.
+/// - `runtime`: `take()`/leitura de handle; panic no
+///   `shutdown_background` já encontra `None` — consistente.
+/// - Contador de conexões: geração+contagem sob o mesmo lock (ver
+///   `ConnCounter`); recuperar não ressuscita contagem velha.
+/// Fora daqui: `Db::conn()` tem recuperação própria com ROLLBACK
+/// (B6b, db.rs), `RateLimiter::next_ns` e `Target::last_sync`
+/// recuperam nos seus módulos. `tick_lock` é do Tokio (sem poison).
+/// Locks em código de teste seguem `unwrap()`: poison ali é falha
+/// do teste, e deve aparecer como falha.
+fn lock_recover<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Açúcar para `lock_recover(&mutex)` nos pontos de chamada:
+/// `mutex.lock_recover()` deixa a varredura de poison auditável por
+/// grep (nenhum `.lock().unwrap()` de produção resta no motor).
+trait LockRecover<T> {
+    fn lock_recover(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockRecover<T> for Mutex<T> {
+    fn lock_recover(&self) -> MutexGuard<'_, T> {
+        lock_recover(self)
+    }
+}
+
+/// Posse de um segmento reivindicado por um worker segmentado.
+/// O Drop libera `running` e o contador de conexões em QUALQUER
+/// saída — sucesso, erro, cancel e panic com unwind. Sem ele, o
+/// reset manual após `download_chunk` era pulado no unwind: o chunk
+/// ficava `running=true` para sempre, nenhum sobrevivente podia
+/// reivindicá-lo, a cauda não dividia abaixo de 4 MiB e o worker
+/// vivo dormia na espera de cauda até pausa manual (B5).
+struct ChunkClaimGuard {
+    chunk: Arc<ChunkState>,
+    ctl: Arc<TaskCtl>,
+    /// Geração do contador no claim: se uma fase/execução nova já
+    /// zerou o contador (abort do pai é assíncrono — este Drop pode
+    /// rodar DEPOIS de a nova execução reivindicar conexões),
+    /// decrementar roubaria uma conexão da contagem nova e o
+    /// snapshot subcontaria. Geração velha = não decrementa.
+    conn_generation: u64,
+}
+
+impl ChunkClaimGuard {
+    fn new(chunk: Arc<ChunkState>, ctl: Arc<TaskCtl>) -> Self {
+        let conn_generation = ctl.conn_claim();
+        ChunkClaimGuard {
+            chunk,
+            ctl,
+            conn_generation,
+        }
+    }
+}
+
+impl Drop for ChunkClaimGuard {
+    fn drop(&mut self) {
+        *lock_recover(&self.chunk.running) = false;
+        self.ctl.conn_release(self.conn_generation);
+    }
+}
+
+/// Gancho SÓ de teste (B5): id do download cujo worker segmentado
+/// de índice 1 é forçado a panicar após reivindicar um chunk,
+/// segurando o lock de `first_error` (o agravante do poison).
+/// Escopado por id (rodada 5): testes rodam em paralelo no mesmo
+/// processo e um global por índice contaminaria qualquer outro
+/// download segmentado vivo durante o teste; por id, só o download
+/// do próprio teste panica. O teste arma/desarma via guard Drop,
+/// então nem um panic do `block_on` deixa o gancho ligado. Não
+/// existe no binário de produção (`cfg(test)`).
+#[cfg(test)]
+static TEST_PANIC_DOWNLOAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Conexões ativas exibidas no snapshot, com geração. O abort de
+/// worker filho é assíncrono: o `ChunkClaimGuard` de uma execução
+/// abortada pode dropar DEPOIS de a execução seguinte do mesmo ctl
+/// já ter reivindicado conexões — decrementar aí roubaria da
+/// contagem nova (snapshot subcontando). Geração+contagem sob um
+/// lock só (claim/drop/snapshot, nunca por byte): reset de fase/
+/// execução sobe a geração e zera; release de geração velha é
+/// ignorado. Sem a corrida check→decrement de dois atômicos.
+#[derive(Default)]
+struct ConnCounter {
+    generation: u64,
+    active: i32,
+}
+
 struct TaskCtl {
     cancel: AtomicBool,
     /// Acorda quem dorme esperando (sono, stream, rate limiter) quando
@@ -234,7 +365,7 @@ struct TaskCtl {
     done_cv: Condvar,
     done_lock: Mutex<()>,
     downloaded: AtomicI64,
-    active_conns: AtomicI32,
+    active_conns: Mutex<ConnCounter>,
     last_emit: Mutex<Instant>,
     meter: Mutex<(Instant, i64, f64)>,
     chunks: Mutex<Option<Arc<Mutex<Vec<Arc<ChunkState>>>>>>,
@@ -283,8 +414,16 @@ impl TaskCtl {
             done_cv: Condvar::new(),
             done_lock: Mutex::new(()),
             downloaded: AtomicI64::new(downloaded),
-            active_conns: AtomicI32::new(0),
-            last_emit: Mutex::new(Instant::now() - Duration::from_millis(300)),
+            active_conns: Mutex::new(ConnCounter::default()),
+            // checked_sub: `Instant::now() - 300ms` panica num boot
+            // com menos de 300 ms de relógio monotônico — e dentro
+            // do `or_insert_with` do ctl_for isso envenenaria o
+            // lock de `tasks` (recuperável, mas evitável).
+            last_emit: Mutex::new(
+                Instant::now()
+                    .checked_sub(Duration::from_millis(300))
+                    .unwrap_or_else(Instant::now),
+            ),
             meter: Mutex::new((Instant::now(), downloaded, 0.0)),
             chunks: Mutex::new(None),
             target: Mutex::new(None),
@@ -299,6 +438,54 @@ impl TaskCtl {
             fatal_notify: Notify::new(),
             split_lock: Mutex::new(()),
         }
+    }
+
+    /// Reivindica uma conexão no snapshot; devolve a geração para o
+    /// release casar (ver `ConnCounter`).
+    fn conn_claim(&self) -> u64 {
+        let mut counter = self.active_conns.lock_recover();
+        counter.active += 1;
+        counter.generation
+    }
+
+    /// Solta uma conexão reivindicada — só se a geração ainda é a
+    /// corrente; guard de fase/execução abortada dropando tarde não
+    /// decrementa a contagem nova. Saturado em 0 por cinto.
+    fn conn_release(&self, generation: u64) {
+        let mut counter = self.active_conns.lock_recover();
+        if counter.generation == generation {
+            counter.active = (counter.active - 1).max(0);
+        }
+    }
+
+    /// Fronteira de fase/execução: zera a contagem e invalida os
+    /// guards ainda vivos da fase anterior (abort assíncrono).
+    fn conn_reset(&self) {
+        let mut counter = self.active_conns.lock_recover();
+        counter.generation = counter.generation.wrapping_add(1);
+        counter.active = 0;
+    }
+
+    /// Modo single: uma conexão só, em geração nova (invalida guard
+    /// segmentado tardio da fase anterior). Devolve a geração para
+    /// o fechamento casar — um single velho terminando depois de a
+    /// fase nova começar não zera a contagem dela.
+    fn conn_set_single(&self) -> u64 {
+        let mut counter = self.active_conns.lock_recover();
+        counter.generation = counter.generation.wrapping_add(1);
+        counter.active = 1;
+        counter.generation
+    }
+
+    fn conn_clear_single(&self, generation: u64) {
+        let mut counter = self.active_conns.lock_recover();
+        if counter.generation == generation {
+            counter.active = 0;
+        }
+    }
+
+    fn conn_active(&self) -> i32 {
+        self.active_conns.lock_recover().active
     }
 
     /// Liga o cancelamento e acorda todos os esperadores na hora.
@@ -317,8 +504,11 @@ impl TaskCtl {
         self.retry_unproductive.store(0, Ordering::Relaxed);
         self.retry_waiters.store(0, Ordering::Relaxed);
         self.retry_message_shown.store(false, Ordering::Relaxed);
-        *self.retry_not_before.lock().unwrap() = None;
+        *self.retry_not_before.lock_recover() = None;
         self.fatal_stop.store(false, Ordering::Relaxed);
+        // Execução nova: guard de conexão da execução anterior
+        // (abort assíncrono) dropando tarde não decrementa a nova.
+        self.conn_reset();
     }
 
     /// Registra uma falha transitória no orçamento total da
@@ -339,14 +529,14 @@ impl TaskCtl {
     /// `delay` a partir de agora; nunca encurta um já maior.
     fn push_retry_cooldown(&self, delay: Duration) {
         let until = Instant::now() + delay;
-        let mut slot = self.retry_not_before.lock().unwrap();
+        let mut slot = self.retry_not_before.lock_recover();
         if slot.is_none_or(|current| until > current) {
             *slot = Some(until);
         }
     }
 
     fn retry_cooldown_remaining(&self) -> Option<Duration> {
-        let slot = self.retry_not_before.lock().unwrap();
+        let slot = self.retry_not_before.lock_recover();
         slot.and_then(|until| until.checked_duration_since(Instant::now()))
             .filter(|d| !d.is_zero())
     }
@@ -388,10 +578,7 @@ impl TaskCtl {
     /// onde um segundo panic abortaria o processo.
     fn mark_stopped(&self) {
         self.running.store(false, Ordering::Relaxed);
-        let _guard = self
-            .done_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.done_lock.lock_recover();
         self.done_cv.notify_all();
     }
 
@@ -399,10 +586,7 @@ impl TaskCtl {
     /// True se parou; false se o teto estourou com o worker ainda vivo.
     fn wait_stopped(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut guard = self
-            .done_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.done_lock.lock_recover();
         while self.running.load(Ordering::Relaxed) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -441,7 +625,9 @@ impl WorkerStopGuard {
 
 impl Drop for WorkerStopGuard {
     fn drop(&mut self) {
-        self.ctl.active_conns.store(0, Ordering::Relaxed);
+        // Geração nova: filho abortado dropando o guard depois
+        // (abort assíncrono) não decrementa a execução seguinte.
+        self.ctl.conn_reset();
         self.ctl.mark_stopped();
         if let Some(on_stop) = self.on_stop.take() {
             on_stop();
@@ -492,6 +678,8 @@ pub struct CoreEngine {
     /// compartilha é só pool de conexões e sessão TLS. Ordem = uso
     /// recente (último = mais recente), despejo pela frente.
     clients: Mutex<Vec<(Option<String>, Arc<Client>)>>,
+    /// Permissões do orçamento global de workers segmentados.
+    segment_permits: Arc<tokio::sync::Semaphore>,
     self_weak: OnceLock<Weak<CoreEngine>>,
 }
 
@@ -501,18 +689,12 @@ impl Drop for CoreEngine {
         // de um contexto async (ex.: fim de um #[tokio::test]): shutdown_background
         // não bloqueia e é seguro em qualquer contexto. Idempotente com shutdown().
         self.stopped.store(true, Ordering::Relaxed);
-        if let Ok(tasks) = self.tasks.lock() {
-            for ctl in tasks.values() {
-                ctl.request_cancel();
-            }
+        for ctl in self.tasks.lock_recover().values() {
+            ctl.request_cancel();
         }
-        if let Ok(mut clients) = self.clients.lock() {
-            clients.clear();
-        }
-        if let Ok(mut g) = self.runtime.lock() {
-            if let Some(rt) = g.take() {
-                rt.shutdown_background();
-            }
+        self.clients.lock_recover().clear();
+        if let Some(rt) = self.runtime.lock_recover().take() {
+            rt.shutdown_background();
         }
     }
 }
@@ -557,6 +739,9 @@ impl CoreEngine {
             lifecycle_lock: Mutex::new(()),
             counter: AtomicU64::new(0),
             clients: Mutex::new(Vec::new()),
+            segment_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_ACTIVE_SEGMENT_WORKERS,
+            )),
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -575,7 +760,25 @@ impl CoreEngine {
                     if me.stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    me.tick().await;
+                    // Panic num tick (ex.: no fill das tabelas
+                    // temporárias do DB, B6b) não pode matar o
+                    // agendador para sempre: sem ele nenhum download
+                    // é claimado de novo na sessão. O tick seguinte
+                    // reexamina a fila (cursor perdido só recomeça
+                    // do topo); locks envenenados se recuperam
+                    // (lock_recover / Db::conn com ROLLBACK).
+                    // Residual honesto: panic entre o CAS de
+                    // `running` e o spawn do worker deixaria aquele
+                    // ctl marcado rodando sem worker — o delete
+                    // estouraria o teto do ack; fechar isso pede
+                    // guard de claim no tick, fora desta rodada.
+                    if std::panic::AssertUnwindSafe(me.tick())
+                        .catch_unwind()
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("tick: panic capturado; agendador segue");
+                    }
                 }
             });
         }
@@ -591,8 +794,7 @@ impl CoreEngine {
             return None;
         }
         self.runtime
-            .lock()
-            .unwrap()
+            .lock_recover()
             .as_ref()
             .map(|rt| rt.handle().clone())
     }
@@ -611,7 +813,7 @@ impl CoreEngine {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
         {
-            let mut cache = self.clients.lock().unwrap();
+            let mut cache = self.clients.lock_recover();
             if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
                 let entry = cache.remove(pos);
                 let client = entry.1.clone();
@@ -624,7 +826,7 @@ impl CoreEngine {
         // a mesma chave é inofensiva: o segundo a chegar reusa o que já
         // entrou e descarta o seu.
         let built = Arc::new(build_client(key.as_deref())?);
-        let mut cache = self.clients.lock().unwrap();
+        let mut cache = self.clients.lock_recover();
         if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
             return Ok(existing.clone());
         }
@@ -661,7 +863,7 @@ impl CoreEngine {
     // ---------- fotografias / progresso ----------
 
     fn ctl_for(&self, id: &str, downloaded: i64) -> Arc<TaskCtl> {
-        let mut map = self.tasks.lock().unwrap();
+        let mut map = self.tasks.lock_recover();
         map.entry(id.to_string())
             .or_insert_with(|| Arc::new(TaskCtl::new(downloaded)))
             .clone()
@@ -669,14 +871,21 @@ impl CoreEngine {
 
     fn snapshot_for(&self, id: &str) -> Option<DownloadSnapshot> {
         let row = self.db.get(id).ok()??;
-        let mut snap = row_to_snapshot(&row, &self.db);
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+        Some(self.snapshot_for_row(row_to_snapshot(&row, &self.db)))
+    }
+
+    /// Sobrepõe velocidade/conexões vivas do ctl numa fotografia já
+    /// montada (individual ou em lote, sem reconsultar o DB por item).
+    fn snapshot_for_row(&self, mut snap: DownloadSnapshot) -> DownloadSnapshot {
+        let id = snap.id.clone();
+        let id = id.as_str();
+        if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
             let dl = ctl.downloaded.load(Ordering::Relaxed);
             if dl > snap.downloaded_bytes {
                 snap.downloaded_bytes = dl;
             }
             // Velocidade por janela deslizante simples (última medição >= 0,8 s).
-            let mut meter = ctl.meter.lock().unwrap();
+            let mut meter = ctl.meter.lock_recover();
             let now = Instant::now();
             let elapsed = now.duration_since(meter.0).as_secs_f64();
             if elapsed >= 0.8 {
@@ -686,14 +895,14 @@ impl CoreEngine {
                 meter.1 = snap.downloaded_bytes;
             }
             snap.speed_bps = meter.2 as i64;
-            snap.connections_active = ctl.active_conns.load(Ordering::Relaxed);
+            snap.connections_active = ctl.conn_active();
             drop(meter);
         }
         if snap.speed_bps > 0 && snap.total_bytes > snap.downloaded_bytes {
             snap.eta_seconds =
                 (snap.total_bytes - snap.downloaded_bytes) / snap.speed_bps.max(1);
         }
-        Some(snap)
+        snap
     }
 
     fn emit_force(&self, id: &str) {
@@ -711,7 +920,7 @@ impl CoreEngine {
             return;
         }
         {
-            let mut last = ctl.last_emit.lock().unwrap();
+            let mut last = ctl.last_emit.lock_recover();
             if last.elapsed() < Duration::from_millis(250) {
                 return;
             }
@@ -981,12 +1190,11 @@ impl CoreEngine {
         let _tick_guard = self.tick_lock.lock().await;
         let running = self
             .tasks
-            .lock()
-            .unwrap()
+            .lock_recover()
             .values()
             .filter(|c| c.running.load(Ordering::Relaxed))
             .count() as i32;
-        let max_concurrent = self.limits.lock().unwrap().max_concurrent;
+        let max_concurrent = self.limits.lock_recover().max_concurrent;
         let mut slots = max_concurrent - running;
         if slots <= 0 {
             return;
@@ -1005,18 +1213,17 @@ impl CoreEngine {
         let tick_now = now_ms();
         let pending_ids: Vec<String> = self
             .pending_targets
-            .lock()
-            .unwrap()
+            .lock_recover()
             .iter()
             .filter(|(_, t)| !t.is_stale_path())
             .map(|(id, _)| id.clone())
             .collect();
         let deleting_ids: Vec<String> =
-            self.deleting.lock().unwrap().iter().cloned().collect();
+            self.deleting.lock_recover().iter().cloned().collect();
         // Retoma de onde o tick anterior parou se ele bateu no teto;
         // senão começa do topo (prioridade efetiva manda).
         let mut cursor: Option<RunnableCursor> =
-            self.tick_cursor.lock().unwrap().take();
+            self.tick_cursor.lock_recover().take();
         let mut examined: i32 = 0;
         let mut cap_hit = false;
         loop {
@@ -1045,7 +1252,7 @@ impl CoreEngine {
                     eprintln!("tick: falha ao paginar a fila: {e}");
                     // Preserva o cursor: o próximo tick retoma daqui em
                     // vez de reexaminar a cabeça da fila.
-                    *self.tick_cursor.lock().unwrap() = cursor;
+                    *self.tick_cursor.lock_recover() = cursor;
                     return;
                 }
             };
@@ -1069,7 +1276,7 @@ impl CoreEngine {
                 // anterior ao tombstone tenha deixado QUEUED na linha (o
                 // delete transiciona para CANCELLED e o claim condicional
                 // também barraria; isto é a primeira das duas portas).
-                if self.deleting.lock().unwrap().contains(&row.id) {
+                if self.deleting.lock_recover().contains(&row.id) {
                     continue;
                 }
                 // Sem destino possível (aguardando o Kotlin re-fornecer o fd de
@@ -1078,8 +1285,7 @@ impl CoreEngine {
                 // para um candidato obsoleto (delete venceu) não recriar arquivo.
                 let has_target = self
                     .pending_targets
-                    .lock()
-                    .unwrap()
+                    .lock_recover()
                     .get(&row.id)
                     .is_some_and(|t| !t.is_stale_path())
                     || row.output_path.is_some();
@@ -1124,7 +1330,7 @@ impl CoreEngine {
                         continue;
                     }
                 };
-                *ctl.target.lock().unwrap() = Some(target);
+                *ctl.target.lock_recover() = Some(target);
                 let me = match self.me() {
                     Some(m) => m,
                     None => {
@@ -1150,7 +1356,7 @@ impl CoreEngine {
         // slots cheios: próximo tick recomeça do topo, para a
         // prioridade efetiva (com aging) decidir de novo.
         if cap_hit {
-            *self.tick_cursor.lock().unwrap() = cursor;
+            *self.tick_cursor.lock_recover() = cursor;
         }
     }
 
@@ -1161,7 +1367,7 @@ impl CoreEngine {
         // com `Mutex` não-reentrante isso era deadlock determinístico
         // (tick travado segurando o tick_lock, status DOWNLOADING para
         // sempre) em toda retomada com arquivo apagado/substituído.
-        let pending = self.pending_targets.lock().unwrap().get(id).cloned();
+        let pending = self.pending_targets.lock_recover().get(id).cloned();
         if let Some(t) = pending {
             if !t.is_stale_path() {
                 return Some(t);
@@ -1173,8 +1379,8 @@ impl CoreEngine {
             // (arquivo novo pode ter lixo dentro do tamanho "provado"),
             // então o próximo run_inner recomeça do zero. Sem caminho
             // (fd SAF) não há o que reabrir.
-            self.pending_targets.lock().unwrap().remove(id);
-            let ctl = self.tasks.lock().unwrap().get(id).cloned();
+            self.pending_targets.lock_recover().remove(id);
+            let ctl = self.tasks.lock_recover().get(id).cloned();
             if let Some(ctl) = ctl {
                 ctl.target_replaced.store(true, Ordering::Relaxed);
             }
@@ -1183,8 +1389,7 @@ impl CoreEngine {
             if let Ok(t) = Target::open_path(std::path::Path::new(path)) {
                 let arc = Arc::new(t);
                 self.pending_targets
-                    .lock()
-                    .unwrap()
+                    .lock_recover()
                     .insert(id.to_string(), arc.clone());
                 return Some(arc);
             }
@@ -1196,7 +1401,7 @@ impl CoreEngine {
 
     pub fn set_limits(&self, max_concurrent: i32, global_speed_bps: i64, proxy: Option<String>) {
         {
-            let mut l = self.limits.lock().unwrap();
+            let mut l = self.limits.lock_recover();
             // Teto alinhado à UI (1..=8): simultâneos × conexões por item é o
             // total de sockets do motor; 32×32=1024 era o C7 da auditoria.
             l.max_concurrent = max_concurrent.clamp(1, MAX_CONCURRENT);
@@ -1216,6 +1421,19 @@ impl CoreEngine {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
         build_headers(&spec.headers)?;
+        // SHA esperado malformado nunca conferiria: falhar na entrada
+        // em vez de baixar gigabytes para só então dar FAILED.
+        if let Some(sha) = spec.expected_sha256.as_deref() {
+            let sha = sha.trim();
+            if !sha.is_empty()
+                && !(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(
+                    "SHA-256 inválido: informe os 64 caracteres hexadecimais"
+                        .to_string(),
+                );
+            }
+        }
         // BTreeMap: JSON ordenado/determinístico no DB e no snapshot.
         let sorted: std::collections::BTreeMap<&String, &String> =
             spec.headers.iter().collect();
@@ -1278,8 +1496,7 @@ impl CoreEngine {
             return Err(e);
         }
         self.pending_targets
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert(id.clone(), Arc::new(target));
         self.db.log(&id, "download criado");
         self.emit_force(&id);
@@ -1296,7 +1513,7 @@ impl CoreEngine {
         // Clones ligados antes dos blocos: guard temporário de scrutinee/
         // expressão viveria durante o sync_data abaixo, segurando os locks
         // de `tasks` e de `ctl.target` por toda a duração do fdatasync.
-        let ctl = self.tasks.lock().unwrap().get(id).cloned();
+        let ctl = self.tasks.lock_recover().get(id).cloned();
         if let Some(ctl) = ctl {
             ctl.request_cancel();
             // Grava o progresso já alcançado (o worker confirma ao sair),
@@ -1306,7 +1523,7 @@ impl CoreEngine {
             // (o worker persiste o dele ao sair).
             let dl = ctl.downloaded.load(Ordering::Relaxed);
             if dl > row.downloaded_bytes {
-                let target = ctl.target.lock().unwrap().clone();
+                let target = ctl.target.lock_recover().clone();
                 let synced =
                     target.is_some_and(|target| !target.is_stale_path() && target.sync());
                 if synced {
@@ -1334,7 +1551,7 @@ impl CoreEngine {
         if self.db.get(id)?.is_none() {
             return Ok(());
         }
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+        if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
             ctl.request_cancel();
         }
         let moved = self.db.transition_status(
@@ -1361,14 +1578,21 @@ impl CoreEngine {
     pub fn resume_download(&self, id: &str, fd: Option<i32>) -> Result<(), String> {
         // Trecho crítico sob lifecycle_lock: checar tombstone e gravar a
         // transição são atômicos em relação à marcação do delete.
-        let _lifecycle = self.lifecycle_lock.lock().unwrap();
-        if self.deleting.lock().unwrap().contains(id) {
+        let _lifecycle = self.lifecycle_lock.lock_recover();
+        if self.deleting.lock_recover().contains(id) {
             return Err("download sendo excluído".to_string());
         }
         let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        // Concluído: resume é no-op, NUNCA reenfileira (retomar em
+        // lote/notificação/Wi-Fi com snapshot atrasado baixava de
+        // novo por cima do arquivo pronto). Antes do fd: nada a
+        // registrar para um item que não vai rodar.
+        if row.status == st::COMPLETED {
+            return Ok(());
+        }
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
-            self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
+            self.pending_targets.lock_recover().insert(id.to_string(), Arc::new(target));
         }
         // Já baixando/verificando: resume é idempotente, NÃO reenfileira
         // (reenfileirar derrubaria o claim do worker vivo e travaria a
@@ -1386,6 +1610,8 @@ impl CoreEngine {
         // Transição condicional: só reenfileira de estados parados. Se o
         // tick claimou (DOWNLOADING) ou a linha sumiu entre o get e aqui,
         // nada é sobrescrito.
+        // COMPLETED fora da lista: se concluiu entre o get e aqui, a
+        // transição não grava (o !moved abaixo vira no-op).
         let moved = self.db.conditional_requeue(
             id,
             &[
@@ -1394,7 +1620,6 @@ impl CoreEngine {
                 st::PAUSED,
                 st::FAILED,
                 st::CANCELLED,
-                st::COMPLETED,
             ],
             status,
             None,
@@ -1426,11 +1651,7 @@ impl CoreEngine {
         }
         // O snapshot exibe a URL com segredos mascarados (C2); salvar essa
         // versão destruiria o token real. Recusar o marcador explicitamente.
-        if new_url.contains(&format!("={REDACTED}"))
-            || new_url.contains(&format!(":{REDACTED}@"))
-            || new_url.contains(&format!("://{REDACTED}@"))
-            || new_url.contains(&format!("/{REDACTED}/"))
-        {
+        if url_contains_redacted_marker(new_url) {
             return Err("URL contém valor mascarado (***): cole o link completo".to_string());
         }
         if !is_http_url(new_url) {
@@ -1438,14 +1659,22 @@ impl CoreEngine {
         }
         // Mesmo trecho crítico do resume: tombstone + transição atômicos
         // em relação à marcação do delete.
-        let _lifecycle = self.lifecycle_lock.lock().unwrap();
-        if self.deleting.lock().unwrap().contains(id) {
+        let _lifecycle = self.lifecycle_lock.lock_recover();
+        if self.deleting.lock_recover().contains(id) {
             return Err("download sendo excluído".to_string());
         }
-        self.db.get(id)?.ok_or("download não encontrado")?;
+        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        // Concluído não troca de link: reenfileirar baixaria de novo
+        // por cima do arquivo pronto (menu/diálogo já escondem; isto
+        // fecha a corrida de concluir com o diálogo aberto).
+        if row.status == st::COMPLETED {
+            return Err(
+                "download já concluído: o link não pode ser atualizado".to_string(),
+            );
+        }
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
-            self.pending_targets.lock().unwrap().insert(id.to_string(), Arc::new(target));
+            self.pending_targets.lock_recover().insert(id.to_string(), Arc::new(target));
         }
         // Status + URL + erro num único UPDATE condicional: o tick nunca
         // claima QUEUED com a URL velha, e uma linha removida pelo delete
@@ -1461,15 +1690,21 @@ impl CoreEngine {
                 st::PAUSED,
                 st::FAILED,
                 st::CANCELLED,
-                st::COMPLETED,
             ],
             st::QUEUED,
             Some(new_url),
         )?;
         if !moved {
-            return Err("download não encontrado".to_string());
+            // Concluiu entre o get e a transição, ou sumiu (delete).
+            return Err(match self.db.get(id)? {
+                Some(r) if r.status == st::COMPLETED => {
+                    "download já concluído: o link não pode ser atualizado"
+                        .to_string()
+                }
+                _ => "download não encontrado".to_string(),
+            });
         }
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
+        if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
             // Para a execução atual (se houver): a nova só começa no tick,
             // já com a URL nova e a validação de ETag/tamanho da retomada.
             // Cancel DEPOIS de gravar QUEUED: se o worker velho ainda
@@ -1488,9 +1723,13 @@ impl CoreEngine {
     ///
     /// Contrato: sinaliza cancel, grava CANCELLED (o tick não reclama) e
     /// espera o ack de término do worker com teto de 10 s antes de remover
-    /// registro/arquivo. Ao retornar Ok, nenhum byte mais é escrito neste
-    /// destino — o Kotlin pode apagar o output (URI/path) em seguida com
-    /// segurança. Se o teto estourar com o worker vivo, retorna Err e NÃO
+    /// registro/arquivo. No caminho normal, ao retornar Ok nenhum worker
+    /// escreve mais neste destino e o Kotlin pode apagar o output em
+    /// seguida. Exceção honesta: se a task pai panicou/foi abortada, os
+    /// workers segmentados recebem cancel+abort (AbortHandles), mas o
+    /// abort do Tokio é assíncrono — um write_at já em curso pode
+    /// terminar depois do ack (bytes no fd/documento já apagado, sem
+    /// recriar registro). Se o teto estourar com o worker vivo, retorna Err e NÃO
     /// apaga nada (o item fica CANCELLED e o delete pode ser repetido).
     /// Bloqueia a thread chamadora: chamar fora da UI (o Kotlin já chama
     /// em Dispatchers.IO). Sem worker (nunca rodou ou já parou), não espera.
@@ -1509,19 +1748,19 @@ impl CoreEngine {
         // teto), esta tenta excluir ela mesma.
         let row = loop {
             let claimed = {
-                let _lifecycle = self.lifecycle_lock.lock().unwrap();
-                if !self.deleting.lock().unwrap().insert(id.to_string()) {
+                let _lifecycle = self.lifecycle_lock.lock_recover();
+                if !self.deleting.lock_recover().insert(id.to_string()) {
                     None
                 } else {
                     match self.db.get(id) {
                         Ok(Some(row)) => Some(Ok(row)),
                         Ok(None) => {
-                            self.deleting.lock().unwrap().remove(id);
+                            self.deleting.lock_recover().remove(id);
                             // Já sumiu: objetivo atingido.
                             return Ok(());
                         }
                         Err(e) => {
-                            self.deleting.lock().unwrap().remove(id);
+                            self.deleting.lock_recover().remove(id);
                             Some(Err(e))
                         }
                     }
@@ -1535,7 +1774,7 @@ impl CoreEngine {
                     // limpar (teto acima dos 10 s do ack do worker).
                     let deadline =
                         Instant::now() + Duration::from_secs(15);
-                    while self.deleting.lock().unwrap().contains(id) {
+                    while self.deleting.lock_recover().contains(id) {
                         if Instant::now() >= deadline {
                             return Err(
                                 "download ainda parando; tente excluir de novo em instantes"
@@ -1553,15 +1792,31 @@ impl CoreEngine {
             }
         };
         // Daqui em diante, todo erro limpa o tombstone: o item continua
-        // existindo (CANCELLED) e o delete pode ser repetido.
-        let result = self.delete_marked(id, &row, delete_file);
-        self.deleting.lock().unwrap().remove(id);
-        result
+        // existindo (CANCELLED) e o delete pode ser repetido. O guard
+        // limpa também em PANIC dentro do delete_marked (lock
+        // envenenado, DB): sem ele, o tombstone ficava preso para
+        // sempre e resume/update_url/tick nunca mais tocavam o item,
+        // sem nenhum caminho de recuperação na sessão.
+        struct TombstoneGuard<'a> {
+            engine: &'a CoreEngine,
+            id: &'a str,
+        }
+        impl Drop for TombstoneGuard<'_> {
+            fn drop(&mut self) {
+                // into_inner: se o lock estiver envenenado (panic
+                // segurando ele), o tombstone ainda sai — com `if
+                // let Ok` ele ficava preso justamente no caminho de
+                // panic que o guard existe para cobrir.
+                self.engine.deleting.lock_recover().remove(self.id);
+            }
+        }
+        let _guard = TombstoneGuard { engine: self, id };
+        self.delete_marked(id, &row, delete_file)
     }
 
     /// Corpo do delete com o tombstone já marcado (ver `delete_download`).
     fn delete_marked(&self, id: &str, row: &DownloadRow, delete_file: bool) -> Result<(), String> {
-        let ctl = self.tasks.lock().unwrap().get(id).cloned();
+        let ctl = self.tasks.lock_recover().get(id).cloned();
         if let Some(ctl) = &ctl {
             ctl.request_cancel();
         }
@@ -1591,8 +1846,8 @@ impl CoreEngine {
                 );
             }
         }
-        self.tasks.lock().unwrap().remove(id);
-        self.pending_targets.lock().unwrap().remove(id);
+        self.tasks.lock_recover().remove(id);
+        self.pending_targets.lock_recover().remove(id);
         self.db.delete(id)?;
         if delete_file {
             if let Some(path) = &row.output_path {
@@ -1605,12 +1860,33 @@ impl CoreEngine {
     }
 
     pub fn list_downloads(&self) -> Vec<DownloadSnapshot> {
+        // Lote: 3 consultas no total (linhas, segmentos, logs), não
+        // 3 por item — a lista é emitida a cada tick de progresso e
+        // as consultas por item seguravam o Mutex do DB contra os
+        // workers. Erro de listagem continua virando lista vazia na
+        // FFI (sem canal de erro aqui); o eprintln é best-effort
+        // (stderr nativo pode não chegar ao logcat no Android e não
+        // há canal global de log no motor — db.log é por download).
         match self.db.list() {
-            Ok(rows) => rows
-                .iter()
-                .filter_map(|r| self.snapshot_for(&r.id))
-                .collect(),
-            Err(_) => Vec::new(),
+            Ok(rows) => {
+                let ids: Vec<String> =
+                    rows.iter().map(|r| r.id.clone()).collect();
+                let segments = self.db.segments_done_map(&ids);
+                let logs = self.db.recent_logs_map(30, &ids);
+                rows.iter()
+                    .map(|r| {
+                        self.snapshot_for_row(row_to_snapshot_with(
+                            r,
+                            segments.get(&r.id).copied().unwrap_or(0),
+                            logs.get(&r.id).cloned().unwrap_or_default(),
+                        ))
+                    })
+                    .collect()
+            }
+            Err(e) => {
+                eprintln!("list_downloads: falha ao listar: {e}");
+                Vec::new()
+            }
         }
     }
 
@@ -1620,9 +1896,9 @@ impl CoreEngine {
 
     pub fn chunk_map(&self, id: &str) -> Vec<ChunkInfo> {
         let mut chunks = self.db.load_chunks(id).unwrap_or_default();
-        if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
-            if let Some(states) = ctl.chunks.lock().unwrap().clone() {
-                let states = states.lock().unwrap();
+        if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
+            if let Some(states) = ctl.chunks.lock_recover().clone() {
+                let states = states.lock_recover();
                 for ch in &mut chunks {
                     if let Some(s) = states.iter().find(|s| s.idx == ch.idx) {
                         ch.done_bytes = s.done.load(Ordering::Relaxed);
@@ -1657,7 +1933,7 @@ impl CoreEngine {
         let proxy = spec
             .proxy
             .clone()
-            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+            .or_else(|| self.limits.lock_recover().proxy.clone());
         let client = self.shared_client(proxy.as_deref())?;
         let headers = spec.headers.clone();
         let url = spec.url.clone();
@@ -1694,7 +1970,7 @@ impl CoreEngine {
         let proxy = spec
             .proxy
             .clone()
-            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+            .or_else(|| self.limits.lock_recover().proxy.clone());
         let client = match self.shared_client(proxy.as_deref()) {
             Ok(c) => c,
             Err(e) => return err_outcome(e),
@@ -1732,21 +2008,15 @@ impl CoreEngine {
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Relaxed);
-        if let Ok(tasks) = self.tasks.lock() {
-            for ctl in tasks.values() {
-                ctl.request_cancel();
-            }
+        for ctl in self.tasks.lock_recover().values() {
+            ctl.request_cancel();
         }
         // Solta pools/TLS ociosos já: Arc em uso por uma requisição
         // terminando continua vivo só até ela acabar, mas o cache não
         // segura conexão nenhuma depois do shutdown.
-        if let Ok(mut clients) = self.clients.lock() {
-            clients.clear();
-        }
-        if let Ok(mut g) = self.runtime.lock() {
-            if let Some(rt) = g.take() {
-                rt.shutdown_background();
-            }
+        self.clients.lock_recover().clear();
+        if let Some(rt) = self.runtime.lock_recover().take() {
+            rt.shutdown_background();
         }
     }
 
@@ -1788,9 +2058,9 @@ impl CoreEngine {
                 {
                     restarts += 1;
                     let _ = self.db.replace_chunks(&id, &[]);
-                    *ctl.chunks.lock().unwrap() = None;
+                    *ctl.chunks.lock_recover() = None;
                     ctl.downloaded.store(0, Ordering::Relaxed);
-                    if let Some(target) = ctl.target.lock().unwrap().clone() {
+                    if let Some(target) = ctl.target.lock_recover().clone() {
                         let _ = target.set_len(0);
                     }
                     let _ = self.db.set_fields(
@@ -1897,19 +2167,18 @@ impl CoreEngine {
             Some(t) => t,
             None => ctl
                 .target
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .clone()
                 .filter(|t| !t.is_stale_path())
                 .ok_or("destino indisponível (aguardando o fd do Android)")?,
         };
-        *ctl.target.lock().unwrap() = Some(target.clone());
+        *ctl.target.lock_recover() = Some(target.clone());
         let headers: HashMap<String, String> =
             serde_json::from_str(&row.headers_json).unwrap_or_default();
         let proxy = row
             .proxy
             .clone()
-            .or_else(|| self.limits.lock().unwrap().proxy.clone());
+            .or_else(|| self.limits.lock_recover().proxy.clone());
         // Cliente compartilhado (pool/TLS reusados entre probe e
         // download e entre downloads); timeout do probe é por
         // requisição dentro do probe_remote_core.
@@ -1957,8 +2226,15 @@ impl CoreEngine {
         // apagá-lo. Com progresso, fallback vira falha retryable —
         // retenta com backoff e, estourando o orçamento, falha com
         // arquivo/grade/downloaded intactos para retomada manual.
+        // Erro ao ler a grade NÃO é grade vazia: tratar como vazio
+        // deixava um probe não confirmado apagar progresso real.
+        // Na dúvida, presume progresso (preserva e retenta).
         let had_prior_progress = row.downloaded_bytes > 0
-            || !self.db.load_chunks(id).unwrap_or_default().is_empty();
+            || self
+                .db
+                .load_chunks(id)
+                .map(|chunks| !chunks.is_empty())
+                .unwrap_or(true);
         let mut probe_retry = RetryState::default();
         let probe = loop {
             if !self.wait_retry_cooldown(id, ctl).await {
@@ -2076,8 +2352,12 @@ impl CoreEngine {
         // e o agregado). Condicionar o reset a downloaded > 0 validaria
         // done da versão antiga contra o arquivo novo e misturaria
         // versões (changed) ou retomaria sem Range sobre bytes velhos.
-        let had_progress =
-            downloaded > 0 || !self.db.load_chunks(id).unwrap_or_default().is_empty();
+        let had_progress = downloaded > 0
+            || self
+                .db
+                .load_chunks(id)
+                .map(|chunks| !chunks.is_empty())
+                .unwrap_or(true);
         let changed = validator_changed(&row, &probe);
         if changed {
             self.db.replace_chunks(id, &[])?;
@@ -2115,7 +2395,9 @@ impl CoreEngine {
         // e o SHA-256 final quando configurado.
         let file_len = target.len().max(0);
         if probe.supports_ranges && probe.total_bytes > 0 {
-            let persisted = self.db.load_chunks(id).unwrap_or_default();
+            // Erro de leitura propaga: grade vazia presumida
+            // descartaria progresso sem prova de que ele não existe.
+            let persisted = self.db.load_chunks(id)?;
             if persisted.is_empty() {
                 if downloaded > 0 {
                     // downloaded sem grade de segmentos não tem lastro:
@@ -2160,7 +2442,7 @@ impl CoreEngine {
             // grade velha seria validada pelo tamanho e os segmentos
             // "done" misturariam as duas versões. Limpar sempre.
             self.db.replace_chunks(id, &[])?;
-            *ctl.chunks.lock().unwrap() = None;
+            *ctl.chunks.lock_recover() = None;
             if downloaded > 0 {
                 let proven = proven_single_downloaded(downloaded, file_len, probe.total_bytes);
                 if proven < downloaded {
@@ -2350,7 +2632,7 @@ impl CoreEngine {
                     // Fallback: servidor ignorou o Range no meio do download.
                     // Zera o destino e refaz em modo single (1 conexão).
                     self.db.replace_chunks(id, &[])?;
-                    *ctl.chunks.lock().unwrap() = None;
+                    *ctl.chunks.lock_recover() = None;
                     target.set_len(0)?;
                     ctl.downloaded.store(0, Ordering::Relaxed);
                     let msg = "servidor ignorou Range no meio: recomeçando em 1 conexão";
@@ -2393,13 +2675,11 @@ impl CoreEngine {
             // a retomada rebaixa o que não tiver lastro).
             let chunk_snapshot: Vec<(i32, i64)> = ctl
                 .chunks
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .clone()
                 .map(|states| {
                     states
-                        .lock()
-                        .unwrap()
+                        .lock_recover()
                         .iter()
                         .map(|s| (s.idx, s.done.load(Ordering::Relaxed)))
                         .collect()
@@ -2514,9 +2794,12 @@ impl CoreEngine {
         final_url: &str,
         validator: &RangeValidator,
     ) -> Result<(), String> {
+        // Fase nova: guard de conexão de fase anterior abortada
+        // (drop tardio) não decrementa a contagem desta fase.
+        ctl.conn_reset();
         // Grade de segmentos reutilizada na retomada (já validada contra o
         // arquivo em disco no run_inner, A5); refeita se ausente/inconsistente.
-        let persisted = self.db.load_chunks(id).unwrap_or_default();
+        let persisted = self.db.load_chunks(id)?;
         let chunks = match validate_resume_chunks(&persisted, total, target.len().max(0)) {
             Some((proven, _, _)) => proven,
             None => {
@@ -2544,12 +2827,51 @@ impl CoreEngine {
                 })
                 .collect(),
         ));
-        *ctl.chunks.lock().unwrap() = Some(states.clone());
+        *lock_recover(&ctl.chunks) = Some(states.clone());
         let conns = (row.connections.clamp(1, 32)) as usize;
         let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        let mut handles = Vec::new();
-        for _ in 0..conns {
+        // Handles com cancel+abort no Drop SOMENTE enquanto armado:
+        // se esta task panicar/for abortada enquanto aguarda os
+        // workers, eles são sinalizados em vez de ficarem destacados
+        // baixando sem pai (WorkerStopGuard marcaria parado com chunk
+        // ainda vivo). O guard é DESARMADO assim que todos os handles
+        // foram aguardados: sem isso (rodada 2) o Drop no fim da
+        // função ligava o cancel mesmo no sucesso e o download
+        // segmentado concluído nunca virava COMPLETED (preso em
+        // DOWNLOADING), e o fallback RANGE_IGNORED morria junto.
+        // Os handles ficam no vetor durante o await (`iter_mut`, não
+        // `drain`): o handle corrente também precisa do abort se o
+        // pai for abortado no meio da espera — solto do vetor, o Drop
+        // dele só destacaria a task.
+        // Limite honesto: abort é assíncrono (entrega no próximo
+        // await) e o cancel é checado entre pedaços — um write_at já
+        // em curso pode terminar depois do ack do delete. Isto é só a
+        // rede do caminho de panic/abort, não uma garantia de zero
+        // escrita; pausa/cancel manual não passam por aqui (os
+        // workers veem o cancel, terminam, o laço completa e desarma).
+        struct AbortHandles {
+            handles: Vec<tokio::task::JoinHandle<()>>,
+            ctl: Arc<TaskCtl>,
+            armed: bool,
+        }
+        impl Drop for AbortHandles {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.ctl.request_cancel();
+                for h in &self.handles {
+                    h.abort();
+                }
+            }
+        }
+        let mut handles = AbortHandles {
+            handles: Vec::new(),
+            ctl: ctl.clone(),
+            armed: true,
+        };
+        for worker_index in 0..conns {
             let me = self.clone();
             let ctl = ctl.clone();
             let client = client.clone();
@@ -2561,27 +2883,79 @@ impl CoreEngine {
             let id_owned = id.to_string();
             let url_owned = final_url.to_string();
             let validator = validator.clone();
-            handles.push(tokio::spawn(async move {
-                me.worker_loop(
+            handles.handles.push(tokio::spawn(async move {
+                // Panic de filho é capturado AQUI, no spawn — não
+                // quando o pai chega ao handle dele na espera
+                // sequencial. Sem isto (B5), panic fora do índice 0
+                // só ligava o fatal_stop depois de o pai aguardar os
+                // handles anteriores, mas o sobrevivente podia estar
+                // preso na espera de cauda (chunk do panificado
+                // `running=true`, indivisível) esperando justamente
+                // esse fatal_stop: deadlock até pausa manual. Com a
+                // captura, o panic registra o erro e liga o
+                // fatal_stop na hora, qualquer que seja o índice; o
+                // ChunkClaimGuard já liberou o chunk no unwind e os
+                // sobreviventes acordam (cauda/permit/stream veem
+                // fatal) e terminam, destravando a espera do pai.
+                // `lock_recover`: o panic pode ter envenenado o
+                // first_error segurando-o.
+                let result = std::panic::AssertUnwindSafe(me.worker_loop(
+                    worker_index,
                     &id_owned, &ctl, &client, &headers, &target, &per_item, &states, &first_error,
                     total,
                     &url_owned,
                     &validator,
-                )
+                ))
+                .catch_unwind()
                 .await;
+                if result.is_err() {
+                    {
+                        let mut slot = lock_recover(&first_error);
+                        if slot.is_none() {
+                            *slot = Some(
+                                "worker de segmento interrompido inesperadamente"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    ctl.request_fatal_stop();
+                }
             }));
         }
-        for h in handles {
-            let _ = h.await;
+        for h in handles.handles.iter_mut() {
+            if let Err(e) = h.await {
+                // Panic de worker não é sucesso: sem isto, o erro
+                // sumia e só o "segmentos incompletos" genérico (ou
+                // nada, se o chunk já estava done) aparecia.
+                if e.is_panic() {
+                    // Rede residual: o wrapper do spawn já captura o
+                    // panic do worker_loop; isto cobre panic fora
+                    // dele (ex.: Drop de captura). lock_recover: o
+                    // panic pode ter envenenado o first_error e o pai
+                    // não pode panicar no unwrap aqui.
+                    let mut slot = lock_recover(&first_error);
+                    if slot.is_none() {
+                        *slot = Some(
+                            "worker de segmento interrompido inesperadamente"
+                                .to_string(),
+                        );
+                    }
+                    ctl.request_fatal_stop();
+                }
+            }
         }
+        // Todos os workers aguardados (sucesso, erro, panic de filho,
+        // pausa/cancel manual): nenhum filho vivo para abortar e
+        // nenhum cancel espúrio a ligar no Drop.
+        handles.armed = false;
         if ctl.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some(err) = first_error.lock().unwrap().clone() {
+        if let Some(err) = lock_recover(&first_error).clone() {
             return Err(err);
         }
         // Só conclui se todos os segmentos fecharam 100%.
-        let incomplete = states.lock().unwrap().iter().any(|s| !s.is_done());
+        let incomplete = lock_recover(&states).iter().any(|s| !s.is_done());
         if incomplete && !ctl.cancel.load(Ordering::Relaxed) {
             return Err("segmentos incompletos ao final".to_string());
         }
@@ -2608,15 +2982,15 @@ impl CoreEngine {
         // Só divisores disputam split_lock. Com ele, idx/comprimento da
         // grade ficam estáveis mesmo soltando o lock de `states` durante
         // a transação: nenhum outro caminho insere/remove segmento vivo.
-        let _split = ctl.split_lock.lock().unwrap();
+        let _split = lock_recover(&ctl.split_lock);
         let (candidate, new_idx, segments_total) = {
-            let states = states.lock().unwrap();
+            let states = lock_recover(states);
             if states.len() >= TAIL_SPLIT_MAX_CHUNKS {
                 return None;
             }
             let candidate = states
                 .iter()
-                .filter(|s| *s.running.lock().unwrap() && !s.is_done())
+                .filter(|s| *lock_recover(&s.running) && !s.is_done())
                 .max_by_key(|s| s.remaining())?
                 .clone();
             let new_idx = states.iter().map(|s| s.idx).max().unwrap_or(-1) + 1;
@@ -2627,7 +3001,7 @@ impl CoreEngine {
         // até publicar o novo fim, mas ele só pausa a CONTABILIDADE do
         // dono (write_at dele segue), garantindo que o corte nunca
         // fique abaixo de bytes já contados.
-        let _account = candidate.account_lock.lock().unwrap();
+        let _account = lock_recover(&candidate.account_lock);
         let done = candidate.done.load(Ordering::Relaxed);
         let (new_end, new_start) = split_point(candidate.start, done, candidate.end())?;
         let new_chunk = ChunkInfo {
@@ -2648,13 +3022,40 @@ impl CoreEngine {
             running: Mutex::new(true),
             account_lock: Mutex::new(()),
         });
-        states.lock().unwrap().push(state.clone());
+        lock_recover(states).push(state.clone());
         Some(state)
+    }
+
+    /// Permissão do orçamento global de sockets, em fatias de
+    /// 100 ms para perceber cancel/fatal enquanto espera. None =
+    /// parar (cancelado, fatal ou semáforo fechado no shutdown).
+    async fn acquire_segment_permit(
+        &self,
+        ctl: &TaskCtl,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        loop {
+            if ctl.cancel.load(Ordering::Relaxed)
+                || ctl.fatal_stop.load(Ordering::Relaxed)
+            {
+                return None;
+            }
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                self.segment_permits.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => return Some(permit),
+                Ok(Err(_)) => return None,
+                Err(_) => continue,
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn worker_loop(
         self: &Arc<Self>,
+        worker_index: usize,
         id: &str,
         ctl: &Arc<TaskCtl>,
         client: &Client,
@@ -2667,6 +3068,9 @@ impl CoreEngine {
         final_url: &str,
         validator: &RangeValidator,
     ) {
+        // worker_index só é usado pelo gancho de panic de teste (B5).
+        #[cfg(not(test))]
+        let _ = worker_index;
         // Freio da divisão de cauda por worker: tentar no máximo a cada
         // 500 ms (divisão que falha no DB não vira martelo de transação).
         let mut last_split_try = Instant::now() - Duration::from_secs(1);
@@ -2674,19 +3078,50 @@ impl CoreEngine {
             if ctl.cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if first_error.lock().unwrap().is_some() {
+            if lock_recover(first_error).is_some() {
                 return;
             }
+            if lock_recover(states).iter().all(|s| s.is_done()) {
+                return;
+            }
+            // Orçamento global de sockets: espera permissão ANTES de
+            // reivindicar segmento. Fatias de 100 ms para perceber
+            // conclusão/cancel/fatal sem segurar permissão à toa. A
+            // permissão é SOLTA nas esperas sem socket (cooldown/
+            // backoff dentro de download_chunk, cauda sem segmento
+            // abaixo): 64 workers dormindo em Retry-After famintavam
+            // downloads de outro host sem usar socket nenhum. Com
+            // socket aberto (inclusive espera de rate-limit no meio
+            // do stream) ela fica — é orçamento de sockets.
+            let mut permit = Some(loop {
+                if ctl.cancel.load(Ordering::Relaxed)
+                    || ctl.fatal_stop.load(Ordering::Relaxed)
+                    || lock_recover(first_error).is_some()
+                    || lock_recover(states).iter().all(|s| s.is_done())
+                {
+                    return;
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(100),
+                    self.segment_permits.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => break permit,
+                    Ok(Err(_)) => return, // semáforo fechado (shutdown)
+                    Err(_) => continue,
+                }
+            });
             // Roubo de trabalho: pega o próximo segmento livre. A conexão mais
             // rápida ajuda a mais lenta pegando os segmentos que faltam.
             let claim: Option<Arc<ChunkState>> = {
-                let states = states.lock().unwrap();
+                let states = lock_recover(states);
                 let mut found = None;
                 for s in states.iter() {
                     if s.is_done() {
                         continue;
                     }
-                    let mut running = s.running.lock().unwrap();
+                    let mut running = lock_recover(&s.running);
                     if !*running {
                         *running = true;
                         found = Some(s.clone());
@@ -2702,7 +3137,7 @@ impl CoreEngine {
                     // é a cauda — divide o segmento em andamento com
                     // maior restante e trabalha na metade final em vez
                     // de ficar ocioso esperando o mais lento.
-                    if states.lock().unwrap().iter().all(|s| s.is_done()) {
+                    if lock_recover(states).iter().all(|s| s.is_done()) {
                         return;
                     }
                     if last_split_try.elapsed() >= Duration::from_millis(500) {
@@ -2710,6 +3145,9 @@ impl CoreEngine {
                         if let Some(c) = self.try_split_tail(id, ctl, states) {
                             c
                         } else {
+                            // Sem segmento e sem socket: não segura
+                            // permissão dormindo na cauda.
+                            drop(permit.take());
                             tokio::select! {
                                 _ = ctl.wait_cancelled() => return,
                                 _ = ctl.wait_fatal_stop() => return,
@@ -2718,6 +3156,7 @@ impl CoreEngine {
                             continue;
                         }
                     } else {
+                    drop(permit.take());
                     tokio::select! {
                         _ = ctl.wait_cancelled() => return,
                         _ = ctl.wait_fatal_stop() => return,
@@ -2727,17 +3166,34 @@ impl CoreEngine {
                 }
                 }
             };
-            ctl.active_conns.fetch_add(1, Ordering::Relaxed);
+            // Guard de posse: libera running/active_conns também no
+            // unwind de panic (B5); o reset manual antigo era pulado.
+            let _claim_guard = ChunkClaimGuard::new(chunk.clone(), ctl.clone());
+            // Bool ligado antes: o guard temporário do gancho não
+            // pode viver durante o panic (envenenaria o próprio
+            // gancho; o panic é segurando o first_error, só ele).
+            #[cfg(test)]
+            let test_panic = worker_index == 1
+                && lock_recover(&TEST_PANIC_DOWNLOAD).as_deref() == Some(id);
+            #[cfg(test)]
+            if test_panic {
+                // Panic segurando o first_error: envenena o lock, o
+                // agravante do B5. O guard acima libera o chunk no
+                // unwind; o wrapper do spawn registra o erro com
+                // lock_recover e liga o fatal_stop.
+                let _held = lock_recover(first_error);
+                panic!("panic forçado de worker segmentado (teste B5)");
+            }
             let res = self
                 .download_chunk(
                     id, ctl, client, headers, target, per_item, &chunk, total, final_url,
-                    validator,
+                    validator, &mut permit,
                 )
                 .await;
-            ctl.active_conns.fetch_sub(1, Ordering::Relaxed);
-            *chunk.running.lock().unwrap() = false;
+            // _claim_guard solta running/active_conns ao sair do
+            // escopo (inclusive no `return` abaixo e em panic).
             if let Err(e) = res {
-                let mut slot = first_error.lock().unwrap();
+                let mut slot = lock_recover(first_error);
                 if slot.is_none() {
                     *slot = Some(e);
                 }
@@ -2765,6 +3221,7 @@ impl CoreEngine {
         total: i64,
         final_url: &str,
         validator: &RangeValidator,
+        permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), String> {
         let mut retry = RetryState::default();
         loop {
@@ -2775,8 +3232,32 @@ impl CoreEngine {
             if done >= chunk.len() {
                 return Ok(());
             }
-            if !self.wait_retry_cooldown(id, ctl).await {
-                return Ok(());
+            // Cooldown compartilhado (429/503) é espera sem socket:
+            // solta a permissão antes de dormir e readquire para a
+            // tentativa. Só dorme se o cooldown já está ativo nesta
+            // checagem: chamar a espera incondicionalmente abria a
+            // janela de o cooldown nascer entre a checagem e o sono
+            // interno, dormindo COM a permissão. Cooldown que nasce
+            // depois da checagem é best-effort (a requisição sai; o
+            // próximo laço respeita). O segmento continua
+            // reivindicado (running) durante a readquisição — a
+            // divisão de cauda pode encurtá-lo. A readquisição NÃO é
+            // FIFO estrita: o acquire em fatias de 100 ms
+            // (acquire_segment_permit) reenfileira quem estourou a
+            // fatia atrás de quem chegou depois; na prática cada
+            // fatia reembaralha a fila e fome permanente é improvável,
+            // mas não é garantia de ordem.
+            if ctl.retry_cooldown_remaining().is_some() {
+                *permit = None;
+                if !self.wait_retry_cooldown(id, ctl).await {
+                    return Ok(());
+                }
+            }
+            if permit.is_none() {
+                *permit = self.acquire_segment_permit(ctl).await;
+                if permit.is_none() {
+                    return Ok(());
+                }
             }
             let result = self
                 .download_chunk_once(
@@ -2797,6 +3278,7 @@ impl CoreEngine {
                         // pedindo o restante. Progresso real zera as
                         // consecutivas; migalha conta no teto
                         // anti-migalha em vez de loop infinito.
+                        *permit = None; // backoff sem socket
                         if !self
                             .retry_after_short_response(id, ctl, &mut retry, gained)
                             .await?
@@ -2807,6 +3289,7 @@ impl CoreEngine {
                     }
                     // Stream terminou antes do fim e sem progresso
                     // (queda limpa): falha transitória comum.
+                    *permit = None; // backoff sem socket
                     if !self
                         .retry_after_failure(
                             id,
@@ -2829,6 +3312,7 @@ impl CoreEngine {
                     retry_after,
                     shared_cooldown,
                 }) => {
+                    *permit = None; // backoff/Retry-After sem socket
                     if !self
                         .retry_after_failure(
                             id,
@@ -3138,7 +3622,14 @@ impl CoreEngine {
         // envio sem resposta preserva): sem isso, uma faixa maior truncada
         // no meio deixava a marca obsoleta e um 416 posterior com total ==
         // offset parcial concluía o arquivo truncado.
-        let mut eof_confirmation_pending = false;
+        // Retomada exatamente no EOF com total desconhecido: a
+        // primeira requisição já é a continuação (Range a partir do
+        // offset provado em disco), então um 416 com total == offset
+        // confirma o fim — sem a marca inicial ele virava HTTP 416
+        // fatal e o download completo nunca concluía.
+        let mut eof_confirmation_pending = known_total.is_none()
+            && range_supported
+            && ctl.downloaded.load(Ordering::Relaxed) > 0;
         // Tamanho mínimo já provado por um Content-Range válido
         // (max de range_end + 1): um 416 declarando total menor que isso
         // contradiz bytes que o próprio servidor já declarou existir, então
@@ -3351,7 +3842,7 @@ impl CoreEngine {
                 // downloaded/persistência até o flush (A5).
                 let mut pending: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES);
                 let mut flush_pending_on_exit = false;
-                ctl.active_conns.store(1, Ordering::Relaxed);
+                let conn_generation = ctl.conn_set_single();
                 loop {
                     let item = tokio::select! {
                         _ = ctl.wait_cancelled() => break,
@@ -3414,6 +3905,21 @@ impl CoreEngine {
                             }
                             if since_flush >= FLUSH_CHECK_BYTES {
                                 since_flush = 0;
+                                // Total desconhecido: servidor infinito
+                                // não pode encher o disco até o ENOSPC
+                                // seco. Para com margem e erro honesto
+                                // (progresso retido, retomável).
+                                if known_total.is_none() {
+                                    let free = target.free_space();
+                                    if free >= 0 && free < 10_000_000 {
+                                        return Err(
+                                            "espaço livre insuficiente: download \
+                                             sem tamanho conhecido interrompido \
+                                             antes de encher o aparelho"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                                 self.persist_single_progress(id, target, offset, false);
                                 self.emit_throttled(ctl, id);
                             }
@@ -3439,7 +3945,7 @@ impl CoreEngine {
                     pending.clear();
                     ctl.downloaded.store(offset, Ordering::Relaxed);
                 }
-                ctl.active_conns.store(0, Ordering::Relaxed);
+                ctl.conn_clear_single(conn_generation);
                 // Fim da resposta: persiste atrás de sync (forçado se o
                 // arquivo fechou no total conhecido).
                 let dl_now = ctl.downloaded.load(Ordering::Relaxed);
@@ -3575,6 +4081,10 @@ impl CoreEngine {
                     retry_after,
                     shared_cooldown,
                 } => {
+                    // Single não segura permit do orçamento de
+                    // segmentos (ele é só dos workers segmentados;
+                    // single é limitado por max_concurrent): backoff
+                    // aqui não faminta ninguém.
                     if !self
                         .retry_after_failure(
                             id,
@@ -3751,7 +4261,7 @@ fn split_point(start: i64, done: i64, end: i64) -> Option<(i64, i64)> {
 /// downloaded nunca passa do total nem conta byte em dobro. Devolve
 /// quantos bytes foram contados.
 fn account_chunk_bytes(ctl: &TaskCtl, chunk: &ChunkState, offset: i64, written: i64) -> i64 {
-    let _account = chunk.account_lock.lock().unwrap();
+    let _account = lock_recover(&chunk.account_lock);
     let countable = (chunk.end() - offset + 1).max(0);
     let counted = written.min(countable).max(0);
     if counted > 0 {
@@ -3769,6 +4279,12 @@ fn partition(total: i64, connections: i32) -> Vec<ChunkInfo> {
     // Alvo: cerca de 8 segmentos por conexão, entre 256 KiB e 64 MiB cada.
     let mut chunk_len = total / (conns * 8).max(1);
     chunk_len = chunk_len.clamp(256 * 1024, 64 * 1024 * 1024);
+    // Teto de segmentos: 1 TB a 64 MiB seriam ~16 mil chunks (grade
+    // no DB, claim linear por worker, mapa gigante). Acima do teto o
+    // segmento cresce o necessário — divisão de cauda continua
+    // limitada a TAIL_SPLIT_MAX_CHUNKS vivos.
+    let min_for_cap = (total + MAX_PARTITION_CHUNKS - 1) / MAX_PARTITION_CHUNKS;
+    chunk_len = chunk_len.max(min_for_cap);
     if total < chunk_len {
         chunk_len = total;
     }
@@ -4563,8 +5079,18 @@ async fn send_following_with_jar(
         let provider_cookies = if downgrade {
             HashMap::new()
         } else {
+            // Callback do Kotlin protegido como o de snapshot:
+            // exceção/panic dele vira "sem cookie", nunca derruba o
+            // probe (nem atravessa a FFI como unwind).
             provider
-                .and_then(|p| p.cookie_for_url(current.as_str().to_string()))
+                .and_then(|p| {
+                    let url = current.as_str().to_string();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        move || p.cookie_for_url(url),
+                    ))
+                    .ok()
+                    .flatten()
+                })
                 .map(|c| parse_cookie_pairs(&c))
                 .unwrap_or_default()
         };
@@ -5070,13 +5596,47 @@ mod cookie_tests {
     }
 
     #[test]
+    fn stale_conn_guard_does_not_decrement_new_generation() {
+        // Filho abortado dropando o guard depois de a fase nova
+        // reivindicar: sem geração, o decremento roubava da
+        // contagem nova e o snapshot subcontava conexões.
+        let ctl = Arc::new(TaskCtl::new(0));
+        let chunk = Arc::new(ChunkState {
+            idx: 0,
+            start: 0,
+            end: AtomicI64::new(99),
+            done: AtomicI64::new(0),
+            running: Mutex::new(true),
+            account_lock: Mutex::new(()),
+        });
+        let stale = ChunkClaimGuard::new(chunk.clone(), ctl.clone());
+        assert_eq!(ctl.conn_active(), 1);
+        // Fronteira de fase/execução (stop guard, clear_cancel,
+        // entrada do segmentado): zera e invalida o guard velho.
+        ctl.conn_reset();
+        let fresh = ChunkClaimGuard::new(chunk.clone(), ctl.clone());
+        assert_eq!(ctl.conn_active(), 1);
+        drop(stale);
+        assert_eq!(ctl.conn_active(), 1, "guard velho decrementou a fase nova");
+        drop(fresh);
+        assert_eq!(ctl.conn_active(), 0);
+        // Single em geração própria: fechamento velho não zera o novo.
+        let old_single = ctl.conn_set_single();
+        let new_single = ctl.conn_set_single();
+        ctl.conn_clear_single(old_single);
+        assert_eq!(ctl.conn_active(), 1);
+        ctl.conn_clear_single(new_single);
+        assert_eq!(ctl.conn_active(), 0);
+    }
+
+    #[test]
     fn worker_stop_guard_acks_on_panic_unwind() {
         // Panic no worker não pode deixar running=true para sempre: o
         // guard sinaliza o ack no Drop durante o unwind, e quem espera
         // (delete) acorda.
         let ctl = Arc::new(TaskCtl::new(0));
         ctl.running.store(true, Ordering::Relaxed);
-        ctl.active_conns.store(3, Ordering::Relaxed);
+        ctl.active_conns.lock_recover().active = 3;
         let stopped = Arc::new(AtomicBool::new(false));
         let (c, s) = (ctl.clone(), stopped.clone());
         let handle = std::thread::spawn(move || {
@@ -5091,7 +5651,7 @@ mod cookie_tests {
             "ack nunca sinalizado após panic"
         );
         assert!(!ctl.running.load(Ordering::Relaxed));
-        assert_eq!(ctl.active_conns.load(Ordering::Relaxed), 0);
+        assert_eq!(ctl.conn_active(), 0);
         assert!(stopped.load(Ordering::Relaxed), "on_stop não rodou");
     }
 
@@ -5538,6 +6098,28 @@ mod cookie_tests {
     }
 
     #[test]
+    fn partition_caps_chunk_count_for_huge_files() {
+        // 1 TiB: sem teto seriam ~16 mil segmentos de 64 MiB.
+        let chunks = partition(1024 * 1024 * 1024 * 1024, 32);
+        assert!(
+            chunks.len() <= MAX_PARTITION_CHUNKS as usize,
+            "{} chunks",
+            chunks.len()
+        );
+        // Grade contígua cobrindo o total inteiro.
+        assert_eq!(chunks.first().unwrap().start_bytes, 0);
+        assert_eq!(
+            chunks.last().unwrap().end_bytes,
+            1024 * 1024 * 1024 * 1024 - 1
+        );
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[1].start_bytes, pair[0].end_bytes + 1);
+        }
+        // Arquivo comum mantém o alvo de ~8 segmentos por conexão.
+        assert_eq!(partition(8 * 1024 * 1024, 4).len(), 32);
+    }
+
+    #[test]
     fn split_point_only_for_big_tail() {
         // Restante pequeno: não compensa requisição nova.
         assert_eq!(split_point(0, 0, 1024), None);
@@ -5697,5 +6279,160 @@ mod cookie_tests {
             normalize_content_length(Some(i64::MAX as u64)),
             i64::MAX
         );
+    }
+
+    #[test]
+    fn segmented_worker_panic_outside_index_zero_fails_without_deadlock() {
+        // B5 (rodada 4): worker de índice 1 panica após reivindicar
+        // um chunk pequeno (indivisível), segurando o first_error.
+        // O worker 0 está com o outro chunk pequeno numa resposta
+        // lenta. Antes: o pai aguardava o handle 0, o sobrevivente
+        // terminava o chunk e dormia na espera de cauda (chunk do
+        // panificado running=true, sem fatal_stop) — deadlock. Agora
+        // o wrapper do spawn registra o erro + fatal_stop na hora, o
+        // guard libera o chunk e o resultado é FAILED honesto.
+        use std::io::{Read, Write};
+        let total: i64 = 512 * 1024;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_data = data.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let data = server_data.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut req = String::new();
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if req.contains("\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Resposta lenta: garante que os dois workers
+                    // reivindicam um chunk cada antes de qualquer
+                    // conclusão (sem isso o worker 0 poderia pegar os
+                    // dois e o panic nunca aconteceria).
+                    std::thread::sleep(Duration::from_millis(300));
+                    let range = req
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("range:").map(|v| v.trim().to_string()))
+                        .unwrap_or_default();
+                    let (from, to) = range
+                        .strip_prefix("bytes=")
+                        .and_then(|r| r.split_once('-'))
+                        .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                        .unwrap_or((0, data.len() - 1));
+                    let body = &data[from..=to];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxdl-panic-b5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = CoreEngine::new(dir.join("db.sqlite").to_str().unwrap(), None).unwrap();
+        engine
+            .db
+            .replace_chunks(
+                "dl-panic",
+                &[
+                    ChunkInfo { idx: 0, start_bytes: 0, end_bytes: total / 2 - 1, done_bytes: 0 },
+                    ChunkInfo { idx: 1, start_bytes: total / 2, end_bytes: total - 1, done_bytes: 0 },
+                ],
+            )
+            .unwrap();
+        let row = DownloadRow {
+            id: "dl-panic".to_string(),
+            url: format!("http://{addr}/a.bin"),
+            file_name: "a.bin".to_string(),
+            output_uri: None,
+            output_path: None,
+            status: st::DOWNLOADING.to_string(),
+            total_bytes: total,
+            downloaded_bytes: 0,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            connections: 2,
+            priority: 0,
+            per_item_speed_bps: 0,
+            expected_sha256: None,
+            actual_sha256: None,
+            headers_json: "{}".to_string(),
+            jar_json: "{}".to_string(),
+            proxy: None,
+            error: None,
+            message: None,
+            scheduled_at_ms: 0,
+            created_at_ms: 0,
+            segments_total: 2,
+        };
+        let ctl = Arc::new(TaskCtl::new(0));
+        let target = Arc::new(Target::open_path(&dir.join("a.bin")).unwrap());
+        let per_item = Arc::new(RateLimiter::new(0));
+        let client = Client::new();
+        let headers = HeaderMap::new();
+        let validator = RangeValidator::default();
+        let url = row.url.clone();
+
+        // Guard Drop desarma o gancho em qualquer saída — inclusive
+        // se o block_on panicar: gancho ligado contaminaria o
+        // processo de teste inteiro (escopado por id, só este
+        // download panica; mesmo assim não fica ligado).
+        struct PanicHookGuard;
+        impl Drop for PanicHookGuard {
+            fn drop(&mut self) {
+                *lock_recover(&TEST_PANIC_DOWNLOAD) = None;
+            }
+        }
+        *lock_recover(&TEST_PANIC_DOWNLOAD) = Some("dl-panic".to_string());
+        let _panic_hook = PanicHookGuard;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.download_segmented(
+                    "dl-panic", &ctl, &client, &headers, &target, &per_item, &row, total,
+                    &url, &validator,
+                ),
+            )
+            .await
+        });
+
+        let result = result.expect("download_segmented travou após panic do worker 1 (B5)");
+        let err = result.expect_err("panic de worker deveria virar erro honesto");
+        assert!(err.contains("worker de segmento"), "erro inesperado: {err}");
+        assert!(!ctl.cancel.load(Ordering::Relaxed), "cancel espúrio ligado");
+        assert!(ctl.fatal_stop.load(Ordering::Relaxed));
+        assert_eq!(ctl.conn_active(), 0);
+        let states = lock_recover(&ctl.chunks).clone().expect("grade viva");
+        assert!(
+            lock_recover(&states).iter().all(|c| !*lock_recover(&c.running)),
+            "chunk ficou running=true após panic"
+        );
+        engine.shutdown();
     }
 }

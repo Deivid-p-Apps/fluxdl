@@ -184,6 +184,42 @@ pub fn sanitize_file_name(name: &str) -> String {
 /// salvar por engano a URL mascarada que o snapshot exibiu.
 pub const REDACTED: &str = "***";
 
+/// A URL carrega o marcador de redação numa posição em que
+/// `redact_url` o produziria? Cobre query/fragmento (`=***` no fim ou
+/// antes de `&`), userinfo (`:***@`, `://***@`) e segmento de caminho
+/// INTEIRO igual a `***` — inclusive como ÚLTIMO segmento
+/// (`/pasta/***`, `/***?x=1`), que a checagem antiga (`/***/`) não
+/// via: salvar a URL mascarada de um token no fim do caminho
+/// destruía o token real. Segmento que só contém `***` como parte
+/// (`/a***b/`) não é marcador e passa.
+pub fn url_contains_redacted_marker(url: &str) -> bool {
+    // `=***` só é marcador se o valor TERMINA aí (`&`, `#` ou fim):
+    // `?nome=***x` é valor legítimo que começa com asteriscos.
+    let mut rest = url;
+    while let Some(i) = rest.find(&format!("={REDACTED}")) {
+        let after = &rest[i + 1 + REDACTED.len()..];
+        if after.is_empty() || after.starts_with(['&', '#']) {
+            return true;
+        }
+        rest = &rest[i + 1..];
+    }
+    if url.contains(&format!(":{REDACTED}@"))
+        || url.contains(&format!("://{REDACTED}@"))
+    {
+        return true;
+    }
+    // Caminho: entre a autoridade e `?`/`#`, segmento a segmento.
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let path = &rest[slash..];
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path.split('/').any(|seg| seg == REDACTED)
+}
+
 /// Header cujo valor é segredo (credencial/token/sessão). Comparação por
 /// segmentos do nome (separados por '-'/'_'), para pegar variações como
 /// `X-Api-Key`, `X-Auth-Token` e `X-Session-Id` sem marcar `Author` ou
@@ -555,6 +591,27 @@ mod tests {
             redact_url(&format!("https://cdn.example.com/{jwt}/f.bin")),
             "https://cdn.example.com/***/f.bin"
         );
+    }
+
+    #[test]
+    fn redacted_marker_detection_covers_last_path_segment() {
+        for masked in [
+            "https://cdn.example.com/pasta/***",
+            "https://cdn.example.com/***?v=2",
+            "https://cdn.example.com/***/f.bin",
+            "https://cdn.example.com/f.bin?token=***",
+            "https://user:***@cdn.example.com/f.bin",
+            "https://***@cdn.example.com/f.bin",
+        ] {
+            assert!(url_contains_redacted_marker(masked), "{masked}");
+        }
+        for clean in [
+            "https://cdn.example.com/pasta/arquivo.bin",
+            "https://cdn.example.com/a***b/f.bin",
+            "https://cdn.example.com/f.bin?nome=***x",
+        ] {
+            assert!(!url_contains_redacted_marker(clean), "{clean}");
+        }
     }
 
     #[test]

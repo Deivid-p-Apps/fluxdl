@@ -84,12 +84,15 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.containsRedactedMarker
 import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.DownloadFilter
 import com.deividpapps.fluxdl.data.SortMode
 import com.deividpapps.fluxdl.data.UiDownload
@@ -373,8 +376,10 @@ fun HomeScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                stringResource(
-                                    R.string.selected_count, state.selectedIds.size
+                                pluralStringResource(
+                                    R.plurals.selected_count_plural,
+                                    state.selectedIds.size,
+                                    state.selectedIds.size
                                 ),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
@@ -486,7 +491,12 @@ fun HomeScreen(
         }
     }
 
-    updateLinkTarget.value?.let { target ->
+    // Status fresco, não o do toque: se concluiu com o diálogo
+    // aberto, ele some em vez de rebaixar o arquivo pronto.
+    updateLinkTarget.value?.takeIf { target ->
+        state.downloads.firstOrNull { it.id == target.id }
+            ?.status != "COMPLETED"
+    }?.let { target ->
         UpdateLinkDialog(
             initialUrl = target.url,
             onDismiss = { updateLinkTarget.value = null },
@@ -505,8 +515,9 @@ fun HomeScreen(
             text = {
                 Column {
                     Text(
-                        stringResource(
-                            R.string.delete_selected_message,
+                        pluralStringResource(
+                            R.plurals.delete_selected_plural,
+                            state.selectedIds.size,
                             state.selectedIds.size
                         )
                     )
@@ -712,7 +723,16 @@ private fun DownloadRowCard(
                     ) {
                         Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
                     }
-                    "PAUSED", "QUEUED", "SCHEDULED" -> FilledTonalIconButton(
+                    "QUEUED", "SCHEDULED" -> FilledTonalIconButton(
+                        // Na fila/agendado, "retomar" era no-op com
+                        // ícone de play: a ação útil é pausar (sair da
+                        // fila sem perder o item).
+                        onClick = { onPause(item.id) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
+                    }
+                    "PAUSED" -> FilledTonalIconButton(
                         onClick = { onResume(item.id) },
                         modifier = Modifier.size(48.dp)
                     ) {
@@ -765,11 +785,27 @@ private fun DownloadRowCard(
                             },
                             onClick = { menu = false; onTogglePin(item.id) }
                         )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.update_link)) },
-                            leadingIcon = { Icon(Icons.Filled.Link, null) },
-                            onClick = { menu = false; onUpdateLink(item) }
-                        )
+                        // Concluído não mostra "Atualizar link" (igual
+                        // aos Detalhes): atualizar reenfileirava e
+                        // baixava de novo por cima do arquivo pronto.
+                        if (item.status != "COMPLETED") {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.update_link)) },
+                                leadingIcon = { Icon(Icons.Filled.Link, null) },
+                                onClick = { menu = false; onUpdateLink(item) }
+                            )
+                        }
+                        if (item.status != "COMPLETED" &&
+                            item.status != "CANCELLED"
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.cancel)) },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Close, null)
+                                },
+                                onClick = { menu = false; onCancel(item.id) }
+                            )
+                        }
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -881,6 +917,13 @@ private fun progressText(item: UiDownload): String {
 @Composable
 fun UpdateLinkDialog(initialUrl: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var text by remember(initialUrl) { mutableStateOf(initialUrl) }
+    val trimmed = text.trim()
+    // O snapshot exibe a URL com segredos mascarados (***), inclusive
+    // como último segmento do caminho: salvar essa versão destruiria
+    // o token real. Botão desabilitado SEM explicação deixava o
+    // usuário preso — o motivo aparece sob o campo.
+    val masked = containsRedactedMarker(trimmed)
+    val valid = isHttpUrl(trimmed) && !masked
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.update_link)) },
@@ -889,17 +932,24 @@ fun UpdateLinkDialog(initialUrl: String, onDismiss: () -> Unit, onConfirm: (Stri
                 value = text,
                 onValueChange = { text = it },
                 label = { Text(stringResource(R.string.new_link)) },
+                isError = trimmed.isNotEmpty() && !valid,
+                supportingText = when {
+                    masked -> {
+                        { Text(stringResource(R.string.masked_link)) }
+                    }
+                    trimmed.isNotEmpty() && !isHttpUrl(trimmed) -> {
+                        { Text(stringResource(R.string.invalid_url)) }
+                    }
+                    else -> null
+                },
+                singleLine = false,
                 modifier = Modifier.fillMaxWidth()
             )
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(text.trim()) },
-                // O snapshot exibe a URL com segredos mascarados (***):
-                // salvar essa versão destruiria o token real do download.
-                enabled = (text.startsWith("http://") || text.startsWith("https://")) &&
-                    !text.contains("=***") && !text.contains(":***@") &&
-                    !text.contains("://***@") && !text.contains("/***/")
+                onClick = { onConfirm(trimmed) },
+                enabled = valid
             ) { Text(stringResource(R.string.save)) }
         },
         dismissButton = {

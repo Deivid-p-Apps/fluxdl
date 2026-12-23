@@ -38,7 +38,7 @@ class SettingsStore(context: Context) {
 
     val current: AppSettings get() = _flow.value
 
-    private fun load(): AppSettings = AppSettings(
+    private fun load(): AppSettings = sanitizeSettings(AppSettings(
         themeMode = prefs.getString("themeMode", "SYSTEM") ?: "SYSTEM",
         accent = prefs.getString("accent", "VERDE") ?: "VERDE",
         wifiOnly = prefs.getBoolean("wifiOnly", false),
@@ -53,7 +53,8 @@ class SettingsStore(context: Context) {
         browserDesktopMode = prefs.getBoolean("browserDesktopMode", false),
         browserHistory = prefs.getString("browserHistory", "") ?: "",
         browserTabs = prefs.getString("browserTabs", "") ?: ""
-    )
+    ))
+
 
     private val updateLock = Any()
 
@@ -110,3 +111,19 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.browserTabs != next.browserTabs) keys += "browserTabs"
     return keys
 }
+
+/**
+ * Faixas válidas das configurações (puro, testado): prefs de versão
+ * antiga, backup restaurado ou edição manual não podem pôr o motor
+ * com 999 simultâneos, velocidade negativa ou tema inexistente.
+ */
+fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
+    themeMode = s.themeMode.takeIf { it in setOf("SYSTEM", "LIGHT", "DARK") }
+        ?: "SYSTEM",
+    accent = s.accent.takeIf { it in setOf("VERDE", "AZUL", "ROXO", "AMBAR") }
+        ?: "VERDE",
+    maxConcurrent = s.maxConcurrent.coerceIn(1, 8),
+    defaultConnections = s.defaultConnections.coerceIn(1, 32),
+    globalSpeedBps = s.globalSpeedBps.coerceAtLeast(0L),
+    pinnedIds = s.pinnedIds.take(512).toSet()
+)

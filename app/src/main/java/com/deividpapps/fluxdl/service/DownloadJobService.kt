@@ -159,13 +159,24 @@ class DownloadJobService : JobService() {
             return true
         }
         val list = DownloadRuntime.snapshots.value
-        val signature = list.joinToString("|") {
-            "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
-                "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
+        val showProgress =
+            DownloadRuntime.settingsStore?.current?.notifications ?: true
+        // Progresso desligado: notificação mínima idêntica, sem
+        // repostar a cada tick de velocidade.
+        val signature = if (!showProgress) {
+            "minimal"
+        } else {
+            list.joinToString("|") {
+                "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
+                    "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
+            }
         }
         if (signature == run.lastNotificationSignature) return true
         val notification = try {
-            DownloadNotifications.build(this, list)
+            DownloadNotifications.build(
+                this, list,
+                showProgress
+            )
         } catch (e: Exception) {
             Log.w(TAG, "build da notificação falhou; usando mínima", e)
             minimalNotification()

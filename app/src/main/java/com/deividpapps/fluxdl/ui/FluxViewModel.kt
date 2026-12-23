@@ -51,6 +51,8 @@ data class FluxUiState(
     val totalSpeedHistory: List<Float> = emptyList(),
     val histories: Map<String, List<Float>> = emptyMap(),
     val chunks: List<ChunkInfo> = emptyList(),
+    /** Dono do mapa de chunks: mapa de outro download nunca é exibido. */
+    val chunksOwnerId: String? = null,
     val message: String? = null,
     val engineFailed: Boolean = false,
     // Derivados calculados no ViewModel em Dispatchers.Default a cada
@@ -176,7 +178,12 @@ class FluxViewModel(
                     val derived = deriveDownloads(
                         ui, st.filter, st.category, st.query, st.sort, pinnedIds
                     )
-                    val nextHistories = histories.toMutableMap()
+                    // Poda: histórico de download excluído não fica
+                    // no mapa para sempre (cópia a cada snapshot).
+                    val liveIds = ui.mapTo(HashSet()) { it.id }
+                    val nextHistories = histories
+                        .filterKeys { it in liveIds }
+                        .toMutableMap()
                     for (d in ui) {
                         if (d.isActive) {
                             nextHistories[d.id] =
@@ -205,6 +212,13 @@ class FluxViewModel(
                             histories = mapped.histories,
                             selectedIds = st.selectedIds
                                 .intersect(mapped.ui.map { it.id }.toSet()),
+                            // Seleção que esvaziou (exclusão) sai do
+                            // modo seleção: barra "0 selecionado(s)"
+                            // presa era o sintoma.
+                            selectionMode = st.selectionMode &&
+                                st.selectedIds.any { id ->
+                                    mapped.ui.any { it.id == id }
+                                },
                             filteredDownloads = mapped.derived.filtered,
                             activeCount = mapped.derived.activeCount,
                             queuedCount = mapped.derived.queuedCount,
@@ -367,19 +381,38 @@ class FluxViewModel(
         io(UserAction.DELETE) {
             repo.delete(id, deleteFile, known?.outputUri, known?.outputPath)
         }
-        _state.update { it.copy(selectedIds = it.selectedIds - id) }
+        _state.update {
+            val next = it.selectedIds - id
+            it.copy(
+                selectedIds = next,
+                selectionMode = it.selectionMode && next.isNotEmpty()
+            )
+        }
     }
 
     fun pauseSelected() {
-        ioBatch("pausado", UserAction.PAUSE, _state.value.selectedIds) {
-            repo.pause(it)
-        }
+        // Só quem pode pausar: concluído/cancelado no lote não conta
+        // como "pausado" no resumo.
+        val ids = _state.value.downloads
+            .filter {
+                it.id in _state.value.selectedIds && it.status in
+                    setOf("QUEUED", "SCHEDULED", "DOWNLOADING", "VERIFYING")
+            }
+            .map { it.id }.toSet()
+        ioBatch("pausado", UserAction.PAUSE, ids) { repo.pause(it) }
     }
 
     fun resumeSelected() {
-        ioBatch("retomado", UserAction.RESUME, _state.value.selectedIds) {
-            repo.resume(it)
-        }
+        // Concluído fora do lote: retomar reenfileirava e baixava de
+        // novo por cima do arquivo pronto (o motor também recusa —
+        // defesa em profundidade; aqui o resumo fica honesto).
+        val ids = _state.value.downloads
+            .filter {
+                it.id in _state.value.selectedIds && it.status in
+                    setOf("PAUSED", "FAILED", "CANCELLED")
+            }
+            .map { it.id }.toSet()
+        ioBatch("retomado", UserAction.RESUME, ids) { repo.resume(it) }
     }
 
     fun deleteSelected(deleteFile: Boolean) {
@@ -397,7 +430,7 @@ class FluxViewModel(
     fun loadChunkMap(id: String) {
         io(UserAction.GENERIC) {
             val chunks = repo.chunkMap(id)
-            _state.update { it.copy(chunks = chunks) }
+            _state.update { it.copy(chunks = chunks, chunksOwnerId = id) }
         }
     }
 

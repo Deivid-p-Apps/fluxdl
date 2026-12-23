@@ -60,7 +60,11 @@ class EngineRepository(
     override val snapshots: StateFlow<List<DownloadSnapshot>>,
     // Avisa a lista de snapshots que o item sumiu: sem isto o excluído
     // virava fantasma na Home/detalhes (motor não emite remoção).
-    private val onDeleted: (String) -> Unit = {}
+    private val onDeleted: (String) -> Unit = {},
+    // Pausa/cancelamento MANUAL tira o item da lista de pausados por
+    // Wi-Fi: sem isto, voltar o Wi-Fi retomava o que o usuário pausou
+    // (ou ressuscitava o que ele cancelou).
+    private val onManualPauseOrCancel: (String) -> Unit = {}
 ) : DownloadRepository {
 
     // Resolvidos por chamada (em IO): o motor sobe assíncrono na abertura
@@ -155,12 +159,33 @@ class EngineRepository(
     }
 
     override fun pause(id: String) {
+        onManualPauseOrCancel(id)
         engine.pauseDownload(id)
+    }
+
+    /**
+     * fd do destino existente. URI presente mas impossível de abrir
+     * (permissão SAF revogada, arquivo apagado fora do app) é ERRO
+     * honesto: retomar sem fd deixava o item QUEUED para sempre,
+     * sem destino e sem mensagem. Sem URI (caminho comum ou item
+     * sumido, que o motor resolve) segue com -1.
+     */
+    private fun requiredFd(snap: DownloadSnapshot?): Int {
+        val fd = targets.openFd(snap?.outputUri)
+        if (fd < 0 && !snap?.outputUri.isNullOrBlank() &&
+            snap?.outputPath.isNullOrBlank()
+        ) {
+            throw IllegalStateException(
+                "Não consegui gravar na pasta escolhida. " +
+                    "Confira a pasta em Configurações → Armazenamento."
+            )
+        }
+        return fd
     }
 
     override fun resume(id: String) {
         val snap = engine.getDownload(id)
-        val fd = targets.openFd(snap?.outputUri)
+        val fd = requiredFd(snap)
         try {
             engine.resumeDownload(id, fd)
         } finally {
@@ -170,7 +195,7 @@ class EngineRepository(
 
     override fun retry(id: String) {
         val snap = engine.getDownload(id)
-        val fd = targets.openFd(snap?.outputUri)
+        val fd = requiredFd(snap)
         try {
             engine.retryDownload(id, fd)
         } finally {
@@ -179,6 +204,7 @@ class EngineRepository(
     }
 
     override fun cancel(id: String) {
+        onManualPauseOrCancel(id)
         engine.cancelDownload(id)
     }
 
@@ -196,16 +222,24 @@ class EngineRepository(
         // Some da lista imediatamente, antes mesmo de limpar o arquivo.
         onDeleted(id)
         if (deleteFile) {
-            targets.deleteOutput(
+            val removed = targets.deleteOutput(
                 snap?.outputUri ?: knownOutputUri,
                 snap?.outputPath ?: knownOutputPath
             )
+            if (!removed) {
+                // Item já saiu do motor/lista; o arquivo ficou.
+                // Dizer isso em vez de sucesso mentiroso.
+                throw IllegalStateException(
+                    "O download foi excluído, mas o arquivo não pôde " +
+                        "ser apagado. Apague-o manualmente na pasta."
+                )
+            }
         }
     }
 
     override fun updateUrl(id: String, newUrl: String) {
         val snap = engine.getDownload(id)
-        val fd = targets.openFd(snap?.outputUri)
+        val fd = requiredFd(snap)
         try {
             engine.updateUrl(id, newUrl, fd)
         } finally {

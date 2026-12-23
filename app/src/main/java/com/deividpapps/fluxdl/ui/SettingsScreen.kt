@@ -82,6 +82,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.isValidProxy
 import com.deividpapps.fluxdl.data.maskProxyForDisplay
 import com.deividpapps.fluxdl.data.readableFolderName
 import kotlinx.coroutines.Dispatchers
@@ -627,21 +628,37 @@ private fun ConnectionsSettings(
 ) {
     val settings = state.settings
     var proxyText by remember(settings.proxy) { mutableStateOf(settings.proxy) }
+    var proxyError by remember { mutableStateOf(false) }
     val savedMsg = stringResource(R.string.settings_saved)
     SettingsPage {
         SectionCard(title = stringResource(R.string.proxy)) {
             OutlinedTextField(
                 value = proxyText,
-                onValueChange = { proxyText = it },
+                onValueChange = {
+                    proxyText = it
+                    proxyError = false
+                },
                 label = { Text(stringResource(R.string.proxy)) },
                 placeholder = { Text(stringResource(R.string.proxy_hint)) },
                 singleLine = true,
+                isError = proxyError,
+                supportingText = if (proxyError) {
+                    { Text(stringResource(R.string.proxy_invalid)) }
+                } else {
+                    null
+                },
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = {
+                    // "Salvo" com proxy inválido só falhava no próximo
+                    // download, longe daqui: validar antes de gravar.
+                    if (!isValidProxy(proxyText)) {
+                        proxyError = true
+                        return@Button
+                    }
                     vm.updateSettings { it.copy(proxy = proxyText.trim()) }
                     onFeedback(savedMsg)
                 },
@@ -712,10 +729,17 @@ private fun StorageSettings(
             }
         }
         SectionCard(title = stringResource(R.string.clear_completed)) {
+            // Destrutivo de verdade (apaga os ARQUIVOS concluídos):
+            // nunca em um toque só, e nomeando quantos são.
+            var showClearCompletedConfirm by rememberSaveable { mutableStateOf(false) }
+            val completedCount = state.downloads.count { it.isFinished }
+            val emptyMsg = stringResource(R.string.clear_completed_empty)
             OutlinedButton(
                 onClick = {
-                    vm.clearCompleted { summary ->
-                        if (summary != null) onFeedback(summary)
+                    if (completedCount == 0) {
+                        onFeedback(emptyMsg)
+                    } else {
+                        showClearCompletedConfirm = true
                     }
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
@@ -723,6 +747,48 @@ private fun StorageSettings(
                 Icon(Icons.Filled.Delete, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
                 Text(stringResource(R.string.clear_completed))
+            }
+            if (showClearCompletedConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showClearCompletedConfirm = false },
+                    title = {
+                        Text(stringResource(R.string.clear_completed_title))
+                    },
+                    text = {
+                        Text(
+                            stringResource(
+                                R.string.clear_completed_message,
+                                completedCount
+                            )
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showClearCompletedConfirm = false
+                                vm.clearCompleted { summary ->
+                                    if (summary != null) onFeedback(summary)
+                                }
+                            },
+                            colors = androidx.compose.material3.ButtonDefaults
+                                .buttonColors(
+                                    containerColor =
+                                        MaterialTheme.colorScheme.error,
+                                    contentColor =
+                                        MaterialTheme.colorScheme.onError
+                                )
+                        ) {
+                            Text(stringResource(R.string.delete))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { showClearCompletedConfirm = false }
+                        ) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    }
+                )
             }
         }
     }

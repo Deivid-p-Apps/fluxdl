@@ -80,6 +80,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.OutputTargets
+import com.deividpapps.fluxdl.data.outputUriUnderTree
 import com.deividpapps.fluxdl.data.SettingsStore
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.service.DownloadRuntime
@@ -198,6 +199,9 @@ fun FluxAppRoute(
         }
 
         // Pasta SAF opcional (Configurações -> Armazenamento).
+        val folderAccessFailed = stringResource(R.string.folder_access_failed)
+        val openFileFailed = stringResource(R.string.open_file_failed)
+        val noAppForFile = stringResource(R.string.no_app_for_file)
         val folderLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.OpenDocumentTree()
         ) { uri: Uri? ->
@@ -208,23 +212,43 @@ fun FluxAppRoute(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                 } catch (_: Exception) {
-                    feedback(
-                        "Não foi possível guardar o acesso a essa pasta. " +
-                            "Escolha a pasta de novo em Configurações."
-                    )
+                    feedback(folderAccessFailed)
                     return@rememberLauncherForActivityResult
                 }
+                val previous = state.settings.safTreeUri
                 vm.updateSettings { it.copy(safTreeUri = uri.toString()) }
+                // Solta a permissão persistível da pasta anterior SÓ
+                // se nenhum download (vivo ou concluído) ainda aponta
+                // para dentro dela: o outputUri dos existentes é filho
+                // da árvore antiga e liberar o grant quebrava
+                // retomar/apagar/abrir esses arquivos. Grant a mais é
+                // barato (teto é alto); arquivo inacessível não é.
+                // Lista ainda carregando também não libera: "vazia"
+                // ali é "não sei", não "ninguém usa".
+                val previousStillUsed = state.loading ||
+                    state.downloads.any {
+                        outputUriUnderTree(it.outputUri, previous)
+                    }
+                if (!previous.isNullOrBlank() &&
+                    previous != uri.toString() &&
+                    !previousStillUsed
+                ) {
+                    runCatching {
+                        context.contentResolver
+                            .releasePersistableUriPermission(
+                                Uri.parse(previous),
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            )
+                    }
+                }
             }
         }
 
         fun openDownloadFile(download: UiDownload) {
             val uri = targets.openableUri(download.outputUri, download.outputPath)
             if (uri == null) {
-                feedback(
-                    "Não foi possível abrir o arquivo. " +
-                        "Ele pode ter sido movido ou apagado."
-                )
+                feedback(openFileFailed)
                 return
             }
             val ext = download.fileName.substringAfterLast('.', "").lowercase()
@@ -236,9 +260,7 @@ fun FluxAppRoute(
             try {
                 context.startActivity(Intent.createChooser(intent, download.fileName))
             } catch (_: Exception) {
-                feedback(
-                    "Nenhum app neste aparelho abre esse tipo de arquivo."
-                )
+                feedback(noAppForFile)
             }
         }
 

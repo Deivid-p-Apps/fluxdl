@@ -103,7 +103,6 @@
     <string name="empty_filtered_desc">Nenhum item combina com o filtro/busca atual.</string>
     <string name="clear_filters">Limpar filtros</string>
 
-    <string name="selected_count">%1$d selecionado(s)</string>
     <string name="selection_pause">Pausar sel.</string>
 
     <string name="appearance">Aparência</string>
@@ -269,8 +268,26 @@
     <string name="browser_pending_limit">Muitas pendências nesta guia. Resolva ou feche uma para continuar.</string>
     <string name="settings_history_count_one">1 página visitada</string>
     <string name="settings_history_count_many">%1$d páginas visitadas</string>
+    <string name="clear_completed_title">Limpar concluídos?</string>
+    <string name="clear_completed_message">%1$d download(s) concluído(s) e os arquivos deles serão apagados. Isso não pode ser desfeito.</string>
+    <string name="clear_completed_empty">Nenhum download concluído para limpar.</string>
+    <string name="proxy_invalid">Proxy inválido. Use http://host:porta (ou socks5://host:porta), ou deixe vazio para conexão direta.</string>
+    <string name="sha256_invalid">SHA-256 inválido: informe os 64 caracteres hexadecimais ou deixe vazio.</string>
+    <string name="masked_link">Esse link está mascarado (***). Cole o link completo.</string>
+    <string name="folder_access_failed">Não foi possível guardar o acesso a essa pasta. Escolha a pasta de novo em Configurações.</string>
+    <string name="open_file_failed">Não foi possível abrir o arquivo. Ele pode ter sido movido ou apagado.</string>
+    <string name="no_app_for_file">Nenhum app neste aparelho abre esse tipo de arquivo.</string>
+    <string name="paste_no_link">Nenhum link http:// ou https:// na área de transferência.</string>
+    <string name="header_invalid_generic">Cabeçalho inválido. Use o formato Nome: valor, um por linha.</string>
+    <plurals name="selected_count_plural">
+        <item quantity="one">%1$d selecionado</item>
+        <item quantity="other">%1$d selecionados</item>
+    </plurals>
+    <plurals name="delete_selected_plural">
+        <item quantity="one">%1$d download será excluído.</item>
+        <item quantity="other">%1$d downloads serão excluídos.</item>
+    </plurals>
     <string name="delete_selected_title">Excluir selecionados</string>
-    <string name="delete_selected_message">%1$d download(s) serão excluídos.</string>
     <string name="selected_item">Selecionado</string>
     <string name="not_selected_item">Não selecionado</string>
     <string name="expanded">Expandido</string>

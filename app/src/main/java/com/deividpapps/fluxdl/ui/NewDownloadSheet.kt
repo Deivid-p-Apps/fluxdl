@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.text.KeyboardOptions
@@ -80,7 +81,9 @@ import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.invalidHeaderLine
+import com.deividpapps.fluxdl.data.extractHttpUrl
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.isValidSha256
 import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
 import com.deividpapps.fluxdl.data.mergeProbeJarCookies
 import com.deividpapps.fluxdl.data.parseHeadersText
@@ -184,6 +187,9 @@ fun NewDownloadSheet(
     val probeUnconfirmedUnknownMimeFmt =
         stringResource(R.string.probe_unconfirmed_unknown_mime)
     val invalidUrlMsg = stringResource(R.string.invalid_url)
+    val shaInvalidMsg = stringResource(R.string.sha256_invalid)
+    val pasteNoLinkMsg = stringResource(R.string.paste_no_link)
+    val headerInvalidMsg = stringResource(R.string.header_invalid_generic)
     val probeFailedFmt = stringResource(R.string.probe_failed_can_add)
     val fetchingRealNameMsg = stringResource(R.string.fetching_real_name)
     val probeChangedMsg = stringResource(R.string.probe_url_changed)
@@ -454,8 +460,14 @@ fun NewDownloadSheet(
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val clip: ClipData? = cm?.primaryClip
             val text = clip?.getItemAt(0)?.coerceToText(context)?.toString()
-            if (!text.isNullOrBlank()) {
-                url = text.trim()
+            // Texto compartilhado ("baixa isso: https://...") colava o
+            // texto inteiro como URL inválida; sem link, o toque era
+            // silencioso. Extrair o link e avisar quando não há.
+            val extracted = extractHttpUrl(text)
+            if (extracted == null) {
+                reportError(pasteNoLinkMsg)
+            } else {
+                url = extracted
                 onUrlChanged(url)
                 fileName = fileNameFromUrl(url)
                 nameEdited = false
@@ -466,12 +478,23 @@ fun NewDownloadSheet(
                 probeInfo = null
             }
         } catch (_: Exception) {
+            reportError(pasteNoLinkMsg)
         }
     }
 
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Fechar no meio do "adicionar" cancelava a coroutine com o
+    // download talvez já criado e nenhum feedback: durante o add, o
+    // sheet não fecha (nem por swipe, nem por toque fora).
+    val addingNow by rememberUpdatedState(adding)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target ->
+            !addingNow ||
+                target != androidx.compose.material3.SheetValue.Hidden
+        }
+    )
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!adding) onDismiss() },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
@@ -758,6 +781,12 @@ fun NewDownloadSheet(
                     onValueChange = { sha = it },
                     label = { Text(stringResource(R.string.optional_sha256)) },
                     singleLine = true,
+                    isError = !isValidSha256(sha),
+                    supportingText = if (!isValidSha256(sha)) {
+                        { Text(shaInvalidMsg) }
+                    } else {
+                        null
+                    },
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -782,6 +811,7 @@ fun NewDownloadSheet(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TextButton(
                     onClick = onDismiss,
+                    enabled = !adding,
                     modifier = Modifier.weight(1f).heightIn(min = 52.dp)
                 ) {
                     Text(stringResource(R.string.cancel))
@@ -794,6 +824,10 @@ fun NewDownloadSheet(
                             reportError(invalidUrlMsg)
                             return@Button
                         }
+                        if (!isValidSha256(sha)) {
+                            reportError(shaInvalidMsg)
+                            return@Button
+                        }
                         val badHeader = invalidHeaderLine(headersText)
                         if (badHeader != null) {
                             reportError(
@@ -804,8 +838,7 @@ fun NewDownloadSheet(
                                 ) {
                                     invalidHeaderFmt.format(badHeader)
                                 } else {
-                                    "Cabeçalho inválido. Use o formato " +
-                                        "Nome: valor, um por linha."
+                                    headerInvalidMsg
                                 }
                             )
                             return@Button
@@ -844,7 +877,7 @@ fun NewDownloadSheet(
                                 connections = connections.toInt().coerceIn(1, 32),
                                 priority = priority,
                                 perItemSpeedBps = 0L,
-                                expectedSha256 = sha.ifBlank { null },
+                                expectedSha256 = sha.trim().ifBlank { null },
                                 headers = parseHeadersText(headersText),
                                 scheduledAtMs = scheduledAt,
                                 proxy = null
