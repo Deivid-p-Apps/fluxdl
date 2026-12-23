@@ -47,6 +47,15 @@ jobs:
             rust/fluxdl_core/target
           key: cargo-${{ hashFiles('rust/fluxdl_core/Cargo.lock') }}
 
+      - name: Diagnostico grafo librqbit (temporario)
+        working-directory: rust/fluxdl_core
+        run: |
+          { cargo tree -d 2>&1 | grep -i rqbit
+            cargo tree -e features -i librqbit-core 2>&1 | head -n 80
+            cargo tree --depth 1 2>&1 | grep -i rqbit
+          } | while IFS= read -r linha; do echo "::error::DIAG ${linha//%/%25}"; done
+          exit 1
+
       - name: Testes do motor Rust (servidor HTTP local)
         working-directory: rust/fluxdl_core
         run: |
