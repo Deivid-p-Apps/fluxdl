@@ -350,8 +350,6 @@ fun BrowserScreen(
             }
         )
     }
-    return lines.joinToString("\n")
-}
     var addressField by rememberSaveable(stateSaver = addressSaver) {
         mutableStateOf(
             TextFieldValue(formatAddressForDisplay(activeTab.url))
@@ -3004,3 +3002,5 @@ private fun destinationWarningsText(summary: BrowserDestinationSummary): String 
             }
         )
     }
+    return lines.joinToString("\n")
+}
