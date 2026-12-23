@@ -290,7 +290,7 @@ impl TorrentEngine {
                     found
                 });
                 if let Some(handle) = existing {
-                    let snap = snapshot_of(&handle);
+                    let snap = snapshot_of(&handle, &self.output_dir);
                     if snap.files.is_empty() {
                         // Metadados ainda não carregados: prévia normal
                         // resolve em vez de mostrar lista vazia morta.
@@ -336,7 +336,7 @@ impl TorrentEngine {
                     .info
                     .name
                     .as_ref()
-                    .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "Torrent sem nome".to_string());
                 Ok(TorrentPreview {
@@ -352,7 +352,7 @@ impl TorrentEngine {
                 // Defensivo: na 8.0.0 list_only retorna antes desta
                 // checagem; se uma versão futura mudar, a prévia vira
                 // a fotografia atual em vez de erro.
-                let snap = snapshot_of(&handle);
+                let snap = snapshot_of(&handle, &self.output_dir);
                 Ok(TorrentPreview {
                     name: snap.name,
                     info_hash: snap.info_hash,
@@ -434,7 +434,7 @@ impl TorrentEngine {
             }
             AddTorrentResponse::ListOnly(_) => return Err(humanize("add listou")),
         };
-        Ok(snapshot_of(&handle))
+        Ok(snapshot_of(&handle, &self.output_dir))
     }
 
     /// Fotografias de todos os torrents. Também aplica a política de
@@ -449,10 +449,10 @@ impl TorrentEngine {
         for handle in &handles {
             // Polling em background não constrói nem transporta a
             // lista de arquivos de todos os torrents a cada segundo.
-            let mut snap = snapshot_of_files(handle, include_files);
+            let mut snap = snapshot_of_files(handle, include_files, &self.output_dir);
             if !seed_enabled && snap.status == "SEEDING" {
                 let _ = self.runtime.block_on(session.pause(handle));
-                snap = snapshot_of_files(handle, include_files);
+                snap = snapshot_of_files(handle, include_files, &self.output_dir);
             }
             out.push(snap);
         }
@@ -691,11 +691,15 @@ fn files_of_info(
         .collect()
 }
 
-fn snapshot_of(handle: &Arc<ManagedTorrent>) -> TorrentSnapshot {
-    snapshot_of_files(handle, true)
+fn snapshot_of(handle: &Arc<ManagedTorrent>, output_dir: &std::path::Path) -> TorrentSnapshot {
+    snapshot_of_files(handle, true, output_dir)
 }
 
-fn snapshot_of_files(handle: &Arc<ManagedTorrent>, include_files: bool) -> TorrentSnapshot {
+fn snapshot_of_files(
+    handle: &Arc<ManagedTorrent>,
+    include_files: bool,
+    output_dir: &std::path::Path,
+) -> TorrentSnapshot {
     let stats = handle.stats();
     let (download_bps, upload_bps, peers_live, peers_connecting, peers_seen) =
         match &stats.live {
@@ -763,12 +767,9 @@ fn snapshot_of_files(handle: &Arc<ManagedTorrent>, include_files: bool) -> Torre
                 TorrentError::Invalid { msg } | TorrentError::Failed { msg } => msg,
             }
         }),
-        output_folder: handle
-            .shared()
-            .options
-            .output_folder
-            .to_string_lossy()
-            .into_owned(),
+        // Sem override por torrent neste ciclo: a pasta é a da
+        // sessão (options do ManagedTorrentShared é privado na lib).
+        output_folder: output_dir.to_string_lossy().into_owned(),
         files,
     }
 }
