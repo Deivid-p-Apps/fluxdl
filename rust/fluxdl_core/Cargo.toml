@@ -38,6 +38,16 @@ librqbit = { version = "=8.0.0", default-features = false, features = ["rust-tls
 # defaults (com defaults ligaria sha1-crypto-hash/OpenSSL contra o
 # sha1-crypto-hash do rust-tls).
 librqbit-core = { version = "=4.1.0", default-features = false, features = ["sha1-ring"] }
+# Pins dos crates companheiros nas versoes contemporaneas ao librqbit
+# 8.0.0: sem eles o resolver pega minors novos (dht 5.3.1, peer 4.3.0)
+# que puxam librqbit-core 5.0.0 sem feature sha1 — duas copias do core
+# no grafo e o assert exactly_one do core quebra o build (provado via
+# cargo tree no run 110). Dependencias diretas so para forcar a
+# unificacao; remover ao atualizar o librqbit.
+librqbit-dht = { version = "=5.2.0", default-features = false, features = ["sha1-ring"] }
+librqbit-peer-protocol = { version = "=4.2.0", default-features = false, features = ["sha1-ring"] }
+librqbit-tracker-comms = { version = "=2.1.0", default-features = false, features = ["sha1-ring"] }
+librqbit-bencode = { version = "=3.0.1", default-features = false, features = ["sha1-ring"] }
 
 [dev-dependencies]
 sha2 = "0.11"
