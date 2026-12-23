@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,7 +36,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
@@ -48,6 +48,25 @@ import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.formatAddressForDisplay
 
 /** Chrome do navegador: item da barra inferior, erro, histórico e sugestões. */
+
+/**
+ * Item da barra inferior flutuante do navegador (cartão em
+ * BrowserScreen, anatomia do SectionCard: surfaceContainerHigh +
+ * borda outlineVariant + raio large).
+ *
+ * Hierarquia sem cor fora do Theme.kt: Downloads é o destino
+ * principal do app e ganha pill primaryContainer (mesmo par do
+ * IconTile/ação primária do card); os demais são ícone onSurface +
+ * rótulo onSurfaceVariant; desabilitado é onSurfaceVariant a 38%
+ * (padrão M3) e não clica nem finge clique. [emphasized] é só
+ * visual — não é estado "selecionado" pro TalkBack, porque
+ * Downloads sai do navegador em vez de ser a aba atual.
+ *
+ * 320dp: barra com margem 8+8, borda 1+1 e padding interno 4+4
+ * deixa 294dp pros 6 itens = 49dp cada (alvo >= 48dp) e altura
+ * mínima de 62dp. Fonte grande: rótulo quebra em até 2 linhas e a
+ * barra cresce, sem elipsar a ação.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BottomNavItem(
@@ -55,7 +74,7 @@ internal fun BottomNavItem(
     label: String,
     accessibilityLabel: String = label,
     enabled: Boolean,
-    selected: Boolean,
+    emphasized: Boolean = false,
     modifier: Modifier = Modifier,
     badgeCount: Int = 0,
     // Ponto de alerta (pendência em guia de fundo): substitui o contador
@@ -63,65 +82,86 @@ internal fun BottomNavItem(
     alertDot: Boolean = false,
     onClick: () -> Unit
 ) {
-    val color = when {
-        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
-        selected -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    val scheme = MaterialTheme.colorScheme
+    val iconColor = when {
+        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.38f)
+        emphasized -> scheme.onPrimaryContainer
+        else -> scheme.onSurface
+    }
+    val labelColor = when {
+        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.38f)
+        emphasized -> scheme.onSurface
+        else -> scheme.onSurfaceVariant
     }
     Column(
         modifier = modifier
-            .clip(MaterialTheme.shapes.small)
+            .clip(MaterialTheme.shapes.medium)
             .semantics(mergeDescendants = true) {
                 // O contador do badge entra pelo accessibilityLabel de
                 // quem chama (plural e significado corretos), nunca como
                 // número solto depois do rótulo.
                 contentDescription = accessibilityLabel
-                if (selected) this.selected = true
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .heightIn(min = 56.dp)
-            .padding(vertical = 6.dp),
+            .heightIn(min = 62.dp)
+            .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        verticalArrangement = Arrangement.Top
     ) {
-        // Indicador pill do item selecionado, como na NavigationBar do M3.
+        // Pill do ícone: preenchida só no destino principal, como o
+        // indicador do NavigationBar M3 — sem fingir seleção nos outros.
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 // background com shape em vez de clip: o badge do
                 // BadgedBox transborda a pill e não pode ser cortado.
                 .background(
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primaryContainer
+                    color = if (emphasized && enabled) {
+                        scheme.primaryContainer
                     } else {
                         androidx.compose.ui.graphics.Color.Transparent
                     },
                     shape = androidx.compose.foundation.shape.RoundedCornerShape(50)
                 )
-                .padding(horizontal = 16.dp, vertical = 5.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
             BadgedBox(
                 badge = {
                     when {
-                        alertDot -> Badge()
-                        badgeCount > 0 -> Badge {
+                        // Alerta em error (pede decisão); contador em
+                        // primary (informação), não o vermelho padrão
+                        // do Badge pra tudo. Cor nunca é o único sinal:
+                        // ponto x número e o rótulo TalkBack diferem.
+                        // Offset pra dentro: em 320dp o badge não é
+                        // cortado pelo clip do item.
+                        alertDot -> Badge(
+                            containerColor = scheme.error,
+                            contentColor = scheme.onError,
+                            modifier = Modifier.offset(x = (-4).dp, y = 2.dp)
+                        )
+                        badgeCount > 0 -> Badge(
+                            containerColor = scheme.primary,
+                            contentColor = scheme.onPrimary,
+                            modifier = Modifier.offset(x = (-4).dp, y = 2.dp)
+                        ) {
                             Text(if (badgeCount > 99) "99+" else badgeCount.toString())
                         }
                     }
                 }
             ) {
                 Icon(
-                    icon, contentDescription = null, tint = color,
-                    modifier = Modifier.size(22.dp)
+                    icon, contentDescription = null, tint = iconColor,
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(3.dp))
         // Fonte grande: rótulo quebra em 2 linhas em vez de elipsar.
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = color,
+            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            color = labelColor,
             maxLines = 2,
             textAlign = TextAlign.Center,
             overflow = TextOverflow.Ellipsis,

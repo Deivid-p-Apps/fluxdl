@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -941,14 +943,21 @@ fun BrowserScreen(
     )
     val hostView = LocalView.current
     DisposableEffect(chromeAutofillOff, hostView) {
-        hostView.importantForAutofill = if (chromeAutofillOff) {
-            View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        } else {
-            View.IMPORTANT_FOR_AUTOFILL_AUTO
+        // importantForAutofill só existe da API 26 (minSdk 24): abaixo
+        // disso não há autofill do sistema pra desligar — no-op honesto,
+        // mesmo guard da WebView em BrowserWebView.kt.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            hostView.importantForAutofill = if (chromeAutofillOff) {
+                View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            } else {
+                View.IMPORTANT_FOR_AUTOFILL_AUTO
+            }
         }
         onDispose {
-            hostView.importantForAutofill =
-                View.IMPORTANT_FOR_AUTOFILL_AUTO
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                hostView.importantForAutofill =
+                    View.IMPORTANT_FOR_AUTOFILL_AUTO
+            }
         }
     }
 
@@ -3438,28 +3447,47 @@ fun BrowserScreen(
             }
         }
 
-        // Barra inferior estilo Chrome: Downloads (Home do app, guias
-        // preservadas), voltar/avançar da guia, nova guia, guias com
-        // contador e menu.
-        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
+        // Barra inferior flutuante, mesma anatomia dos cartões do app
+        // (SectionCard): surfaceContainerHigh, borda outlineVariant
+        // 1dp, raio large e sombra — em vez da faixa chapada colada
+        // no fundo. Margem lateral de 8dp (não 12/16) é o que mantém
+        // os 6 itens com >= 48dp em tela de 320dp: 320-16-2-8=294,
+        // 49dp por item. Downloads (Home do app, guias preservadas)
+        // é o destino principal e vai enfatizado; voltar/avançar da
+        // guia, nova guia, guias com contador e menu completam.
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                1.dp, MaterialTheme.colorScheme.outlineVariant
+            ),
+            shadowElevation = 6.dp,
+            modifier = Modifier.padding(
+                start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp
+            )
+        ) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth()
+                    // Altura da linha = item mais alto (rótulo em 2
+                    // linhas com fonte grande); todos esticam igual e
+                    // os ícones ficam alinhados no topo.
+                    .height(IntrinsicSize.Max)
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 BottomNavItem(
                     icon = Icons.Filled.Download,
                     label = stringResource(R.string.browser_app_home),
                     enabled = true,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
+                    emphasized = true,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = { exitToAppHome() }
                 )
                 BottomNavItem(
                     icon = Icons.Filled.ArrowBack,
                     label = stringResource(R.string.browser_back),
                     enabled = true,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = { handleBack() }
                 )
                 BottomNavItem(
@@ -3467,8 +3495,7 @@ fun BrowserScreen(
                     label = stringResource(R.string.browser_forward),
                     enabled = (showHome && activeTab.homeReturnsToPage && hasPage) ||
                         activeTab.canGoForward,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = {
                         if (showHome && activeTab.homeReturnsToPage && hasPage) {
                             updateActive {
@@ -3487,8 +3514,7 @@ fun BrowserScreen(
                     icon = Icons.Filled.Add,
                     label = stringResource(R.string.browser_new_tab),
                     enabled = true,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = { newTab() }
                 )
                 // Pendência em guia de FUNDO: ponto de alerta nas Guias
@@ -3511,10 +3537,9 @@ fun BrowserScreen(
                         )
                     },
                     enabled = true,
-                    selected = false,
                     badgeCount = tabsState.tabs.size,
                     alertDot = backgroundPendingCount > 0,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = {
                         captureThumbnail(activeTab.id, force = true)
                         showTabs = true
@@ -3525,8 +3550,7 @@ fun BrowserScreen(
                     label = stringResource(R.string.browser_menu_short),
                     accessibilityLabel = stringResource(R.string.browser_menu),
                     enabled = true,
-                    selected = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = { showMenu = true }
                 )
             }
@@ -4341,11 +4365,21 @@ fun BrowserScreen(
                         // LocalView aqui é a janela do diálogo.
                         val dialogView = LocalView.current
                         DisposableEffect(dialogView) {
-                            dialogView.importantForAutofill =
-                                View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-                            onDispose {
+                            // API 26+ apenas (minSdk 24): sem autofill
+                            // do sistema abaixo disso, nada a desligar.
+                            if (Build.VERSION.SDK_INT >=
+                                Build.VERSION_CODES.O
+                            ) {
                                 dialogView.importantForAutofill =
-                                    View.IMPORTANT_FOR_AUTOFILL_AUTO
+                                    View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                            }
+                            onDispose {
+                                if (Build.VERSION.SDK_INT >=
+                                    Build.VERSION_CODES.O
+                                ) {
+                                    dialogView.importantForAutofill =
+                                        View.IMPORTANT_FOR_AUTOFILL_AUTO
+                                }
                             }
                         }
                         Text(

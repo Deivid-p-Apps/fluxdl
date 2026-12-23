@@ -94,6 +94,15 @@ Torrent quando torrent), percentual à direita. Selecionado =
 `primaryContainer` + borda `primary` 2dp; normal =
 `surfaceContainerHigh` + borda `outlineVariant` 1dp.
 
+Barra inferior do navegador: cartão flutuante com a anatomia do
+`SectionCard` (`surfaceContainerHigh`, borda `outlineVariant` 1dp,
+raio `large`, sombra 6dp, margem lateral 8dp pra manter 6 itens
+>= 48dp em 320dp). Downloads é o destino principal (pill
+`primaryContainer`/`onPrimaryContainer`, rótulo SemiBold); demais
+ícone `onSurface` + rótulo `onSurfaceVariant`; desabilitado
+`onSurfaceVariant` a 38%. Badge de guias em `primary`/`onPrimary`
+(contador) e ponto de pendência em `error`/`onError`.
+
 Estados vazios/carregando/erro são únicos e honestos: vazio com
 ação principal, loading sem esconder item já conhecido, erro em
 banner humano — nunca spinner eterno nem 0% mentiroso (total

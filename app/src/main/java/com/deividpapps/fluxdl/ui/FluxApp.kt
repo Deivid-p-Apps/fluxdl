@@ -93,6 +93,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.CapturedLink
+import com.deividpapps.fluxdl.data.drawerEdgeGestureEnabled
+import com.deividpapps.fluxdl.data.hiddenBrowserBlockerConsumes
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.FeedbackActionOutcome
 import com.deividpapps.fluxdl.data.exportLinksText
@@ -716,7 +718,10 @@ fun FluxAppRoute(
             // rolagem da página e com o gesto de voltar do Android,
             // arrastando o drawer pela metade sobre o site (vídeo do
             // Deivid, 22/12/2026). Aberto, continua fechável por gesto.
-            gesturesEnabled = screen == Screen.Home || drawerState.isOpen,
+            gesturesEnabled = drawerEdgeGestureEnabled(
+                onHome = screen == Screen.Home,
+                drawerOpen = drawerState.isOpen
+            ),
             drawerContent = {
                 ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
                     // Derivados prontos do ViewModel (Default): o tick
@@ -964,8 +969,8 @@ fun FluxAppRoute(
                 }
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
+                    val browserVisible = screen is Screen.Browser
                     if (browserOpened) {
-                        val browserVisible = screen is Screen.Browser
                         Box(
                             Modifier.fillMaxSize()
                                 .zIndex(if (browserVisible) 1f else 0f)
@@ -974,17 +979,15 @@ fun FluxAppRoute(
                                     if (browserVisible) {
                                         Modifier
                                     } else {
-                                        // Oculto: sem toque nem acessibilidade.
+                                        // Oculto: sem acessibilidade. O
+                                        // toque é barrado pela camada
+                                        // irmã abaixo, não aqui: pai
+                                        // consome no passe Main DEPOIS
+                                        // dos filhos (botão invisível
+                                        // clicaria antes) e consumir
+                                        // movimento matava o arrasto
+                                        // do drawer (bug 23/12/2026).
                                         Modifier.clearAndSetSemantics { }
-                                            .pointerInput(Unit) {
-                                                awaitPointerEventScope {
-                                                    while (true) {
-                                                        awaitPointerEvent()
-                                                            .changes
-                                                            .forEach { it.consume() }
-                                                    }
-                                                }
-                                            }
                                     }
                                 )
                         ) {
@@ -998,33 +1001,73 @@ fun FluxAppRoute(
                                 visible = browserVisible
                             )
                         }
+                        if (!browserVisible) {
+                            // Bloqueador entre o navegador oculto
+                            // (z 0) e o conteúdo da tela (z 1): no
+                            // passe Main ele recebe depois do
+                            // conteúdo e antes do navegador, então
+                            // consome só down/up que cairiam em
+                            // botão/link invisível, sem tocar nos
+                            // toques da Home. Movimento fica livre
+                            // pro drawer reivindicar o arrasto da
+                            // borda (DrawerGesturePolicy).
+                            Box(
+                                Modifier.fillMaxSize()
+                                    .zIndex(0.5f)
+                                    .pointerInput(Unit) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                awaitPointerEvent()
+                                                    .changes
+                                                    .forEach { change ->
+                                                        if (
+                                                            hiddenBrowserBlockerConsumes(
+                                                                previousPressed =
+                                                                    change.previousPressed,
+                                                                pressed =
+                                                                    change.pressed
+                                                            )
+                                                        ) {
+                                                            change.consume()
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                            )
+                        }
                     }
-                    when (val current = screen) {
-                        is Screen.Home -> HomeScreen(
-                            state = state,
-                            vm = vm,
-                            onOpenDetails = openDetails,
-                            onNewDownload = openNew,
-                            onOpenFile = openFile,
-                            listState = homeListState
-                        )
-                        is Screen.Browser -> Unit
-                        is Screen.Settings -> SettingsScreen(
-                            state = state,
-                            vm = vm,
-                            category = settingsCategory,
-                            onOpenCategory = openCategory,
-                            onChooseFolder = { folderLauncher.launch(null) },
-                            onFeedback = feedback
-                        )
-                        is Screen.Details -> DetailsScreen(
-                            state = state,
-                            vm = vm,
-                            itemKey = current.id,
-                            onOpenFile = openFile,
-                            onBack = goHome,
-                            onFeedback = feedback
-                        )
+                    Box(
+                        Modifier.fillMaxSize()
+                            .zIndex(if (browserVisible) 0f else 1f)
+                    ) {
+                        when (val current = screen) {
+                            is Screen.Home -> HomeScreen(
+                                state = state,
+                                vm = vm,
+                                onOpenDetails = openDetails,
+                                onNewDownload = openNew,
+                                onOpenFile = openFile,
+                                listState = homeListState
+                            )
+                            is Screen.Browser -> Unit
+                            is Screen.Settings -> SettingsScreen(
+                                state = state,
+                                vm = vm,
+                                category = settingsCategory,
+                                onOpenCategory = openCategory,
+                                onChooseFolder = { folderLauncher.launch(null) },
+                                onFeedback = feedback
+                            )
+                            is Screen.Details -> DetailsScreen(
+                                state = state,
+                                vm = vm,
+                                itemKey = current.id,
+                                onOpenFile = openFile,
+                                onBack = goHome,
+                                onFeedback = feedback
+                            )
+                        }
                     }
                 }
             }
