@@ -53,7 +53,9 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -92,7 +94,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.CapturedLink
 import com.deividpapps.fluxdl.data.DownloadCategory
+import com.deividpapps.fluxdl.data.FeedbackActionOutcome
 import com.deividpapps.fluxdl.data.exportLinksText
+import com.deividpapps.fluxdl.data.feedbackActionInsertIndex
+import com.deividpapps.fluxdl.data.feedbackActionOutcome
 import com.deividpapps.fluxdl.data.isExistingIn
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.outputUriUnderTree
@@ -107,6 +112,7 @@ import com.deividpapps.fluxdl.data.torrentPollNeedsFiles
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.service.DownloadRuntime
 import com.deividpapps.fluxdl.service.TorrentRuntime
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -140,6 +146,176 @@ private val ScreenSaver = Saver<Screen, String>(
         }
     }
 )
+
+/**
+ * Fila própria de Snackbar (a do SnackbarHostState apresentava o
+ * que estivesse na fila, mesmo expirado). Regras:
+ * - aviso comum espera a vez (dedupe de idêntico em voo);
+ * - ação com prazo (desfazer) fura a fila de avisos comuns, mas
+ *   NUNCA fura urgente já enfileirado (entra depois dos urgentes)
+ *   e NUNCA é apresentada vencida: na hora de mostrar, prazo
+ *   passado descarta e avisa onResult(false); apresentada, o
+ *   timer dispensa exatamente no vencimento (toque tardio não
+ *   restaura);
+ * - ação nova substitui ação em fila/na tela (vale a mais recente);
+ * - aviso urgente (teto de guias) não atrasa atrás de desfazer:
+ *   fura a fila e dispensa o desfazer da tela, mas NÃO o mata em
+ *   silêncio — o desfazer volta pra fila depois dos urgentes e é
+ *   reapresentado com o prazo original (sem renovar) se ainda
+ *   estiver na janela; onResult só é entregue no fim de verdade.
+ * Regra de ordem/destino é pura em FeedbackQueuePolicy (testada).
+ * Duração é timer próprio com Indefinite: Long do Material não
+ * casa com o prazo real do desfazer quando ele esperou na fila.
+ */
+private class FeedbackQueue(
+    private val scope: CoroutineScope,
+    private val host: SnackbarHostState
+) {
+    private data class Entry(
+        val message: String,
+        val actionLabel: String? = null,
+        val expiresAtMs: Long? = null,
+        val urgent: Boolean = false,
+        val onResult: ((Boolean) -> Unit)? = null
+    ) {
+        /** Urgente furou a vez: ao sair da tela, volta pra fila. */
+        var preemptedByUrgent: Boolean = false
+
+        /** Ação mais nova tomou o lugar: não volta, entrega false. */
+        var superseded: Boolean = false
+    }
+
+    private val queue = ArrayDeque<Entry>()
+    private var current: Entry? = null
+
+    fun enqueuePlain(message: String, urgent: Boolean = false) {
+        val duplicate = (current?.actionLabel == null &&
+            current?.message == message) ||
+            queue.any { it.actionLabel == null && it.message == message }
+        if (duplicate) return
+        val entry = Entry(message = message, urgent = urgent)
+        if (urgent) {
+            queue.addFirst(entry)
+            val showing = current
+            if (showing?.actionLabel != null) {
+                // Dispensa pra mostrar o urgente já, mas marca a
+                // ação pra voltar pra fila e ser reapresentada
+                // depois (prazo original) — urgente não mata o
+                // desfazer em silêncio.
+                showing.preemptedByUrgent = true
+                host.currentSnackbarData?.dismiss()
+            }
+        } else {
+            queue.addLast(entry)
+        }
+        pump()
+    }
+
+    fun enqueueAction(
+        message: String,
+        actionLabel: String,
+        expiresAtMs: Long,
+        onResult: (Boolean) -> Unit
+    ) {
+        val replaced = queue.filter { it.actionLabel != null }
+        queue.removeAll(replaced.toSet())
+        replaced.forEach {
+            it.superseded = true
+            it.onResult?.invoke(false)
+        }
+        // Depois dos urgentes já enfileirados: ação nova fura
+        // aviso comum, nunca urgente esperando a vez.
+        queue.add(
+            feedbackActionInsertIndex(queue.map { it.urgent }),
+            Entry(
+                message = message,
+                actionLabel = actionLabel,
+                expiresAtMs = expiresAtMs,
+                onResult = onResult
+            )
+        )
+        val showing = current
+        if (showing?.actionLabel != null) {
+            // Vale a mais recente: a da tela não volta nem se um
+            // urgente também a dispensou (superseded manda).
+            showing.superseded = true
+            host.currentSnackbarData?.dismiss()
+        }
+        pump()
+    }
+
+    private fun pump() {
+        if (current != null) return
+        while (queue.isNotEmpty()) {
+            val entry = queue.removeFirst()
+            val expiresAt = entry.expiresAtMs
+            if (expiresAt != null &&
+                System.currentTimeMillis() >= expiresAt
+            ) {
+                // Vencido na fila: não apresenta, só encerra a
+                // pendência de quem chamou.
+                entry.onResult?.invoke(false)
+                continue
+            }
+            current = entry
+            scope.launch {
+                val remainingMs = expiresAt?.let {
+                    (it - System.currentTimeMillis()).coerceAtLeast(1L)
+                }
+                val durationMs = remainingMs
+                    ?: if (entry.actionLabel != null) 10_000L else 4_000L
+                val timer = launch {
+                    delay(durationMs)
+                    if (current === entry) {
+                        host.currentSnackbarData?.dismiss()
+                    }
+                }
+                var requeueAfterUrgent = false
+                try {
+                    val result = host.showSnackbar(
+                        message = entry.message,
+                        actionLabel = entry.actionLabel,
+                        duration = SnackbarDuration.Indefinite
+                    )
+                    val performed =
+                        result == SnackbarResult.ActionPerformed
+                    val outcome = feedbackActionOutcome(
+                        actionPerformed = performed,
+                        preemptedByUrgent = entry.preemptedByUrgent,
+                        superseded = entry.superseded,
+                        expiresAtMs = entry.expiresAtMs,
+                        nowMs = System.currentTimeMillis()
+                    )
+                    if (outcome ==
+                        FeedbackActionOutcome.REQUEUE_AFTER_URGENT
+                    ) {
+                        // Urgente só furou a vez: resultado NÃO é
+                        // entregue agora; a ação volta pra fila no
+                        // finally e reapresenta com o prazo original
+                        // (pump descarta se vencer esperando).
+                        requeueAfterUrgent = true
+                    } else {
+                        entry.onResult?.invoke(performed)
+                    }
+                } finally {
+                    timer.cancel()
+                    if (current === entry) current = null
+                    if (requeueAfterUrgent) {
+                        entry.preemptedByUrgent = false
+                        queue.add(
+                            feedbackActionInsertIndex(
+                                queue.map { it.urgent }
+                            ),
+                            entry
+                        )
+                    }
+                    pump()
+                }
+            }
+            return
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -391,24 +567,39 @@ fun FluxAppRoute(
         val openDetails = remember { { id: String -> screen = Screen.Details(id) } }
         val openNew = remember { { showNew = true } }
 
-        // Aviso idêntico já na tela ou na fila não enfileira cópia:
-        // toque repetido (ex.: Nova guia no limite) ou página disparando
-        // o mesmo aviso em rajada mostra uma vez só; depois que sai,
-        // pode mostrar de novo.
-        val feedbackInFlight = remember { mutableSetOf<String>() }
+        // Fila própria de avisos: desfazer vencido nunca é
+        // apresentado, urgente não atrasa atrás de desfazer e
+        // aviso idêntico em voo não duplica (ver FeedbackQueue).
+        val feedbackQueue = remember { FeedbackQueue(scope, snackbarHost) }
         val feedback = remember {
             { message: String ->
-                if (feedbackInFlight.add(message)) {
-                    scope.launch {
-                        try {
-                            snackbarHost.showSnackbar(message)
-                        } finally {
-                            feedbackInFlight.remove(message)
-                        }
-                    }
-                }
+                feedbackQueue.enqueuePlain(message)
                 Unit
             }
+        }
+        val feedbackUrgent = remember {
+            { message: String ->
+                feedbackQueue.enqueuePlain(message, urgent = true)
+                Unit
+            }
+        }
+        val feedbackAction = remember {
+            { message: String, actionLabel: String, expiresAtMs: Long,
+              onResult: (Boolean) -> Unit ->
+                feedbackQueue.enqueueAction(
+                    message, actionLabel, expiresAtMs, onResult
+                )
+                Unit
+            }
+        }
+        // Feedback de backup mora no ViewModel: aparece aqui onde o
+        // usuário estiver, mesmo se ele saiu de Configurações no
+        // meio da restauração. Consome pelo id (uma vez só).
+        val backupState by vm.backupState.collectAsStateWithLifecycle()
+        LaunchedEffect(backupState.feedback?.id) {
+            val event = backupState.feedback ?: return@LaunchedEffect
+            feedback(backupFeedbackText(context, event))
+            vm.consumeBackupFeedback(event.id)
         }
 
         // Pasta SAF opcional (Configurações -> Armazenamento).
@@ -802,6 +993,8 @@ fun FluxAppRoute(
                                 settings = state.settings,
                                 onExitToHome = goHome,
                                 onFeedback = feedback,
+                                onFeedbackUrgent = feedbackUrgent,
+                                onFeedbackAction = feedbackAction,
                                 visible = browserVisible
                             )
                         }

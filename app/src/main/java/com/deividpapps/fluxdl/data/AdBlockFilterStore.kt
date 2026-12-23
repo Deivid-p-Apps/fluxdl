@@ -386,6 +386,21 @@ object AdBlockFilterStore {
         scheduleRebuildAndPersist()
     }
 
+    /** Renomeia lista instalada (restauração de backup). Nome já
+     *  vem saneado da camada de backup; vazio não apaga o atual. */
+    fun setListName(id: String, name: String) {
+        val clean = name.trim().take(80)
+        if (clean.isEmpty()) return
+        _state.update { st ->
+            st.copy(
+                lists = st.lists.map {
+                    if (it.id == id) it.copy(name = clean) else it
+                }
+            )
+        }
+        scheduleRebuildAndPersist()
+    }
+
     /**
      * Rebuild fora da main: unir dezenas de milhares de domínios no
      * toque roubaria frame. Com o geral desligado o snapshot é o

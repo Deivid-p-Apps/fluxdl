@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SettingsBackupRestore
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
@@ -100,6 +101,7 @@ enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
     CONNECTIONS(R.string.connections_section, Icons.Filled.SettingsEthernet),
     STORAGE(R.string.storage_section, Icons.Filled.Storage),
     NOTIFICATIONS(R.string.notifications_section, Icons.Filled.Notifications),
+    BACKUP(R.string.settings_backup, Icons.Filled.SettingsBackupRestore),
     ABOUT(R.string.settings_about, Icons.Filled.Info)
 }
 
@@ -123,13 +125,14 @@ fun SettingsScreen(
             SettingsCategory.CONNECTIONS -> ConnectionsSettings(state, vm, onFeedback)
             SettingsCategory.STORAGE -> StorageSettings(state, vm, onChooseFolder, onFeedback)
             SettingsCategory.NOTIFICATIONS -> NotificationsSettings(state, vm)
+            SettingsCategory.BACKUP -> BackupSettings(vm)
             SettingsCategory.ABOUT -> AboutSettings()
         }
     }
 }
 
 @Composable
-private fun SettingsPage(content: @Composable () -> Unit) {
+internal fun SettingsPage(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -214,6 +217,9 @@ private fun SettingsCategoryList(
             } else {
                 R.string.settings_notifications_off
             }
+        ),
+        SettingsCategory.BACKUP to stringResource(
+            R.string.settings_backup_summary
         ),
         SettingsCategory.ABOUT to "FluxDL 0.1.0"
     )

@@ -226,7 +226,13 @@ data class BrowserTabState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val desktopMode: Boolean = false,
-    val lastUserNavAtMs: Long = 0L
+    val lastUserNavAtMs: Long = 0L,
+    /**
+     * Guia anônima: vive só em memória. [encodeBrowserTabs] a exclui
+     * SEMPRE (nunca entra em browserTabs nem no saved-state), não
+     * grava histórico nem miniatura — ver BrowserIncognitoPolicy.
+     */
+    val incognito: Boolean = false
 ) {
     val hasPage: Boolean get() = isHttpUrl(url)
     // Vazio = guia nova sem título: quem exibe substitui pelo recurso
@@ -296,13 +302,15 @@ fun updateBrowserTab(
 fun filterBrowserTabs(
     tabs: List<BrowserTabState>,
     query: String,
-    blankTitle: String = ""
+    blankTitle: String = "",
+    incognitoBlankTitle: String = ""
 ): List<BrowserTabState> {
     val q = query.trim().lowercase(Locale.ROOT)
     if (q.isEmpty()) return tabs
     return tabs.filter {
-        it.displayTitle.ifBlank { blankTitle }
-            .lowercase(Locale.ROOT).contains(q) ||
+        it.displayTitle.ifBlank {
+            if (it.incognito) incognitoBlankTitle else blankTitle
+        }.lowercase(Locale.ROOT).contains(q) ||
             it.url.lowercase(Locale.ROOT).contains(q)
     }
 }
@@ -322,8 +330,16 @@ private fun unescapeTabField(value: String): String = value
     .replace("%25", "%")
 
 fun encodeBrowserTabs(state: BrowserTabsState): String {
-    val lines = mutableListOf(escapeTabField(state.activeId))
-    for (tab in state.tabs.take(BROWSER_MAX_TABS)) {
+    // Guia anônima NUNCA persiste: fora da codificação sempre. Se a
+    // ativa é anônima, a ativa persistida é a primeira normal (ao
+    // reabrir, volta pra ela; a anônima simplesmente não existe).
+    // Só guias anônimas = "" (nada gravado, próxima abertura é home).
+    val persistable = state.tabs.filterNot { it.incognito }
+    if (persistable.isEmpty()) return ""
+    val activeId = persistable.firstOrNull { it.id == state.activeId }?.id
+        ?: persistable.first().id
+    val lines = mutableListOf(escapeTabField(activeId))
+    for (tab in persistable.take(BROWSER_MAX_TABS)) {
         lines += listOf(
             escapeTabField(tab.id),
             escapeTabField(tab.url),

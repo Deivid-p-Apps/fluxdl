@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -23,6 +26,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -48,6 +53,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.BrowserFavorite
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.browserSuggestions
 import com.deividpapps.fluxdl.data.hostFromUrl
@@ -63,13 +69,21 @@ internal val BROWSER_SHORTCUTS = listOf(
 )
 
 /** Página inicial interna limpa: marca, busca grande, atalhos e recentes. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BrowserHome(
     history: List<BrowserHistoryEntry>,
     onNavigate: (String) -> Unit,
-    onClearHistory: () -> Unit
+    onClearHistory: () -> Unit,
+    favorites: List<BrowserFavorite> = emptyList(),
+    incognito: Boolean = false,
+    tabId: String = "",
+    onManageFavorites: () -> Unit = {}
 ) {
-    var query by remember { mutableStateOf("") }
+    // Query chaveada por guia+modo: o que foi digitado na home
+    // anônima não aparece na home normal (nem em outra guia) ao
+    // trocar de guia — a composição é a mesma, o estado não.
+    var query by remember(tabId, incognito) { mutableStateOf("") }
     val searchFieldLabel = stringResource(R.string.browser_address_label)
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -109,6 +123,48 @@ internal fun BrowserHome(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
+            if (incognito) {
+                Spacer(Modifier.height(16.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            Icons.Filled.VisibilityOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onSecondaryContainer,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(
+                                    R.string.browser_incognito_home_title
+                                ),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.browser_incognito_home_desc
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(24.dp))
             OutlinedTextField(
                 value = query,
@@ -140,8 +196,11 @@ internal fun BrowserHome(
             )
             if (query.isNotBlank()) {
                 val suggestions = browserSuggestions(
-                    history,
-                    BROWSER_SHORTCUTS.map { it.label to it.url },
+                    // Guia anônima: histórico não sugere nada (quem
+                    // chama já passa vazio; aqui é a segunda trava).
+                    if (incognito) emptyList() else history,
+                    favorites.map { it.name to it.url } +
+                        BROWSER_SHORTCUTS.map { it.label to it.url },
                     query
                 )
                 if (suggestions.isNotEmpty()) {
@@ -219,6 +278,96 @@ internal fun BrowserHome(
                 }
                 }
             }
+            if (favorites.isNotEmpty()) {
+                Spacer(Modifier.height(28.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.browser_favorites),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onManageFavorites,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            stringResource(
+                                R.string.browser_favorites_manage
+                            )
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    favorites.forEach { favorite ->
+                        val favoriteHost = hostFromUrl(favorite.url)
+                        val favoriteDescription = stringResource(
+                            R.string.browser_favorite_open, favorite.name
+                        ) + if (
+                            favoriteHost != null &&
+                            favoriteHost != favorite.name
+                        ) {
+                            ", " + favoriteHost
+                        } else {
+                            ""
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.extraLarge,
+                            color = MaterialTheme.colorScheme
+                                .surfaceVariant,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                // 320dp: nome longo não estoura a
+                                // largura; corta com reticências.
+                                .widthIn(max = 272.dp)
+                                .clip(MaterialTheme.shapes.extraLarge)
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription =
+                                        favoriteDescription
+                                }
+                                .clickable(role = Role.Button) {
+                                    onNavigate(favorite.url)
+                                }
+                        ) {
+                            Row(
+                                Modifier
+                                    .heightIn(min = 48.dp)
+                                    .padding(
+                                        horizontal = 14.dp, vertical = 10.dp
+                                    ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Filled.Star,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme
+                                        .primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = favorite.name,
+                                    style = MaterialTheme.typography
+                                        .labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            // Recentes não existem na guia anônima: nem a seção.
+            if (!incognito) {
             Spacer(Modifier.height(28.dp))
             Row(
                 Modifier.fillMaxWidth(),
@@ -248,6 +397,7 @@ internal fun BrowserHome(
                 history.take(8).forEach { entry ->
                     HistoryRow(entry = entry) { onNavigate(entry.url) }
                 }
+            }
             }
             Spacer(Modifier.height(24.dp))
         }

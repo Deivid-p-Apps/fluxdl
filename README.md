@@ -41,10 +41,53 @@ exibe fotografias de progresso (no máximo 4 atualizações/s por item).
   (Downloads, Navegador, importar/exportar, fixados, categorias,
   recentes) e Configurações (Aparência, Downloads, Torrents,
   Navegador, Bloqueador, Conexões, Armazenamento, Notificações,
-  Sobre). Tema escuro padrão (`#151515`/`#2A2A2A`),
+  Backup e restauração, Sobre). Tema escuro padrão (`#151515`/`#2A2A2A`),
   modos Sistema/Claro/Escuro, cor de destaque, pt-BR em `strings.xml`,
   estados vazio/carregando/erro e acessibilidade (descrições e alvos
   grandes).
+
+## Favoritos, guia anônima e backup
+
+- **Favoritos do navegador**: adicionar a página atual pelo menu,
+  gerenciar numa folha (editar nome/endereço, excluir com desfazer
+  que sobrevive a fechar a folha/rotação, abrir na guia atual ou em
+  nova guia — no teto de guias recusa com aviso, sem sequestrar a
+  atual) e atalhos na página inicial interna. Endereço guardado é
+  canônico e sanitizado (sem parâmetro sensível, usuário/senha ou
+  fragmento; userinfo sem esquema é recusado, nunca vira busca),
+  com dedupe canônico e teto de 100. Segredo embutido no caminho
+  do endereço não é detectável e fica como salvo (declarado na UI).
+- **Guia anônima**: não grava histórico, não é restaurada ao reabrir
+  o app, não captura miniatura, bloqueia captura/recentes enquanto
+  ativa (FLAG_SECURE) e a WebView roda sem cache de recursos, DOM
+  storage, database, cookie de terceiro e preenchimento automático;
+  usuário salvo de autenticação HTTP não é pré-preenchido e cópia
+  de link é marcada sensível. Fechar a última limpa cache HTTP e
+  dados de formulário globais. Limites do Android declarados em
+  todos os caminhos de entrada e na home/menu da guia (sem promessa
+  de "sem dados guardados"): cookie de primeira parte, alguns dados
+  de site (IndexedDB/service worker), cache de rede e credencial
+  HTTP lembrada pela plataforma são globais do app — o site pode
+  reconhecer a sessão das guias normais; teclado pode guardar o
+  digitado, cópia vai pro clipboard do sistema, download entra na
+  lista única (notificação pode mostrar o nome) e favorito salvo
+  fica salvo. Limpar histórico e dados apaga o que é do app.
+- **Backup/restauração** (Configurações): arquivo JSON versionado
+  via SAF com configurações, favoritos e listas de filtros por
+  endereço (conteúdo baixa só após confirmar a prévia; lista HTTP
+  fica pra instalação manual e não ocupa vaga do teto). Proxy,
+  cookies/sessões, histórico, guias, pasta SAF e fixados ficam fora
+  de propósito; segredo no caminho do endereço de lista/favorito
+  viaja como está (declarado). Importar valida schema estrito/
+  versão/tetos (arquivo > 1 MB é erro próprio), mostra prévia
+  informada (valor atual → valor do backup, nome/domínio das
+  listas incl. renomeada, favorito que sai com domínio+caminho
+  sem token, favorito renomeado/reordenado) e só aplica na
+  confirmação; exportar valida tamanho/roundtrip antes de abrir
+  o destino (grande demais recusa sem gravar arquivo morto);
+  restauração roda fora da composição com trava
+  anti-concorrência, resultado parcial nomeado e feedback que
+  sobrevive a sair da tela.
 
 ## Como compilar (APK)
 

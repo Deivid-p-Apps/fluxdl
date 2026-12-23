@@ -29,6 +29,9 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -216,7 +219,8 @@ internal fun HistorySheet(
     entries: List<BrowserHistoryEntry>,
     onDismiss: () -> Unit,
     onClear: () -> Unit,
-    onOpen: (BrowserHistoryEntry) -> Unit
+    onOpen: (BrowserHistoryEntry) -> Unit,
+    incognito: Boolean = false
 ) {
     val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
@@ -232,10 +236,24 @@ internal fun HistorySheet(
         ) {
             SheetHeader(stringResource(R.string.browser_history), onDismiss)
             if (entries.isEmpty()) {
+                // Na anônima o vazio é por desenho, não falta de
+                // uso: texto próprio, sem fingir histórico vazio.
                 BrowserEmptyState(
                     icon = Icons.Filled.History,
-                    title = stringResource(R.string.browser_history_empty_title),
-                    description = stringResource(R.string.browser_history_empty)
+                    title = stringResource(
+                        if (incognito) {
+                            R.string.browser_history_incognito_title
+                        } else {
+                            R.string.browser_history_empty_title
+                        }
+                    ),
+                    description = stringResource(
+                        if (incognito) {
+                            R.string.browser_history_incognito_desc
+                        } else {
+                            R.string.browser_history_empty
+                        }
+                    )
                 )
             } else {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -276,6 +294,7 @@ internal fun MenuRow(
     icon: ImageVector,
     label: String,
     enabled: Boolean = true,
+    subtitle: String? = null,
     onClick: () -> Unit
 ) {
     val color = if (enabled) {
@@ -288,7 +307,8 @@ internal fun MenuRow(
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.small)
             .semantics(mergeDescendants = true) {
-                contentDescription = label
+                contentDescription =
+                    if (subtitle == null) label else "$label. $subtitle"
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 52.dp)
@@ -297,7 +317,20 @@ internal fun MenuRow(
     ) {
         Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
         Spacer(Modifier.width(16.dp))
-        Text(text = label, style = MaterialTheme.typography.bodyLarge, color = color)
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = color
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }
 
@@ -309,6 +342,9 @@ internal fun MenuSheet(
     pageHost: String,
     canUsePage: Boolean,
     desktopMode: Boolean,
+    isFavorite: Boolean = false,
+    favoriteCount: Int = 0,
+    incognito: Boolean = false,
     onDismiss: () -> Unit,
     onDownloadCurrent: () -> Unit,
     onCopyLink: () -> Unit,
@@ -320,6 +356,9 @@ internal fun MenuSheet(
     linkCount: Int,
     onTabs: () -> Unit,
     onNewTab: () -> Unit,
+    onNewIncognitoTab: () -> Unit = {},
+    onToggleFavorite: () -> Unit = {},
+    onFavorites: () -> Unit = {},
     onHistory: () -> Unit,
     onHome: () -> Unit,
     onDesktopMode: (Boolean) -> Unit,
@@ -340,6 +379,36 @@ internal fun MenuSheet(
         ) {
             SheetHeader(stringResource(R.string.browser_menu), onDismiss)
 
+            if (incognito) {
+                // Rótulo + limites também com página aberta: quem
+                // entrou na anônima e já navegou não vê a home de novo.
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.VisibilityOff,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(
+                            R.string.browser_incognito_menu_title
+                        ),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(
+                        R.string.browser_incognito_limits_short
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             // Página atual no topo do menu (o título saiu com a barra dupla).
             if (pageHost.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
@@ -359,6 +428,18 @@ internal fun MenuSheet(
             }
 
             MenuSectionLabel(stringResource(R.string.browser_menu_page))
+            MenuRow(
+                if (isFavorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                stringResource(
+                    if (isFavorite) {
+                        R.string.browser_favorite_remove_current
+                    } else {
+                        R.string.browser_favorite_add_current
+                    }
+                ),
+                enabled = canUsePage,
+                onClick = onToggleFavorite
+            )
             MenuRow(
                 Icons.Filled.Download,
                 stringResource(R.string.browser_download_current),
@@ -388,14 +469,28 @@ internal fun MenuSheet(
             MenuSectionLabel(stringResource(R.string.browser_menu_navigation))
             MenuRow(
                 Icons.Filled.Movie,
-                stringResource(R.string.browser_videos_title) +
-                    if (videoCount > 0) " ($videoCount)" else "",
+                if (videoCount > 0) {
+                    stringResource(
+                        R.string.browser_menu_with_count,
+                        stringResource(R.string.browser_videos_title),
+                        videoCount
+                    )
+                } else {
+                    stringResource(R.string.browser_videos_title)
+                },
                 onClick = onVideos
             )
             MenuRow(
                 Icons.Filled.Link,
-                stringResource(R.string.browser_found_links) +
-                    if (linkCount > 0) " ($linkCount)" else "",
+                if (linkCount > 0) {
+                    stringResource(
+                        R.string.browser_menu_with_count,
+                        stringResource(R.string.browser_found_links),
+                        linkCount
+                    )
+                } else {
+                    stringResource(R.string.browser_found_links)
+                },
                 onClick = onLinks
             )
             MenuRow(
@@ -404,9 +499,30 @@ internal fun MenuSheet(
                 onClick = onTabs
             )
             MenuRow(
+                Icons.Filled.Star,
+                if (favoriteCount > 0) {
+                    stringResource(
+                        R.string.browser_menu_with_count,
+                        stringResource(R.string.browser_favorites),
+                        favoriteCount
+                    )
+                } else {
+                    stringResource(R.string.browser_favorites)
+                },
+                onClick = onFavorites
+            )
+            MenuRow(
                 Icons.Filled.Add,
                 stringResource(R.string.browser_new_tab),
                 onClick = onNewTab
+            )
+            MenuRow(
+                Icons.Filled.VisibilityOff,
+                stringResource(R.string.browser_new_incognito_tab),
+                subtitle = stringResource(
+                    R.string.browser_incognito_limits_short
+                ),
+                onClick = onNewIncognitoTab
             )
             MenuRow(
                 Icons.Filled.History,

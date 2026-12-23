@@ -24,8 +24,11 @@ data class AppSettings(
     val browserDesktopMode: Boolean = false,
     /** Histórico do navegador codificado (ver BrowserUtils); "" = vazio. */
     val browserHistory: String = "",
-    /** Guias do navegador codificadas (ver BrowserTabs); "" = nenhuma. */
+    /** Guias do navegador codificadas (ver BrowserTabs); "" = nenhuma.
+     *  Guia anônima nunca entra aqui. */
     val browserTabs: String = "",
+    /** Favoritos do navegador codificados (ver BrowserFavorites). */
+    val browserFavorites: String = "",
     /** Torrent: semear (upload) depois de concluir. */
     val torrentSeed: Boolean = true,
     /** Torrent: limites em B/s (0 = sem limite). Valem para torrents
@@ -65,6 +68,7 @@ class SettingsStore(context: Context) {
         browserDesktopMode = prefs.getBoolean("browserDesktopMode", false),
         browserHistory = prefs.getString("browserHistory", "") ?: "",
         browserTabs = prefs.getString("browserTabs", "") ?: "",
+        browserFavorites = prefs.getString("browserFavorites", "") ?: "",
         torrentSeed = prefs.getBoolean("torrentSeed", true),
         torrentDownloadBps = prefs.getLong("torrentDownloadBps", 0L),
         torrentUploadBps = prefs.getLong("torrentUploadBps", 0L),
@@ -104,6 +108,7 @@ class SettingsStore(context: Context) {
                     "browserDesktopMode" -> edit.putBoolean(key, next.browserDesktopMode)
                     "browserHistory" -> edit.putString(key, next.browserHistory)
                     "browserTabs" -> edit.putString(key, next.browserTabs)
+                    "browserFavorites" -> edit.putString(key, next.browserFavorites)
                     "torrentSeed" -> edit.putBoolean(key, next.torrentSeed)
                     "torrentDownloadBps" -> edit.putLong(key, next.torrentDownloadBps)
                     "torrentUploadBps" -> edit.putLong(key, next.torrentUploadBps)
@@ -136,6 +141,7 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.browserDesktopMode != next.browserDesktopMode) keys += "browserDesktopMode"
     if (before.browserHistory != next.browserHistory) keys += "browserHistory"
     if (before.browserTabs != next.browserTabs) keys += "browserTabs"
+    if (before.browserFavorites != next.browserFavorites) keys += "browserFavorites"
     if (before.torrentSeed != next.torrentSeed) keys += "torrentSeed"
     if (before.torrentDownloadBps != next.torrentDownloadBps) keys += "torrentDownloadBps"
     if (before.torrentUploadBps != next.torrentUploadBps) keys += "torrentUploadBps"
@@ -162,6 +168,11 @@ fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
     torrentDownloadBps = s.torrentDownloadBps.coerceAtLeast(0L),
     torrentUploadBps = s.torrentUploadBps.coerceAtLeast(0L),
     pinnedIds = s.pinnedIds.take(512).toSet(),
+    // Favoritos relidos já saneados (dedupe/teto/sem token): prefs de
+    // versão antiga ou backup adulterado não ressuscita URL com token.
+    browserFavorites = encodeBrowserFavorites(
+        decodeBrowserFavorites(s.browserFavorites)
+    ),
     // Só hash hex de 64 chars entra; teto LRU (mais recentes ficam)
     // evita prefs inchando para sempre sem despejar o recém-ignorado.
     ignoredClipboardHashes = s.ignoredClipboardHashes

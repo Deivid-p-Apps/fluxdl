@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
@@ -124,15 +125,17 @@ internal fun TabsGridSheet(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
     onClose: (String) -> Unit,
-    onNewTab: () -> Unit
+    onNewTab: () -> Unit,
+    onNewIncognitoTab: () -> Unit = {}
 ) {
     var query by remember { mutableStateOf("") }
     val tabsSearchLabel = stringResource(R.string.browser_tabs_search)
     // Guia nova sem título aparece como "Nova guia": a busca precisa
     // encontrar pelo nome exibido, não só por título/URL crus.
     val newTabLabel = stringResource(R.string.browser_new_tab)
-    val shown = remember(tabs, query, newTabLabel) {
-        filterBrowserTabs(tabs, query, newTabLabel)
+    val incognitoTabLabel = stringResource(R.string.browser_new_incognito_tab)
+    val shown = remember(tabs, query, newTabLabel, incognitoTabLabel) {
+        filterBrowserTabs(tabs, query, newTabLabel, incognitoTabLabel)
     }
     val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
     ModalBottomSheet(
@@ -222,14 +225,71 @@ internal fun TabsGridSheet(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            OutlinedButton(
-                onClick = onNewTab,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.browser_new_tab))
+            // 320dp: dois botões lado a lado espremiam "Nova guia
+            // anônima" até virar reticências; estreito empilha.
+            val narrowTabsFooter =
+                LocalConfiguration.current.screenWidthDp < 380
+            val newTabButton: @Composable (Modifier) -> Unit = { modifier ->
+                OutlinedButton(
+                    onClick = onNewTab,
+                    modifier = modifier.heightIn(min = 48.dp)
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(R.string.browser_new_tab),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+            val newIncognitoButton: @Composable (Modifier) -> Unit =
+                { modifier ->
+                    OutlinedButton(
+                        onClick = onNewIncognitoTab,
+                        modifier = modifier.heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.VisibilityOff,
+                            contentDescription = null
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(
+                                R.string.browser_new_incognito_tab
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            if (narrowTabsFooter) {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    newTabButton(Modifier.fillMaxWidth())
+                    newIncognitoButton(Modifier.fillMaxWidth())
+                }
+            } else {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    newTabButton(Modifier.weight(1f))
+                    newIncognitoButton(Modifier.weight(1f))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // Limites da anônima também neste caminho de entrada,
+            // antes de abrir (não só na home da guia nova).
+            Text(
+                text = stringResource(
+                    R.string.browser_incognito_limits_short
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -245,7 +305,13 @@ private fun TabCard(
 ) {
     val host = hostFromUrl(tab.url)
     val tabTitle = tab.displayTitle.ifBlank {
-        stringResource(R.string.browser_new_tab)
+        stringResource(
+            if (tab.incognito) {
+                R.string.browser_new_incognito_tab
+            } else {
+                R.string.browser_new_tab
+            }
+        )
     }
     val pendingDescription = if (pendingCount > 0) {
         pluralStringResource(
@@ -258,7 +324,15 @@ private fun TabCard(
     val cardDescription = listOfNotNull(
         // "Atual" quem anuncia é o selected abaixo: repetir "Guia
         // atual," na descrição fazia o TalkBack falar duas vezes.
-        stringResource(R.string.browser_tab_description, tabTitle),
+        // Anônima é anunciada no nome, não só pela cor/ícone.
+        stringResource(
+            if (tab.incognito) {
+                R.string.browser_tab_incognito_description
+            } else {
+                R.string.browser_tab_description
+            },
+            tabTitle
+        ),
         host?.takeIf { it != tabTitle },
         pendingDescription
     ).joinToString(", ")
@@ -335,7 +409,11 @@ private fun TabCard(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            Icons.Filled.Movie,
+                            if (tab.incognito) {
+                                Icons.Filled.VisibilityOff
+                            } else {
+                                Icons.Filled.Movie
+                            },
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -351,6 +429,39 @@ private fun TabCard(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+                if (tab.incognito) {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(8.dp)
+                    ) {
+                        Row(
+                            Modifier.padding(
+                                horizontal = 8.dp, vertical = 4.dp
+                            ),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Filled.VisibilityOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme
+                                    .onSecondaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.browser_incognito_badge
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer
+                            )
+                        }
                     }
                 }
                 if (pendingCount > 0) {

@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.View
 import android.view.ViewGroup
 import android.provider.MediaStore
 import android.webkit.CookieManager
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tab
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -100,6 +102,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -156,6 +159,20 @@ import com.deividpapps.fluxdl.data.DetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideos
 import com.deividpapps.fluxdl.data.browserSuggestions
+import com.deividpapps.fluxdl.data.BrowserFavorite
+import com.deividpapps.fluxdl.data.FavoriteUndo
+import com.deividpapps.fluxdl.data.FavoriteRestoreResult
+import com.deividpapps.fluxdl.data.FavoriteWriteResult
+import com.deividpapps.fluxdl.data.favoriteUndo
+import com.deividpapps.fluxdl.data.favoriteUndoActive
+import com.deividpapps.fluxdl.data.favoriteUndoRemainingMs
+import com.deividpapps.fluxdl.data.browserChromeAutofillOff
+import com.deividpapps.fluxdl.data.browserIncognitoSecureActive
+import com.deividpapps.fluxdl.data.browserStoragePolicy
+import com.deividpapps.fluxdl.data.closesIncognitoSession
+import com.deividpapps.fluxdl.data.decodeBrowserFavorites
+import com.deividpapps.fluxdl.data.incognitoForChildTab
+import com.deividpapps.fluxdl.data.isFavoriteUrl
 import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
 import com.deividpapps.fluxdl.data.sanitizeBrowserTitle
 import com.deividpapps.fluxdl.data.shouldRecordBrowserHistory
@@ -196,6 +213,7 @@ import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.sanitizeHttpAuthRealm
 import com.deividpapps.fluxdl.data.shouldExcludeSniffCandidate
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 
@@ -224,6 +242,18 @@ fun BrowserScreen(
     onExitToHome: () -> Unit = {},
     // Avisos pelo Snackbar padrão do app (nada de Toast fora do padrão).
     onFeedback: (String) -> Unit = {},
+    // Aviso urgente (teto de guias): não atrasa atrás de desfazer.
+    onFeedbackUrgent: (String) -> Unit = onFeedback,
+    // Snackbar com ação (desfazer remoção de favorito) e prazo:
+    // vencido na fila não é apresentado; urgente fura a vez mas o
+    // desfazer reapresenta depois com o mesmo prazo; o Boolean
+    // diz se a ação foi tocada (true) ou acabou de verdade
+    // (dispensada/expirada/substituída).
+    onFeedbackAction: (String, String, Long, (Boolean) -> Unit) -> Unit =
+        { message, _, _, onResult ->
+            onFeedback(message)
+            onResult(false)
+        },
     visible: Boolean = true
 ) {
     val context = LocalContext.current
@@ -269,6 +299,22 @@ fun BrowserScreen(
             stringResource(R.string.browser_permission_other)
     )
     val contextBlockedMsg = stringResource(R.string.browser_context_blocked)
+    val favoriteAddedMsg = stringResource(R.string.browser_favorite_added)
+    val favoriteAlreadyMsg = stringResource(R.string.browser_favorite_already)
+    val favoriteRemovedMsg = stringResource(R.string.browser_favorite_removed)
+    val favoriteUndoLabel = stringResource(R.string.browser_favorite_undo)
+    val favoriteLimitMsg = stringResource(
+        R.string.browser_favorite_limit,
+        com.deividpapps.fluxdl.data.BROWSER_MAX_FAVORITES
+    )
+    val favoriteNotFoundMsg =
+        stringResource(R.string.browser_favorite_not_found)
+    val favoriteUndoExpiredMsg =
+        stringResource(R.string.browser_favorite_undo_expired)
+    val favoriteUndoLimitMsg = stringResource(
+        R.string.browser_favorite_undo_limit,
+        com.deividpapps.fluxdl.data.BROWSER_MAX_FAVORITES
+    )
 
     // Guias restauradas do processo anterior (URL/título/desktop por guia);
     // WebView de cada uma nasce preguiçosa ao ser exibida. Sem restauração,
@@ -305,7 +351,11 @@ fun BrowserScreen(
     // SideEffect é re-registrado com closure fresca a cada recomposição e
     // roda ao aplicar o frame: callback da main nunca lê composição velha
     // além da janela de um frame inerente ao Compose.
+    // Guia anônima: endereço dela não vai nem pro saved-state (o
+    // saver da barra consulta este guard, atualizado a cada frame).
+    val addressIncognitoGuard = remember { AtomicBoolean(false) }
     SideEffect {
+        addressIncognitoGuard.set(activeTab.incognito)
         liveState.update(
             BrowserLiveSnapshot(
                 activeId = activeTab.id,
@@ -370,6 +420,9 @@ fun BrowserScreen(
     val addressSaver = remember {
         Saver<TextFieldValue, List<Any>>(
             save = { value ->
+                if (addressIncognitoGuard.get()) {
+                    return@Saver listOf("", 0, 0)
+                }
                 val clean = sanitizeBrowserHistoryUrl(value.text)
                 listOf(
                     clean,
@@ -397,6 +450,49 @@ fun BrowserScreen(
     var showTabs by rememberSaveable { mutableStateOf(false) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var showMenu by rememberSaveable { mutableStateOf(false) }
+    var showFavorites by rememberSaveable { mutableStateOf(false) }
+    // Desfazer de remoção de favorito: mora aqui em saved-state, não
+    // na folha nem no Snackbar. Fechar a folha transfere pro
+    // Snackbar do app, rotacionar reapresenta, segunda remoção
+    // substitui a pendência (o desfazer vale pra última).
+    var pendingFavoriteUndo by rememberSaveable(
+        stateSaver = Saver<FavoriteUndo?, List<Any>>(
+            save = { undo ->
+                if (undo == null) {
+                    emptyList()
+                } else {
+                    listOf(
+                        undo.favorite.name,
+                        undo.favorite.url,
+                        undo.favorite.createdAtMs,
+                        undo.index,
+                        undo.expiresAtMs,
+                        undo.id
+                    )
+                }
+            },
+            restore = { saved ->
+                if (saved.size != 6) {
+                    null
+                } else {
+                    FavoriteUndo(
+                        favorite = BrowserFavorite(
+                            name = saved[0] as String,
+                            url = saved[1] as String,
+                            createdAtMs = (saved[2] as Number).toLong()
+                        ),
+                        index = (saved[3] as Number).toInt(),
+                        expiresAtMs = (saved[4] as Number).toLong(),
+                        id = (saved[5] as Number).toLong()
+                    )
+                }
+            }
+        )
+    ) { mutableStateOf<FavoriteUndo?>(null) }
+    // Aviso do desfazer que não coube/expirou com a folha aberta:
+    // Snackbar atrás do modal não aparece, então o aviso mora na
+    // folha até a próxima remoção/fechamento.
+    var favoriteUndoNotice by remember { mutableStateOf<String?>(null) }
     // Limpar histórico/dados nunca é 1 toque: confirmação nomeando o
     // que apaga (histórico, cookies, dados dos sites, cache).
     var showClearDataConfirm by rememberSaveable { mutableStateOf(false) }
@@ -404,7 +500,9 @@ fun BrowserScreen(
     // oculto): o Snackbar vive na janela principal e expiraria escondido
     // atrás do modal. Esperam aqui — sem duplicar idêntico — e saem
     // quando o modal fecha (efeito junto ao frontKind).
-    var deferredMessages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var deferredMessages by remember {
+        mutableStateOf<List<Pair<String, Boolean>>>(emptyList())
+    }
     // Vídeo HTML5 em tela cheia (view da página + callback de saída).
     var fullscreen by remember { mutableStateOf<BrowserFullscreen?>(null) }
     // Desafio 401 aguardando diálogo (um por vez; novo cancela o velho).
@@ -416,6 +514,17 @@ fun BrowserScreen(
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
+    }
+    val favorites = remember(settings.browserFavorites) {
+        decodeBrowserFavorites(settings.browserFavorites)
+    }
+    // Guia anônima não enxerga recentes/sugestões do histórico.
+    val visibleHistory = if (
+        browserStoragePolicy(activeTab.incognito).showHistorySuggestions
+    ) {
+        historyEntries
+    } else {
+        emptyList()
     }
     val isLoading by remember { derivedStateOf { progressState.intValue in 1..99 } }
     val hasPage = activeTab.hasPage
@@ -473,7 +582,7 @@ fun BrowserScreen(
         liveState.snapshot().visible && frontPendingKind() == null &&
             pendingFileChooser?.tabId == tabsState.activeId &&
             !showLinks && !showVideos && !showTabs &&
-            !showHistory && !showMenu && !showClearDataConfirm &&
+            !showHistory && !showMenu && !showFavorites && !showClearDataConfirm &&
             pendingHttpAuth == null && pendingContextMenu == null &&
             fullscreen == null
 
@@ -658,23 +767,188 @@ fun BrowserScreen(
         pendingCrossHosts = pendingCrossHosts.filterNot { it.tabId == tabId }
     }
 
-    fun showMessage(message: String) {
+    fun showMessage(message: String, urgent: Boolean = false) {
         // Modal na frente (folha do usuário, diálogo/folha pendente da
         // guia ativa, chooser, limpar dados) ou navegador oculto atrás
         // da Home: adia em vez de nascer escondido e expirar. Quem já
         // fechou a folha antes de avisar (menu, links, vídeos, grade)
-        // cai direto no Snackbar.
+        // cai direto no Snackbar. Urgente (teto de guias) guarda a
+        // urgência no adiamento e fura atrás de desfazer ao sair.
         val overlayOpen = !visible || showLinks || showVideos ||
-            showTabs || showHistory || showMenu || showClearDataConfirm ||
+            showTabs || showHistory || showMenu || showFavorites || showClearDataConfirm ||
             frontPendingKind() != null || isFileChooserFront() ||
             pendingHttpAuth != null || pendingContextMenu != null ||
             fullscreen != null
         if (overlayOpen) {
-            if (message !in deferredMessages) {
-                deferredMessages = deferredMessages + message
+            val deferred = message to urgent
+            if (deferred !in deferredMessages &&
+                (message to false) !in deferredMessages
+            ) {
+                deferredMessages = deferredMessages + deferred
             }
+        } else if (urgent) {
+            onFeedbackUrgent(message)
         } else {
             onFeedback(message)
+        }
+    }
+
+    fun clearFavoriteUndoIfCurrent(undo: FavoriteUndo) {
+        if (pendingFavoriteUndo?.id == undo.id) {
+            pendingFavoriteUndo = null
+        }
+    }
+
+    /** Aviso do desfazer: na folha se ela está aberta (Snackbar
+     *  atrás do modal não aparece), senão pelo Snackbar do app. */
+    fun favoriteUndoWarning(message: String) {
+        if (showFavorites) {
+            favoriteUndoNotice = message
+        } else {
+            showMessage(message)
+        }
+    }
+
+    fun performFavoriteUndo() {
+        val undo = pendingFavoriteUndo ?: return
+        pendingFavoriteUndo = null
+        // Prazo conferido no toque, não só na apresentação: banner/
+        // Snackbar visível com janela vencida não restaura calado.
+        if (!favoriteUndoActive(undo, System.currentTimeMillis())) {
+            favoriteUndoWarning(favoriteUndoExpiredMsg)
+            return
+        }
+        when (vm.restoreBrowserFavorite(undo.favorite, undo.index)) {
+            FavoriteRestoreResult.RESTORED -> favoriteUndoNotice = null
+            FavoriteRestoreResult.LIMIT_REACHED ->
+                favoriteUndoWarning(favoriteUndoLimitMsg)
+            FavoriteRestoreResult.ALREADY_EXISTS ->
+                favoriteUndoWarning(favoriteAlreadyMsg)
+            FavoriteRestoreResult.INVALID_URL ->
+                favoriteUndoWarning(favoriteNotFoundMsg)
+        }
+    }
+
+    /** Mostra o desfazer no Snackbar do app (folha fechada/menu). */
+    fun showFavoriteUndoSnackbar() {
+        val pending = pendingFavoriteUndo ?: return
+        if (!favoriteUndoActive(pending, System.currentTimeMillis())) {
+            clearFavoriteUndoIfCurrent(pending)
+            return
+        }
+        // Apresentar renova a janela: fechar a folha no fim da
+        // janela não pode deixar Snackbar visível com desfazer
+        // já expirado por baixo (toque sem efeito). O prazo vai
+        // junto pra fila: se esperar atrás de outro aviso e
+        // vencer, não é apresentado.
+        val undo = pending.copy(
+            expiresAtMs = System.currentTimeMillis() +
+                com.deividpapps.fluxdl.data.FAVORITE_UNDO_WINDOW_MS
+        )
+        pendingFavoriteUndo = undo
+        onFeedbackAction(
+            favoriteRemovedMsg, favoriteUndoLabel, undo.expiresAtMs
+        ) { performed ->
+            if (performed) {
+                // Só restaura se esta pendência ainda é a atual:
+                // segunda remoção já substituiu o desfazer.
+                if (pendingFavoriteUndo?.id == undo.id) {
+                    performFavoriteUndo()
+                }
+            } else {
+                clearFavoriteUndoIfCurrent(undo)
+            }
+        }
+    }
+
+    fun offerFavoriteUndo(removed: Pair<BrowserFavorite, Int>) {
+        favoriteUndoNotice = null
+        pendingFavoriteUndo = favoriteUndo(
+            removed,
+            System.currentTimeMillis(),
+            id = System.nanoTime()
+        )
+    }
+
+    /** Fecha a folha de favoritos sem matar o desfazer pendente. */
+    fun closeFavoritesSheet() {
+        showFavorites = false
+        favoriteUndoNotice = null
+        showFavoriteUndoSnackbar()
+    }
+
+    // Janela do desfazer: expira sozinho mesmo com a folha aberta
+    // (banner some) ou fechada (Snackbar já expirou junto).
+    LaunchedEffect(pendingFavoriteUndo) {
+        val undo = pendingFavoriteUndo ?: return@LaunchedEffect
+        delay(favoriteUndoRemainingMs(undo, System.currentTimeMillis()))
+        clearFavoriteUndoIfCurrent(undo)
+    }
+
+    // Rotação/processo restaurado com desfazer pendente e folha
+    // fechada: o Snackbar morreu com a Activity, reapresenta uma
+    // vez nesta composição se ainda está na janela.
+    LaunchedEffect(Unit) {
+        if (!showFavorites) showFavoriteUndoSnackbar()
+    }
+
+    // Existindo guia anônima aberta e navegador visível:
+    // FLAG_SECURE bloqueia miniatura de recentes e captura de tela
+    // (declarado nos limites). Não basta a anônima estar ativa: a
+    // grade de guias e as folhas expõem título/URL dela com uma
+    // guia normal ativa. Fechou a última ou saiu do navegador,
+    // limpa na hora.
+    val incognitoSecure = browserIncognitoSecureActive(
+        browserVisible = visible,
+        tabs = tabsState.tabs
+    )
+    DisposableEffect(incognitoSecure) {
+        var ctx: android.content.Context? = context
+        while (ctx is android.content.ContextWrapper &&
+            ctx !is android.app.Activity
+        ) {
+            ctx = ctx.baseContext
+        }
+        val window = (ctx as? android.app.Activity)?.window
+        if (incognitoSecure) {
+            window?.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            window?.clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        }
+        onDispose {
+            if (incognitoSecure) {
+                window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            }
+        }
+    }
+
+    // Autofill do sistema desligado nos campos do chrome (barra
+    // de endereço e busca da home) na guia anônima ativa: a
+    // janela inteira sai do autofill enquanto ela está na frente
+    // (a página anônima já roda sem autofill pela política da
+    // WebView; aqui é o campo nosso). Compose não tem
+    // importantForAutofill por campo — é na view hospedeira, e
+    // nenhum contentType de autofill é declarado nesses campos.
+    val chromeAutofillOff = browserChromeAutofillOff(
+        browserVisible = visible,
+        activeTabIncognito = activeTab.incognito
+    )
+    val hostView = LocalView.current
+    DisposableEffect(chromeAutofillOff, hostView) {
+        hostView.importantForAutofill = if (chromeAutofillOff) {
+            View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        } else {
+            View.IMPORTANT_FOR_AUTOFILL_AUTO
+        }
+        onDispose {
+            hostView.importantForAutofill =
+                View.IMPORTANT_FOR_AUTOFILL_AUTO
         }
     }
 
@@ -726,7 +1000,23 @@ fun BrowserScreen(
     fun copyToClipboard(text: String) {
         try {
             val cm = context.getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText("FluxDL", text))
+            val clip = ClipData.newPlainText("FluxDL", text)
+            // Copiado de guia anônima: marca sensível pro sistema
+            // não exibir prévia do clipboard (API 33+). O conteúdo
+            // continua no clipboard do aparelho — limite declarado.
+            if (tabsState.active.incognito &&
+                android.os.Build.VERSION.SDK_INT >= 33
+            ) {
+                clip.description.extras = android.os.PersistableBundle()
+                    .apply {
+                        putBoolean(
+                            android.content.ClipDescription
+                                .EXTRA_IS_SENSITIVE,
+                            true
+                        )
+                    }
+            }
+            cm?.setPrimaryClip(clip)
         } catch (_: Exception) {
         }
     }
@@ -794,6 +1084,8 @@ fun BrowserScreen(
      * Bitmap novo a cada captura: o antigo pode estar em exibição.
      */
     fun captureThumbnail(tabId: String, force: Boolean = false) {
+        // Guia anônima nunca captura miniatura (rastro visual na grade).
+        if (tabById(tabId)?.incognito == true) return
         // Estado vivo: miniatura só da guia ativa com página exibida AGORA,
         // não na composição que criou o callback que chamou.
         if (!liveState.snapshot().isPageVisible(tabId)) return
@@ -1006,6 +1298,9 @@ fun BrowserScreen(
         url: String? = null,
         refuseAtLimit: Boolean = false,
         seedUserGesture: Boolean = false,
+        // Null herda o modo da guia atual (popup/toque longo de
+        // anônima nunca nasce normal); menu/grade pedem explícito.
+        incognito: Boolean? = null,
         // Grade de guias avisa por conta própria DEPOIS de fechar a
         // folha: aviso de dentro nasceria atrás dela.
         notifyAtLimit: Boolean = true
@@ -1017,6 +1312,7 @@ fun BrowserScreen(
             showHome = url == null,
             webViewCreated = url != null,
             desktopMode = tabsState.active.desktopMode,
+            incognito = incognito ?: tabsState.active.incognito,
             lastUserNavAtMs = if (seedUserGesture && url != null) {
                 SystemClock.elapsedRealtime()
             } else {
@@ -1027,7 +1323,7 @@ fun BrowserScreen(
         if (next == null) {
             // Popup no limite é recusado com aviso: nunca sequestra a guia
             // que o usuário está lendo.
-            if (notifyAtLimit) showMessage(tabsLimitMsg)
+            if (notifyAtLimit) showMessage(tabsLimitMsg, urgent = true)
             if (url != null && !refuseAtLimit) navigateTo(url)
             return false
         }
@@ -1052,6 +1348,7 @@ fun BrowserScreen(
         enforceLiveWebViewLimit()
         showTabs = false
         showMenu = false
+        showFavorites = false
         return true
     }
 
@@ -1079,6 +1376,13 @@ fun BrowserScreen(
 
     fun closeTab(tabId: String) {
         if (tabById(tabId) == null) return
+        // Última anônima fechando encerra a sessão: pendências/sniff/
+        // vídeos/miniatura dela saem abaixo junto com a WebView e o
+        // cache HTTP/dados de formulário globais são limpos (custo:
+        // guia normal recarrega recurso; ninguém desloga). O jar de
+        // cookies global fica — limite declarado na home anônima.
+        val endsIncognitoSession =
+            closesIncognitoSession(tabsState.tabs, tabId)
         val wasActive = tabId == tabsState.activeId
         // Marca morta ANTES de destruir: callback tardio não recria holder,
         // não enfileira pendência e não repovoa sniff/vídeos da guia.
@@ -1094,9 +1398,17 @@ fun BrowserScreen(
         sniffedByTab.remove(tabId)
         videosByTab.remove(tabId)
         recycleLater(thumbnails.remove(tabId))
+        if (endsIncognitoSession) {
+            clipboardText = null
+            clearIncognitoSessionTraces(context, holders.values
+                .mapNotNull { it.webView })
+        }
+        // Guia de reposição é sempre normal: fechar a última (mesmo
+        // anônima) não mantém sessão anônima viva sem o usuário pedir.
         val fresh = BrowserTabState(
             id = "tab-" + System.nanoTime().toString(36),
-            desktopMode = tabsState.active.desktopMode
+            desktopMode = tabsState.active.desktopMode,
+            incognito = false
         )
         tabsState = closeBrowserTab(tabsState, tabId, fresh)
         if (wasActive) {
@@ -1582,7 +1894,14 @@ fun BrowserScreen(
                     hasGesture = hasGesture
                 )
             BrowserPopupOutcome.NEW_TAB ->
-                newTab(url, refuseAtLimit = true, seedUserGesture = true)
+                newTab(
+                    url,
+                    refuseAtLimit = true,
+                    seedUserGesture = true,
+                    incognito = incognitoForChildTab(
+                        tabById(tabId)?.incognito == true
+                    )
+                )
             BrowserPopupOutcome.POPUP_CONFIRMATION -> {
                 enqueueCrossHost(
                     PendingCrossHost(
@@ -1643,6 +1962,7 @@ fun BrowserScreen(
         showTabs = false
         showHistory = false
         showMenu = false
+        showFavorites = false
         onExitToHome()
     }
 
@@ -1655,7 +1975,7 @@ fun BrowserScreen(
         // Download da frente é folha/diálogo com voltar próprio; pendência
         // atrás da folha nunca é dispensada no escuro pelo voltar.
         val front = if (live.visible && !showLinks && !showVideos &&
-            !showTabs && !showHistory && !showMenu
+            !showTabs && !showHistory && !showMenu && !showFavorites
         ) {
             frontPendingKind()
         } else {
@@ -1689,6 +2009,7 @@ fun BrowserScreen(
             showVideos -> showVideos = false
             showLinks -> showLinks = false
             showHistory -> showHistory = false
+            showFavorites -> closeFavoritesSheet()
             showMenu -> showMenu = false
             isAddressFocused -> {
                 focusManager.clearFocus()
@@ -1909,6 +2230,7 @@ fun BrowserScreen(
             val holder = holders[activeTab.id]
             val tab = tabById(activeTab.id)
             if (holder != null && tab != null && isHttpUrl(tab.url) &&
+                browserStoragePolicy(tab.incognito).recordHistory &&
                 shouldRecordHistoryOnDisplay(
                     finishedOkUrl = holder.finishedOkUrl,
                     tabUrl = tab.url,
@@ -1940,7 +2262,7 @@ fun BrowserScreen(
             pauseTab(tabsState.activeId)
         } else if (visible && frontPendingKind() == null &&
             !isFileChooserFront() && !showLinks && !showVideos &&
-            !showHistory && !showMenu
+            !showHistory && !showMenu && !showFavorites
         ) {
             resumeTab(tabsState.activeId)
         }
@@ -1967,6 +2289,7 @@ fun BrowserScreen(
             showTabs = false
             showHistory = false
             showMenu = false
+            showFavorites = false
         }
     }
 
@@ -1987,7 +2310,7 @@ fun BrowserScreen(
     // recalcula o próximo vencimento.
     LaunchedEffect(pendingDownloads, pendingExternals, pendingCrossHosts,
         pendingFileChooser, visible, activeTab.id,
-        showLinks, showVideos, showTabs, showHistory, showMenu) {
+        showLinks, showVideos, showTabs, showHistory, showMenu, showFavorites) {
         // A da frente exibida é protegida na poda: o próximo vencimento
         // que importa é o das que ESPERAM (senão o timer acordaria no
         // vencimento dela, não podaria nada e nunca mais acordaria pras
@@ -2062,6 +2385,17 @@ fun BrowserScreen(
                     // Cadeado decorativo: o estado da conexão vai no
                     // rótulo do campo (um nó só, sem fragmentar a pill).
                     val addressLabel = when {
+                        activeTab.incognito && secure -> stringResource(
+                            R.string
+                                .browser_incognito_address_secure_label
+                        )
+                        activeTab.incognito && hasPage -> stringResource(
+                            R.string
+                                .browser_incognito_address_not_secure_label
+                        )
+                        activeTab.incognito -> stringResource(
+                            R.string.browser_incognito_address_label
+                        )
                         !hasPage -> addressFieldLabel
                         secure -> stringResource(
                             R.string.browser_address_secure_label
@@ -2072,12 +2406,18 @@ fun BrowserScreen(
                     }
                     Icon(
                         imageVector = when {
+                            // Indicador anônimo sempre visível na barra,
+                            // não só cor: ícone próprio + rótulo acima.
+                            activeTab.incognito ->
+                                Icons.Filled.VisibilityOff
                             secure -> Icons.Filled.Lock
                             hasPage -> Icons.Filled.LockOpen
                             else -> Icons.Filled.Language
                         },
                         contentDescription = null,
-                        tint = if (secure) {
+                        tint = if (activeTab.incognito) {
+                            MaterialTheme.colorScheme.secondary
+                        } else if (secure) {
                             MaterialTheme.colorScheme.primary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -2299,6 +2639,8 @@ fun BrowserScreen(
                                     generation = generation,
                                     desktopMode = tabById(tabId)?.desktopMode
                                         ?: settings.browserDesktopMode,
+                                    incognito = tabById(tabId)
+                                        ?.incognito == true,
                                     startUrl = startUrl,
                                     // Oculta/restaurada: nasce pausada
                                     // sem rede; load no resume exibido.
@@ -2435,6 +2777,10 @@ fun BrowserScreen(
                                                 // de fundo, página de erro e
                                                 // guia oculta não gravam.
                                                 val displayed =
+                                                    browserStoragePolicy(
+                                                        tabById(tabId)
+                                                            ?.incognito == true
+                                                    ).recordHistory &&
                                                     shouldRecordBrowserHistory(
                                                         browserVisible =
                                                             liveState.snapshot().visible,
@@ -2959,9 +3305,13 @@ fun BrowserScreen(
 
             if (showHome && !activeTab.rendererGone) {
                 BrowserHome(
-                    history = historyEntries,
+                    history = visibleHistory,
                     onNavigate = { navigateTo(it) },
-                    onClearHistory = { showClearDataConfirm = true }
+                    onClearHistory = { showClearDataConfirm = true },
+                    favorites = favorites,
+                    incognito = activeTab.incognito,
+                    tabId = activeTab.id,
+                    onManageFavorites = { showFavorites = true }
                 )
             }
 
@@ -2969,8 +3319,9 @@ fun BrowserScreen(
             if (isAddressFocused && !showHome) {
                 val query = if (addressField.text == currentUrl) "" else addressField.text
                 val suggestions = browserSuggestions(
-                    historyEntries,
-                    BROWSER_SHORTCUTS.map { it.label to it.url },
+                    visibleHistory,
+                    favorites.map { it.name to it.url } +
+                        BROWSER_SHORTCUTS.map { it.label to it.url },
                     query
                 )
                 if (suggestions.isNotEmpty()) {
@@ -3189,7 +3540,7 @@ fun BrowserScreen(
     // Folha aberta pelo usuário (links/vídeos/guias/histórico/menu)
     // também não empilha com pendente: ele espera a folha fechar.
     val frontKind = if (visible && !showLinks && !showVideos && !showTabs &&
-        !showHistory && !showMenu && !showClearDataConfirm
+        !showHistory && !showMenu && !showFavorites && !showClearDataConfirm
     ) {
         frontPendingKind()
     } else {
@@ -3199,7 +3550,7 @@ fun BrowserScreen(
     // Aviso adiado atrás de modal sai assim que nada modal está na
     // frente (folha fechou e nenhum pendente tomou o lugar dela).
     val messageOverlayOpen = !visible || showLinks || showVideos ||
-        showTabs || showHistory || showMenu || showClearDataConfirm ||
+        showTabs || showHistory || showMenu || showFavorites || showClearDataConfirm ||
         frontKind != null || isFileChooserFront() ||
         pendingHttpAuth != null || pendingContextMenu != null ||
         fullscreen != null
@@ -3207,7 +3558,10 @@ fun BrowserScreen(
         if (!messageOverlayOpen && deferredMessages.isNotEmpty()) {
             val toShow = deferredMessages
             deferredMessages = emptyList()
-            toShow.forEach { onFeedback(it) }
+            toShow.forEach { (message, urgent) ->
+                if (urgent) onFeedbackUrgent(message)
+                else onFeedback(message)
+            }
         }
     }
 
@@ -3270,7 +3624,11 @@ fun BrowserScreen(
                             newTab(
                                 pendingHost.url,
                                 refuseAtLimit = true,
-                                seedUserGesture = true
+                                seedUserGesture = true,
+                                incognito = incognitoForChildTab(
+                                    tabById(pendingHost.tabId)
+                                        ?.incognito == true
+                                )
                             )
                         } else {
                             navigateTo(pendingHost.url, pendingHost.tabId)
@@ -3486,24 +3844,69 @@ fun BrowserScreen(
                 // No limite, fecha a grade ANTES do aviso: Snackbar
                 // atrás da folha expiraria escondido e toque repetido
                 // enfileiraria cópias (dedupe no FluxApp cobre o resto).
-                if (!newTab(notifyAtLimit = false)) {
+                if (!newTab(notifyAtLimit = false, incognito = false)) {
                     showTabs = false
-                    showMessage(tabsLimitMsg)
+                    showMessage(tabsLimitMsg, urgent = true)
+                }
+            },
+            onNewIncognitoTab = {
+                if (!newTab(notifyAtLimit = false, incognito = true)) {
+                    showTabs = false
+                    showMessage(tabsLimitMsg, urgent = true)
                 }
             }
         )
     }
 
+    if (visible && showFavorites) {
+        FavoritesSheet(
+            favorites = favorites,
+            onDismiss = { closeFavoritesSheet() },
+            onOpen = { favorite, inNewTab ->
+                closeFavoritesSheet()
+                if (inNewTab) {
+                    // Nova guia herda o modo atual: favorito aberto de
+                    // guia anônima não vaza pra guia normal persistida.
+                    // No teto de guias RECUSA com aviso: nunca
+                    // sequestra a guia atual navegando nela.
+                    newTab(
+                        favorite.url,
+                        refuseAtLimit = true,
+                        incognito = incognitoForChildTab(
+                            activeTab.incognito
+                        )
+                    )
+                } else {
+                    navigateTo(favorite.url)
+                }
+            },
+            onAdd = { name, url -> vm.addBrowserFavorite(name, url) },
+            onUpdate = { originalUrl, name, url ->
+                vm.updateBrowserFavorite(originalUrl, name, url)
+            },
+            onRemove = { favorite ->
+                vm.removeBrowserFavorite(favorite.url)?.let { removed ->
+                    offerFavoriteUndo(removed)
+                }
+            },
+            pendingUndo = pendingFavoriteUndo,
+            undoNotice = favoriteUndoNotice,
+            onUndo = { performFavoriteUndo() }
+        )
+    }
+
     if (visible && showHistory) {
         HistorySheet(
-            entries = historyEntries,
+            // Anônima não mostra o histórico das guias normais.
+            entries = visibleHistory,
             onDismiss = { showHistory = false },
             // Confirmação por cima da folha; cancelar volta pra ela.
             onClear = { showClearDataConfirm = true },
             onOpen = { entry ->
                 showHistory = false
                 navigateTo(entry.url)
-            }
+            },
+            incognito = activeTab.incognito
         )
     }
 
@@ -3514,6 +3917,9 @@ fun BrowserScreen(
             pageHost = if (hasPage) formatAddressForDisplay(currentUrl) else "",
             canUsePage = hasPage && !showHome,
             desktopMode = activeTab.desktopMode,
+            isFavorite = hasPage && isFavoriteUrl(favorites, currentUrl),
+            favoriteCount = favorites.size,
+            incognito = activeTab.incognito,
             onDismiss = { showMenu = false },
             onDownloadCurrent = {
                 showMenu = false
@@ -3568,7 +3974,41 @@ fun BrowserScreen(
             },
             onNewTab = {
                 showMenu = false
-                newTab()
+                newTab(incognito = false)
+            },
+            onNewIncognitoTab = {
+                showMenu = false
+                newTab(incognito = true)
+            },
+            onToggleFavorite = {
+                showMenu = false
+                if (hasPage && isFavoriteUrl(favorites, currentUrl)) {
+                    val removed = vm.removeBrowserFavorite(currentUrl)
+                    if (removed != null) {
+                        offerFavoriteUndo(removed)
+                        showFavoriteUndoSnackbar()
+                    } else {
+                        showMessage(favoriteNotFoundMsg)
+                    }
+                } else if (hasPage) {
+                    // Título pode ser a própria URL: favorito guarda
+                    // nome saneado e URL sem token (camada de dados).
+                    when (vm.addBrowserFavorite(
+                        activeTab.title, currentUrl
+                    )) {
+                        FavoriteWriteResult.OK ->
+                            showMessage(favoriteAddedMsg)
+                        FavoriteWriteResult.ALREADY_EXISTS ->
+                            showMessage(favoriteAlreadyMsg)
+                        FavoriteWriteResult.LIMIT_REACHED ->
+                            showMessage(favoriteLimitMsg)
+                        else -> showMessage(invalidAddressMsg)
+                    }
+                }
+            },
+            onFavorites = {
+                showMenu = false
+                showFavorites = true
             },
             onHistory = {
                 showMenu = false
@@ -3579,7 +4019,11 @@ fun BrowserScreen(
                 openInternalHome()
             },
             onDesktopMode = { enabled ->
-                vm.setBrowserDesktopMode(enabled)
+                // De guia anônima, modo desktop vale só nela: não
+                // vira padrão persistido das guias normais.
+                if (!activeTab.incognito) {
+                    vm.setBrowserDesktopMode(enabled)
+                }
                 applyUserAgent(enabled)
             },
             onClearHistory = {
@@ -3873,7 +4317,7 @@ fun BrowserScreen(
     // frente livre como as outras pendências (não empilha).
     val authFront = pendingHttpAuth?.takeIf {
         visible && it.tabId == activeTab.id && frontKind == null &&
-            !showLinks && !showVideos && !showTabs && !showHistory &&
+            !showLinks && !showVideos && !showTabs && !showHistory && !showFavorites &&
             !showMenu && !showClearDataConfirm && fullscreen == null &&
             pendingContextMenu == null && !isFileChooserFront()
     }
@@ -3890,6 +4334,20 @@ fun BrowserScreen(
                 },
                 text = {
                     Column {
+                        // Autofill desligado no diálogo inteiro:
+                        // senha de site não é credencial do app pra
+                        // o sistema oferecer salvar/preencher (e na
+                        // anônima, nada digitado vai pro serviço).
+                        // LocalView aqui é a janela do diálogo.
+                        val dialogView = LocalView.current
+                        DisposableEffect(dialogView) {
+                            dialogView.importantForAutofill =
+                                View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                            onDispose {
+                                dialogView.importantForAutofill =
+                                    View.IMPORTANT_FOR_AUTOFILL_AUTO
+                            }
+                        }
                         Text(
                             stringResource(
                                 R.string.browser_http_auth_message, auth.host
@@ -4092,7 +4550,11 @@ fun BrowserScreen(
                                 newTab(
                                     target.url,
                                     refuseAtLimit = true,
-                                    seedUserGesture = true
+                                    seedUserGesture = true,
+                                    incognito = incognitoForChildTab(
+                                        tabById(menu.tabId)
+                                            ?.incognito == true
+                                    )
                                 )
                             }
                         },

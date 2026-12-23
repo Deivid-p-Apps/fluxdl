@@ -46,6 +46,7 @@ import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
+import com.deividpapps.fluxdl.data.browserStoragePolicy
 import com.deividpapps.fluxdl.data.browserSubframeHardBlock
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
 import com.deividpapps.fluxdl.data.shouldShowBrowserHttpError
@@ -304,17 +305,54 @@ internal fun clearBrowserWebData(
 }
 
 /**
+ * Encerrar a sessão anônima (última guia anônima fechada): limpa o
+ * cache HTTP global e dados de formulário/matches. NÃO apaga
+ * cookies nem WebStorage: são globais e apagar deslogaria as guias
+ * normais — limite declarado na UI da guia anônima. Custo honesto:
+ * guia normal recarrega recurso que estava em cache.
+ */
+internal fun clearIncognitoSessionTraces(
+    context: android.content.Context,
+    liveWebViews: Collection<WebView>
+) {
+    fun step(block: () -> Unit) {
+        try { block() } catch (_: Exception) { }
+    }
+    val targets = (liveWebViews + BrowserWebViewRegistry.snapshot())
+        .filterNotNull().distinct()
+    if (targets.isEmpty()) {
+        var temp: WebView? = null
+        try {
+            temp = WebView(context)
+            temp.clearCache(true)
+            temp.clearFormData()
+        } catch (_: Exception) {
+        } finally {
+            destroyBrowserWebView(temp)
+        }
+    } else {
+        step { targets.first().clearCache(true) }
+        targets.forEach { webView ->
+            step { webView.clearFormData() }
+            step { webView.clearMatches() }
+        }
+    }
+}
+
+/**
  * Cria a WebView com toda a proteção e interceptação. Separado do layout pra
  * manter o composable legível; comportamento de download/sniff/cookies é o
  * mesmo de antes, só ganhou bloqueio de anúncio/popup e confirmação externa.
  */
 @SuppressLint("SetJavaScriptEnabled")
+@Suppress("DEPRECATION")
 internal fun createBrowserWebView(
     backgroundColor: Int,
     ctx: android.content.Context,
     holder: WebViewHolder,
     generation: Int,
     desktopMode: Boolean,
+    incognito: Boolean = false,
     startUrl: String,
     loadImmediately: Boolean = true,
     popupLimiter: BrowserPopupLimiter,
@@ -339,9 +377,17 @@ internal fun createBrowserWebView(
     holder.mobileUserAgent = mobileUserAgentFrom(defaultUa)
     holder.desktopUserAgent = desktopUserAgentFrom(holder.mobileUserAgent)
 
+    // Guia anônima: sem cache de recursos, sem DOM storage/database
+    // e sem cookie de terceiro (política pura testada). Limite real
+    // da plataforma, declarado na UI: cookie de primeira parte mora
+    // no jar global do CookieManager (sem jar por guia) e IndexedDB/
+    // service worker são globais — fechar a guia não apaga o jar,
+    // senão deslogaria as guias normais.
+    val storagePolicy = browserStoragePolicy(incognito)
     val ws = webView.settings
     ws.javaScriptEnabled = true
-    ws.domStorageEnabled = true
+    ws.domStorageEnabled = storagePolicy.domStorage
+    ws.databaseEnabled = storagePolicy.database
     ws.setSupportZoom(true)
     ws.builtInZoomControls = true
     ws.displayZoomControls = false
@@ -352,7 +398,21 @@ internal fun createBrowserWebView(
     // Sem salvar dados de formulário: limpar dados não pode deixar
     // resíduo de campo preenchido pra trás.
     ws.saveFormData = false
-    ws.cacheMode = WebSettings.LOAD_DEFAULT
+    // Anônima sem preenchimento automático do sistema na página
+    // (nem descendentes): autofill guardaria o que foi digitado
+    // fora do app. Teclado do aparelho segue limite declarado.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        webView.importantForAutofill = if (storagePolicy.autofill) {
+            View.IMPORTANT_FOR_AUTOFILL_AUTO
+        } else {
+            View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+    }
+    ws.cacheMode = if (storagePolicy.resourceCache) {
+        WebSettings.LOAD_DEFAULT
+    } else {
+        WebSettings.LOAD_NO_CACHE
+    }
     ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     ws.setGeolocationEnabled(false)
     // Janelas novas passam por onCreateWindow (popup tratado, nunca solto).
@@ -370,7 +430,9 @@ internal fun createBrowserWebView(
     }
     try {
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(
+            webView, storagePolicy.thirdPartyCookies
+        )
     } catch (_: Exception) {
     }
 
@@ -597,11 +659,22 @@ internal fun createBrowserWebView(
                 try { handler.cancel() } catch (_: Exception) { }
                 return
             }
-            val savedUsername = try {
-                view?.getHttpAuthUsernamePassword(host, realm)
-                    ?.firstOrNull()?.takeIf { it.isNotBlank() }
-            } catch (_: Exception) {
+            // Guia anônima não pré-preenche usuário salvo de
+            // autenticação HTTP (credencial lembrada pela plataforma
+            // é global; revelar o usuário aqui vazaria a sessão das
+            // guias normais). Limite declarado: ao confirmar, a
+            // plataforma pode lembrar a credencial globalmente.
+            val savedUsername = if (
+                !browserStoragePolicy(incognito).savedHttpAuthUsername
+            ) {
                 null
+            } else {
+                try {
+                    view?.getHttpAuthUsernamePassword(host, realm)
+                        ?.firstOrNull()?.takeIf { it.isNotBlank() }
+                } catch (_: Exception) {
+                    null
+                }
             }
             callbacks.onHttpAuth(host, realm, savedUsername, handler)
         }

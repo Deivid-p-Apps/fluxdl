@@ -33,6 +33,26 @@ import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
+import com.deividpapps.fluxdl.data.BrowserFavorite
+import com.deividpapps.fluxdl.data.FavoriteWriteResult
+import com.deividpapps.fluxdl.data.addFavorite
+import com.deividpapps.fluxdl.data.applyBackupSettings
+import com.deividpapps.fluxdl.data.browserFavorite
+import com.deividpapps.fluxdl.data.decodeBrowserFavorites
+import com.deividpapps.fluxdl.data.encodeBrowserFavorites
+import com.deividpapps.fluxdl.data.removeFavorite
+import com.deividpapps.fluxdl.data.FavoriteRestoreResult
+import com.deividpapps.fluxdl.data.restoreFavoriteOutcome
+import com.deividpapps.fluxdl.data.updateFavorite
+import com.deividpapps.fluxdl.data.AdBlockFilterStore
+import com.deividpapps.fluxdl.data.BackupDecodeResult
+import com.deividpapps.fluxdl.data.BackupError
+import com.deividpapps.fluxdl.data.backupFilterListKey
+import com.deividpapps.fluxdl.data.backupPreview
+import com.deividpapps.fluxdl.data.decodeBackup
+import com.deividpapps.fluxdl.data.BACKUP_MAX_FILE_BYTES
+import com.deividpapps.fluxdl.data.encodeBackupForExport
+import com.deividpapps.fluxdl.data.fluxBackupFromState
 import com.deividpapps.fluxdl.data.toUi
 import com.deividpapps.fluxdl.data.HlsVariant
 import com.deividpapps.fluxdl.data.hlsItemKey
@@ -1031,6 +1051,469 @@ class FluxViewModel(
         store.update { it.copy(browserDesktopMode = enabled) }
     }
 
+    // --- Favoritos do navegador (persistidos em AppSettings) ---
+    // A decisão (dedupe/teto/sanitize) é pura em BrowserFavorites;
+    // aqui só aplica dentro do lock do store e devolve o resultado
+    // pra tela traduzir. URL sempre sanitizada, sem token.
+
+    fun addBrowserFavorite(name: String, url: String): FavoriteWriteResult {
+        val favorite = browserFavorite(
+            name, url, System.currentTimeMillis()
+        ) ?: return FavoriteWriteResult.INVALID_URL
+        var result = FavoriteWriteResult.INVALID_URL
+        store.update { s ->
+            val (next, outcome) = addFavorite(
+                decodeBrowserFavorites(s.browserFavorites), favorite
+            )
+            result = outcome
+            if (outcome == FavoriteWriteResult.OK) {
+                s.copy(browserFavorites = encodeBrowserFavorites(next))
+            } else {
+                s
+            }
+        }
+        return result
+    }
+
+    fun updateBrowserFavorite(
+        originalUrl: String,
+        name: String,
+        url: String
+    ): FavoriteWriteResult {
+        var result = FavoriteWriteResult.NOT_FOUND
+        store.update { s ->
+            val (next, outcome) = updateFavorite(
+                decodeBrowserFavorites(s.browserFavorites),
+                originalUrl, name, url
+            )
+            result = outcome
+            if (outcome == FavoriteWriteResult.OK) {
+                s.copy(browserFavorites = encodeBrowserFavorites(next))
+            } else {
+                s
+            }
+        }
+        return result
+    }
+
+    /** Remove e devolve (removido, índice) pro desfazer; null se não havia. */
+    fun removeBrowserFavorite(url: String): Pair<BrowserFavorite, Int>? {
+        var removed: Pair<BrowserFavorite, Int>? = null
+        store.update { s ->
+            val (next, favorite, index) = removeFavorite(
+                decodeBrowserFavorites(s.browserFavorites), url
+            )
+            if (favorite == null) {
+                s
+            } else {
+                removed = favorite to index
+                s.copy(browserFavorites = encodeBrowserFavorites(next))
+            }
+        }
+        return removed
+    }
+
+    /** Desfaz remoção e diz o resultado: teto cheio avisa na tela. */
+    fun restoreBrowserFavorite(
+        favorite: BrowserFavorite,
+        index: Int
+    ): FavoriteRestoreResult {
+        var result = FavoriteRestoreResult.INVALID_URL
+        store.update { s ->
+            val (next, outcome) = restoreFavoriteOutcome(
+                decodeBrowserFavorites(s.browserFavorites),
+                favorite, index
+            )
+            result = outcome
+            if (outcome == FavoriteRestoreResult.RESTORED) {
+                s.copy(browserFavorites = encodeBrowserFavorites(next))
+            } else {
+                s
+            }
+        }
+        return result
+    }
+
+    // --- Backup/restauração: estado FORA da composição ---
+    // Prévia pendente, operação em curso e feedback moram aqui:
+    // rotacionar ou sair da tela de Configurações não perde a
+    // prévia, não cancela a restauração e não engole o resultado
+    // (o FluxApp mostra o feedback onde o usuário estiver).
+    // Trava anti-concorrência: importar/exportar/restaurar são
+    // mutuamente exclusivos (exportar no meio da restauração
+    // capturaria estado pela metade).
+
+    private val _backupState = MutableStateFlow(BackupUiState())
+    val backupState: StateFlow<BackupUiState> = _backupState.asStateFlow()
+    private val backupBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val backupFeedbackIds =
+        java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun emitBackupFeedback(
+        kind: BackupFeedbackKind,
+        error: BackupError? = null,
+        outcome: BackupRestoreOutcome? = null
+    ) {
+        _backupState.update {
+            it.copy(
+                feedback = BackupFeedbackEvent(
+                    id = backupFeedbackIds.incrementAndGet(),
+                    kind = kind,
+                    error = error,
+                    outcome = outcome
+                )
+            )
+        }
+    }
+
+    fun consumeBackupFeedback(id: Long) {
+        _backupState.update {
+            if (it.feedback?.id == id) it.copy(feedback = null) else it
+        }
+    }
+
+    fun dismissBackupPreview() {
+        if (_backupState.value.restoring) return
+        _backupState.update { it.copy(pendingImport = null) }
+    }
+
+    /** JSON de exportação já validado pra roundtrip, ou null se
+     *  grande demais pra importar de volta. Roda fora da main. */
+    private suspend fun validatedBackupExport(): String? =
+        withContext(Dispatchers.Default) {
+            val adBlock = AdBlockFilterStore.state.value
+            encodeBackupForExport(
+                fluxBackupFromState(
+                    settings = store.current,
+                    favorites = decodeBrowserFavorites(
+                        store.current.browserFavorites
+                    ),
+                    adBlockEnabled = adBlock.enabled,
+                    adBlockBuiltinEnabled = adBlock.builtinEnabled,
+                    filterLists = adBlock.lists,
+                    exportedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+    /**
+     * Confere ANTES de abrir o seletor de destino: backup que não
+     * caberia na importação recusa com aviso sem o picker criar/
+     * truncar arquivo anterior. [onReady] só é chamado se couber
+     * (na main, pra tela lançar o CreateDocument).
+     */
+    fun requestBackupExport(onReady: () -> Unit) {
+        if (!backupBusy.compareAndSet(false, true)) return
+        _backupState.update { it.copy(busy = true) }
+        viewModelScope.launch {
+            try {
+                if (validatedBackupExport() == null) {
+                    emitBackupFeedback(
+                        BackupFeedbackKind.EXPORT_TOO_LARGE
+                    )
+                } else {
+                    onReady()
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: Throwable) {
+                emitBackupFeedback(BackupFeedbackKind.EXPORT_FAILED)
+            } finally {
+                backupBusy.set(false)
+                _backupState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    fun exportBackup(uri: android.net.Uri) {
+        val ctx = appContext ?: run {
+            emitBackupFeedback(BackupFeedbackKind.EXPORT_FAILED)
+            return
+        }
+        if (!backupBusy.compareAndSet(false, true)) return
+        _backupState.update { it.copy(busy = true) }
+        viewModelScope.launch {
+            try {
+                // Encode + validação de roundtrip ANTES de abrir o
+                // destino: abrir com "wt" trunca o arquivo anterior,
+                // e isso só acontece com o conteúdo pronto e válido
+                // em mãos (bytes inclusive). Estado pode ter mudado
+                // desde a pré-conferência do seletor — reconfere.
+                val bytes = validatedBackupExport()
+                    ?.toByteArray(Charsets.UTF_8)
+                if (bytes == null) {
+                    emitBackupFeedback(
+                        BackupFeedbackKind.EXPORT_TOO_LARGE
+                    )
+                    return@launch
+                }
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        ctx.contentResolver.openOutputStream(uri, "wt")
+                            ?.use { stream -> stream.write(bytes) } != null
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                emitBackupFeedback(
+                    if (ok) {
+                        BackupFeedbackKind.EXPORTED
+                    } else {
+                        BackupFeedbackKind.EXPORT_FAILED
+                    }
+                )
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: Throwable) {
+                emitBackupFeedback(BackupFeedbackKind.EXPORT_FAILED)
+            } finally {
+                backupBusy.set(false)
+                _backupState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    fun importBackup(uri: android.net.Uri) {
+        val ctx = appContext ?: run {
+            emitBackupFeedback(BackupFeedbackKind.IMPORT_FAILED)
+            return
+        }
+        if (!backupBusy.compareAndSet(false, true)) return
+        _backupState.update { it.copy(busy = true) }
+        viewModelScope.launch {
+            try {
+                // Arquivo > 1 MB nem é lido inteiro: erro próprio
+                // (TOO_LARGE), não "não foi possível ler" genérico.
+                val read = withContext(Dispatchers.IO) {
+                    try {
+                        ctx.contentResolver.openInputStream(uri)
+                            ?.use { stream ->
+                                val out =
+                                    java.io.ByteArrayOutputStream()
+                                val buffer = ByteArray(16 * 1024)
+                                var total = 0
+                                while (true) {
+                                    val count = stream.read(buffer)
+                                    if (count < 0) break
+                                    total += count
+                                    if (total > BACKUP_MAX_FILE_BYTES) {
+                                        return@use BackupRead.TooLarge
+                                    }
+                                    out.write(buffer, 0, count)
+                                }
+                                BackupRead.Text(
+                                    String(
+                                        out.toByteArray(),
+                                        Charsets.UTF_8
+                                    )
+                                )
+                            } ?: BackupRead.Failed
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        BackupRead.Failed
+                    }
+                }
+                when (read) {
+                    BackupRead.Failed -> emitBackupFeedback(
+                        BackupFeedbackKind.IMPORT_FAILED
+                    )
+                    BackupRead.TooLarge -> emitBackupFeedback(
+                        BackupFeedbackKind.DECODE_ERROR,
+                        error = BackupError.TOO_LARGE
+                    )
+                    is BackupRead.Text -> {
+                        when (val result = withContext(
+                            Dispatchers.Default
+                        ) {
+                            decodeBackup(read.text)
+                        }) {
+                            is BackupDecodeResult.Failure ->
+                                emitBackupFeedback(
+                                    BackupFeedbackKind.DECODE_ERROR,
+                                    error = result.error
+                                )
+                            is BackupDecodeResult.Success -> {
+                                val backup = result.backup
+                                val adBlock =
+                                    AdBlockFilterStore.state.value
+                                _backupState.update {
+                                    it.copy(
+                                        pendingImport =
+                                            BackupPendingImport(
+                                                backup = backup,
+                                                preview = backupPreview(
+                                                    current = store.current,
+                                                    currentFavorites =
+                                                        decodeBrowserFavorites(
+                                                            store.current
+                                                                .browserFavorites
+                                                        ),
+                                                    adBlockEnabled =
+                                                        adBlock.enabled,
+                                                    adBlockBuiltinEnabled =
+                                                        adBlock
+                                                            .builtinEnabled,
+                                                    currentFilterLists =
+                                                        adBlock.lists,
+                                                    backup = backup
+                                                )
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                backupBusy.set(false)
+                _backupState.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    /**
+     * Restaura o backup da prévia confirmada. Parcial honesto: cada
+     * etapa (configurações/favoritos, toggles do bloqueador,
+     * ativada/desativada, download de lista HTTPS) é tentada e o
+     * resultado diz o que entrou e o que falhou, com nome — nunca
+     * "restaurado" genérico escondendo falha. HTTP não baixa aqui.
+     */
+    fun confirmBackupRestore() {
+        val pending = _backupState.value.pendingImport ?: return
+        if (!backupBusy.compareAndSet(false, true)) return
+        _backupState.update {
+            it.copy(pendingImport = null, busy = true, restoring = true)
+        }
+        viewModelScope.launch {
+            try {
+                val backup = pending.backup
+                val preview = pending.preview
+                var settingsApplied = false
+                try {
+                    updateSettings { applyBackupSettings(it, backup) }
+                    settingsApplied = true
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (_: Throwable) {
+                }
+                var togglesApplied = false
+                try {
+                    AdBlockFilterStore.setEnabled(backup.adBlockEnabled)
+                    AdBlockFilterStore.setBuiltinEnabled(
+                        backup.adBlockBuiltinEnabled
+                    )
+                    togglesApplied = true
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (_: Throwable) {
+                }
+                var enabledApplied = 0
+                var enabledFailed = 0
+                for (change in preview.filterListsEnabledChanges) {
+                    try {
+                        val installed = AdBlockFilterStore.state.value
+                            .lists.firstOrNull {
+                                backupFilterListKey(it.url) ==
+                                    change.list.url
+                            }
+                        if (installed == null) {
+                            enabledFailed++
+                        } else {
+                            AdBlockFilterStore.setListEnabled(
+                                installed.id, change.list.enabled
+                            )
+                            enabledApplied++
+                        }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        enabledFailed++
+                    }
+                }
+                var renamedFailed = 0
+                for (rename in preview.filterListsRenamed) {
+                    try {
+                        val installed = AdBlockFilterStore.state.value
+                            .lists.firstOrNull {
+                                backupFilterListKey(it.url) ==
+                                    rename.list.url
+                            }
+                        if (installed == null) {
+                            renamedFailed++
+                        } else {
+                            AdBlockFilterStore.setListName(
+                                installed.id, rename.list.name
+                            )
+                        }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        renamedFailed++
+                    }
+                }
+                var downloaded = 0
+                val failedNames = mutableListOf<String>()
+                for (list in preview.filterListsToInstall) {
+                    val result = try {
+                        AdBlockFilterStore.install(
+                            list.url, allowHttp = false
+                        )
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (result?.isSuccess == true) {
+                        downloaded++
+                        if (!list.enabled) {
+                            try {
+                                AdBlockFilterStore.setListEnabled(
+                                    result.getOrThrow().id, false
+                                )
+                            } catch (t: CancellationException) {
+                                throw t
+                            } catch (_: Throwable) {
+                                enabledFailed++
+                            }
+                        }
+                    } else {
+                        failedNames += list.name
+                    }
+                }
+                emitBackupFeedback(
+                    BackupFeedbackKind.RESTORED,
+                    outcome = BackupRestoreOutcome(
+                        settingsApplied = settingsApplied,
+                        togglesApplied = togglesApplied,
+                        enabledChangesApplied = enabledApplied,
+                        enabledChangesFailed = enabledFailed,
+                        renamedChangesFailed = renamedFailed,
+                        listsDownloaded = downloaded,
+                        listsFailedNames = failedNames,
+                        httpPendingNames = preview
+                            .filterListsHttpPending.map { it.name },
+                        skippedNames = preview
+                            .filterListsSkippedOverLimit.map { it.name }
+                    )
+                )
+            } finally {
+                backupBusy.set(false)
+                _backupState.update {
+                    it.copy(busy = false, restoring = false)
+                }
+            }
+        }
+    }
+
+    private sealed interface BackupRead {
+        data class Text(val text: String) : BackupRead
+        data object TooLarge : BackupRead
+        data object Failed : BackupRead
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val before = store.current
         store.update(transform)
@@ -1456,3 +1939,46 @@ class FluxViewModel(
         }.getOrNull()
     }
 }
+
+data class BackupPendingImport(
+    val backup: com.deividpapps.fluxdl.data.FluxBackup,
+    val preview: com.deividpapps.fluxdl.data.BackupPreview
+)
+
+/** Resultado honesto da restauração, etapa por etapa. */
+data class BackupRestoreOutcome(
+    val settingsApplied: Boolean,
+    val togglesApplied: Boolean,
+    val enabledChangesApplied: Int,
+    val enabledChangesFailed: Int,
+    val renamedChangesFailed: Int = 0,
+    val listsDownloaded: Int,
+    val listsFailedNames: List<String>,
+    val httpPendingNames: List<String>,
+    val skippedNames: List<String>
+) {
+    val fullyApplied: Boolean
+        get() = settingsApplied && togglesApplied &&
+            enabledChangesFailed == 0 && renamedChangesFailed == 0 &&
+            listsFailedNames.isEmpty() &&
+            httpPendingNames.isEmpty() && skippedNames.isEmpty()
+}
+
+enum class BackupFeedbackKind {
+    EXPORTED, EXPORT_FAILED, EXPORT_TOO_LARGE, IMPORT_FAILED, DECODE_ERROR,
+    RESTORED
+}
+
+data class BackupFeedbackEvent(
+    val id: Long,
+    val kind: BackupFeedbackKind,
+    val error: com.deividpapps.fluxdl.data.BackupError? = null,
+    val outcome: BackupRestoreOutcome? = null
+)
+
+data class BackupUiState(
+    val pendingImport: BackupPendingImport? = null,
+    val busy: Boolean = false,
+    val restoring: Boolean = false,
+    val feedback: BackupFeedbackEvent? = null
+)

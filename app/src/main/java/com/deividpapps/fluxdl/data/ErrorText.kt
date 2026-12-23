@@ -12,7 +12,7 @@ package com.deividpapps.fluxdl.data
  */
 enum class UserAction {
     GENERIC, PAUSE, RESUME, RETRY, CANCEL, DELETE, UPDATE_URL,
-    ADD, PROBE, OPEN_FILE, FILTER, SETTINGS
+    ADD, PROBE, OPEN_FILE, FILTER, SETTINGS, BACKUP
 }
 
 // Regex compiladas uma vez (arquivo), não a cada erro exibido.
@@ -152,6 +152,8 @@ private fun fallback(action: UserAction): String = when (action) {
         "Não foi possível abrir o arquivo. Ele pode ter sido movido ou apagado."
     UserAction.FILTER -> "Não foi possível concluir a ação na lista. Tente de novo."
     UserAction.SETTINGS -> "Não foi possível salvar agora. Tente de novo."
+    UserAction.BACKUP ->
+        "Não foi possível concluir o backup. Confira o arquivo e tente de novo."
     UserAction.GENERIC -> "Algo não deu certo. Tente de novo."
 }
 
