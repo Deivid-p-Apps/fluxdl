@@ -132,7 +132,7 @@ jobs:
           else
             set -o pipefail
             cargo install cargo-ndk --version 4.1.2 --locked --force 2>&1 | tee cargo-ndk-install.log || {
-              tail -n 20 cargo-ndk-install.log | while IFS= read -r linha; do echo "::error::${linha//%/%25}"; done
+              echo "::error::$(tail -n 5 cargo-ndk-install.log | tr '\n' ';' | cut -c1-900)"
               exit 1
             }
           fi
