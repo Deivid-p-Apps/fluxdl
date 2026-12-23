@@ -124,7 +124,7 @@ jobs:
       - name: cargo-ndk
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          command -v cargo-ndk || cargo install cargo-ndk --locked
+          command -v cargo-ndk || { cargo install cargo-ndk --locked > cargo-ndk-install.log 2>&1 || { echo "::error::FALHA-CARGO-NDK"; tail -n 3 cargo-ndk-install.log; exit 1; }; }
           cargo-ndk --version
 
       - name: Publicar log instalacao cargo-ndk
