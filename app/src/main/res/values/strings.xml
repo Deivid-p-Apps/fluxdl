@@ -228,6 +228,8 @@
     <string name="probe_failed_can_add">Não foi possível buscar o nome real: %1$s. Você ainda pode adicionar com o nome atual.</string>
     <string name="probe_url_changed">O link mudou durante a busca do nome real. Confira o link e toque em Adicionar de novo.</string>
     <string name="browser_cross_host_title">Abrir página de outro site?</string>
+    <string name="browser_popup_title">Abrir em nova guia?</string>
+    <string name="browser_popup_message">Esta página pediu para abrir %1$s em uma nova guia. Só continue se você reconhece o destino.</string>
     <string name="browser_app_home">Downloads</string>
     <string name="browser_new_tab">Nova guia</string>
     <string name="browser_tabs">Guias</string>

@@ -3,7 +3,12 @@ package com.deividpapps.fluxdl
 import com.deividpapps.fluxdl.data.BROWSER_MAX_TABS
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.BrowserTabState
+import com.deividpapps.fluxdl.data.BrowserLiveSnapshot
+import com.deividpapps.fluxdl.data.BrowserNavigationDecision
+import com.deividpapps.fluxdl.data.BrowserPageSnapshot
+import com.deividpapps.fluxdl.data.BrowserPopupDisposition
 import com.deividpapps.fluxdl.data.BrowserTabsState
+import com.deividpapps.fluxdl.data.browserPopupDisposition
 import com.deividpapps.fluxdl.data.browserSuggestions
 import com.deividpapps.fluxdl.data.closeBrowserTab
 import com.deividpapps.fluxdl.data.decodeBrowserTabs
@@ -193,5 +198,91 @@ class BrowserTabsTest {
         // Relembrar id existente renova a posição sem duplicar.
         rememberClosedTabId(closed, "tab-7", cap = 4)
         assertEquals(listOf("tab-6", "tab-8", "tab-9", "tab-7"), closed.toList())
+    }
+
+    @Test
+    fun liveSnapshotPageVisibleOnlyForActiveShownTab() {
+        val shown = BrowserLiveSnapshot(
+            activeId = "tab-2", visible = true, activeShowHome = false
+        )
+        assertTrue(shown.isPageVisible("tab-2"))
+        // Guia de fundo nunca é a página exibida (callback dela não manda
+        // na barra/progresso/popup da ativa).
+        assertFalse(shown.isPageVisible("tab-1"))
+        // Navegador oculto atrás da Home do app: nada exibido.
+        assertFalse(shown.copy(visible = false).isPageVisible("tab-2"))
+        // Home interna cobrindo a página: página não está exibida.
+        assertFalse(shown.copy(activeShowHome = true).isPageVisible("tab-2"))
+    }
+
+    @Test
+    fun popupOnlyOpensNewTabWhenOwnerPageVisible() {
+        // Mesmo site com gesto, dona ativa e visível: guia nova na hora.
+        assertEquals(
+            BrowserPopupDisposition.OPEN_NEW_TAB,
+            browserPopupDisposition(BrowserNavigationDecision.ALLOW, true)
+        )
+        // Dona de fundo/oculta: pendência, nunca sequestra a guia atual.
+        assertEquals(
+            BrowserPopupDisposition.PEND_CONFIRMATION,
+            browserPopupDisposition(BrowserNavigationDecision.ALLOW, false)
+        )
+        // Cross-host confirma sempre, mesmo com a dona visível.
+        assertEquals(
+            BrowserPopupDisposition.PEND_CONFIRMATION,
+            browserPopupDisposition(
+                BrowserNavigationDecision.CONFIRM_CROSS_HOST, true
+            )
+        )
+        assertEquals(
+            BrowserPopupDisposition.PEND_EXTERNAL,
+            browserPopupDisposition(
+                BrowserNavigationDecision.CONFIRM_EXTERNAL, true
+            )
+        )
+        assertEquals(
+            BrowserPopupDisposition.BLOCK,
+            browserPopupDisposition(BrowserNavigationDecision.BLOCK, true)
+        )
+        assertEquals(
+            BrowserPopupDisposition.BLOCK,
+            browserPopupDisposition(BrowserNavigationDecision.IGNORE, false)
+        )
+    }
+
+    @Test
+    fun pageSnapshotUrlHostAndClosedTravelTogether() {
+        val page = BrowserPageSnapshot()
+            .withUrl("https://cdn.example.com:8443/video.mp4?token=x")
+        assertEquals("https://cdn.example.com:8443/video.mp4?token=x", page.url)
+        assertEquals("cdn.example.com", page.host)
+        assertFalse(page.closed)
+        // Troca de navegação troca URL+host no mesmo snapshot.
+        val next = page.withUrl("http://other.test/page")
+        assertEquals("other.test", next.host)
+        // Fechar limpa tudo junto e callback tardio não ressuscita.
+        val closed = next.closedSnapshot()
+        assertTrue(closed.closed)
+        assertEquals("", closed.url)
+        assertNull(closed.host)
+        assertEquals(closed, closed.withUrl("https://zombie.test/"))
+        // Reabertura da factory: viva, sem página herdada e geração NOVA —
+        // callback da WebView destruída continua inválido após reabrir.
+        val reopened = closed.reopened()
+        assertFalse(reopened.closed)
+        assertEquals("", reopened.url)
+        assertTrue(reopened.isCurrent(reopened.generation))
+        assertFalse(reopened.isCurrent(page.generation))
+        assertFalse(reopened.isCurrent(closed.generation))
+        assertFalse(closed.isCurrent(closed.generation))
+        assertEquals(
+            "example.com",
+            reopened.withUrl("https://example.com/").host
+        )
+        // Navegação dentro da geração preserva o token.
+        assertEquals(
+            reopened.generation,
+            reopened.withUrl("https://example.com/").generation
+        )
     }
 }

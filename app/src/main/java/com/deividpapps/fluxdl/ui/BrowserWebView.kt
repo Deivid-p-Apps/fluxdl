@@ -20,6 +20,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.RequiresApi
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
+import com.deividpapps.fluxdl.data.BrowserPageSnapshot
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
 import com.deividpapps.fluxdl.data.isAdOrTrackerHost
 import com.deividpapps.fluxdl.data.isDownloadableUrl
@@ -44,8 +45,9 @@ internal class BrowserWebViewCallbacks(
     val onSniffCandidate: (String, String) -> Unit,
     val onMediaCandidate: (String, String, String?, Long?) -> Unit,
     val onBlockedRequest: () -> Unit,
-    val pageUrlProvider: () -> String,
-    val pageHostProvider: () -> String?,
+    // Snapshot atômico da página (URL+host+fechada) do holder capturado
+    // direto na factory: thread de fundo nunca faz lookup em mapa.
+    val pageSnapshotProvider: () -> BrowserPageSnapshot,
     val onDownload: (String, String?, String?, String?, Long) -> Unit,
     val onRendererGone: (WebView?) -> Unit,
     val onFileChooser: (
@@ -64,6 +66,7 @@ internal fun createBrowserWebView(
     backgroundColor: Int,
     ctx: android.content.Context,
     holder: WebViewHolder,
+    generation: Int,
     desktopMode: Boolean,
     startUrl: String,
     callbacks: BrowserWebViewCallbacks
@@ -72,6 +75,8 @@ internal fun createBrowserWebView(
     // Fundo do tema ANTES de settings/load: WebView nasce branca e o
     // primeiro frame vazava como flash branco em tema escuro.
     webView.setBackgroundColor(backgroundColor)
+    // Geração já aberta por quem chamou (beginGeneration): callbacks desta
+    // WebView capturam o token e morrem com ela, mesmo se o holder reabrir.
     holder.webView = webView
 
     val defaultUa = webView.settings.userAgentString.orEmpty()
@@ -116,6 +121,7 @@ internal fun createBrowserWebView(
             request: WebResourceRequest?
         ): Boolean {
             val uri = request?.url ?: return true
+            if (!holder.isCurrent(generation)) return true
             return callbacks.onNavigation(
                 uri,
                 request.isForMainFrame,
@@ -126,12 +132,12 @@ internal fun createBrowserWebView(
 
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
-            callbacks.onPageStarted(view, url.orEmpty())
+            if (holder.isCurrent(generation)) callbacks.onPageStarted(view, url.orEmpty())
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
-            callbacks.onPageFinished(view, url.orEmpty())
+            if (holder.isCurrent(generation)) callbacks.onPageFinished(view, url.orEmpty())
         }
 
         override fun doUpdateVisitedHistory(
@@ -140,7 +146,9 @@ internal fun createBrowserWebView(
             isReload: Boolean
         ) {
             super.doUpdateVisitedHistory(view, url, isReload)
-            callbacks.onVisitedHistory(view, url.orEmpty(), isReload)
+            if (holder.isCurrent(generation)) {
+                callbacks.onVisitedHistory(view, url.orEmpty(), isReload)
+            }
         }
 
         override fun onReceivedSslError(
@@ -149,7 +157,7 @@ internal fun createBrowserWebView(
             error: SslError?
         ) {
             handler?.cancel()
-            callbacks.onSslError()
+            if (holder.isCurrent(generation)) callbacks.onSslError()
         }
 
         override fun onReceivedError(
@@ -159,7 +167,9 @@ internal fun createBrowserWebView(
         ) {
             super.onReceivedError(view, request, error)
             val url = request?.url?.toString().orEmpty()
-            if (request?.isForMainFrame == true && url != "about:blank") {
+            if (holder.isCurrent(generation) && request?.isForMainFrame == true &&
+                url != "about:blank"
+            ) {
                 callbacks.onMainFrameError()
             }
         }
@@ -170,8 +180,9 @@ internal fun createBrowserWebView(
             errorResponse: WebResourceResponse?
         ) {
             super.onReceivedHttpError(view, request, errorResponse)
+            if (!holder.isCurrent(generation)) return
             val reqUrl = request?.url?.toString().orEmpty()
-            val pageUrl = callbacks.pageUrlProvider()
+            val pageUrl = callbacks.pageSnapshotProvider().url
             if (reqUrl.isNotBlank() &&
                 isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
             ) {
@@ -185,6 +196,7 @@ internal fun createBrowserWebView(
 
         override fun onLoadResource(view: WebView?, url: String?) {
             super.onLoadResource(view, url)
+            if (!holder.isCurrent(generation)) return
             val resUrl = url?.trim().orEmpty()
             // Popunder conhecido fica fora do sniff mesmo com o
             // bloqueador desligado (proteção de navegação).
@@ -192,10 +204,9 @@ internal fun createBrowserWebView(
                 !isKnownPopunderUrl(resUrl) &&
                 !isAdOrTrackerHost(resUrl, AdBlockFilterStore.snapshot())
             ) {
-                callbacks.onSniffCandidate(resUrl, callbacks.pageUrlProvider())
-                callbacks.onMediaCandidate(
-                    resUrl, callbacks.pageUrlProvider(), null, null
-                )
+                val pageUrl = callbacks.pageSnapshotProvider().url
+                callbacks.onSniffCandidate(resUrl, pageUrl)
+                callbacks.onMediaCandidate(resUrl, pageUrl, null, null)
             }
         }
 
@@ -207,10 +218,21 @@ internal fun createBrowserWebView(
             // observa candidatos a download. Frame principal nunca é barrado
             // aqui (redirect de anúncio é tratado na navegação).
             val reqUrl = request?.url?.toString().orEmpty()
-            if (reqUrl.isBlank() || request?.isForMainFrame == true) return null
-            val pageUrl = callbacks.pageUrlProvider()
+            if (reqUrl.isBlank()) return null
+            // Um snapshot só: URL e host da MESMA navegação, e guia
+            // fechada não busca mais nada (nem frame principal).
+            val page = callbacks.pageSnapshotProvider()
+            if (!page.isCurrent(generation)) {
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            }
+            if (request?.isForMainFrame == true) return null
+            val pageUrl = page.url
             if (shouldBlockBrowserSubRequest(
-                    reqUrl, callbacks.pageHostProvider(),
+                    reqUrl, page.host,
                     AdBlockFilterStore.snapshot()
                 )
             ) {
@@ -234,6 +256,9 @@ internal fun createBrowserWebView(
             view: WebView?,
             detail: RenderProcessGoneDetail?
         ): Boolean {
+            // Fecha a geração JÁ: intercept de fundo não fareja página
+            // morta enquanto o post da tela não roda.
+            holder.markClosed()
             callbacks.onRendererGone(view)
             return true
         }
@@ -242,12 +267,12 @@ internal fun createBrowserWebView(
     webView.webChromeClient = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
             super.onProgressChanged(view, newProgress)
-            callbacks.onProgress(newProgress)
+            if (holder.isCurrent(generation)) callbacks.onProgress(newProgress)
         }
 
         override fun onReceivedTitle(view: WebView?, title: String?) {
             super.onReceivedTitle(view, title)
-            callbacks.onTitle(title?.trim().orEmpty())
+            if (holder.isCurrent(generation)) callbacks.onTitle(title?.trim().orEmpty())
         }
 
         override fun onCreateWindow(
@@ -256,6 +281,8 @@ internal fun createBrowserWebView(
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
+            // Guia dona fechada: popup tardio não abre nada.
+            if (!holder.isCurrent(generation)) return false
             // Popup sem gesto: barra sem nem criar WebView (nada vaza).
             if (!isUserGesture) {
                 callbacks.onBlockedRequest()
@@ -276,6 +303,7 @@ internal fun createBrowserWebView(
                 try {
                     popup.stopLoading()
                     popup.setDownloadListener(null)
+                    popup.webChromeClient = null
                     popup.webViewClient = WebViewClient()
                     popup.removeAllViews()
                     popup.destroy()
@@ -327,7 +355,7 @@ internal fun createBrowserWebView(
                 }
             }
             popup.setDownloadListener { url, userAgent, contentDisposition, mime, length ->
-                if (!finished) {
+                if (!finished && holder.isCurrent(generation)) {
                     callbacks.onDownload(url, userAgent, contentDisposition, mime, length)
                     destroyPopup()
                 }
@@ -344,12 +372,21 @@ internal fun createBrowserWebView(
             fileChooserParams: FileChooserParams?
         ): Boolean {
             val callback = filePathCallback ?: return false
+            if (!holder.isCurrent(generation)) {
+                try {
+                    callback.onReceiveValue(null)
+                } catch (_: Exception) {
+                }
+                return true
+            }
             return callbacks.onFileChooser(callback, fileChooserParams)
         }
     }
 
     webView.setDownloadListener { url, userAgent, contentDisposition, mime, length ->
-        callbacks.onDownload(url, userAgent, contentDisposition, mime, length)
+        if (holder.isCurrent(generation)) {
+            callbacks.onDownload(url, userAgent, contentDisposition, mime, length)
+        }
     }
 
     webView.loadUrl(startUrl)

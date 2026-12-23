@@ -48,6 +48,100 @@ fun rememberClosedTabId(
 }
 
 /**
+ * Fotografia do estado vivo do navegador para callbacks da WebView.
+ *
+ * A factory do AndroidView roda uma vez e os callbacks dela sobrevivem a
+ * muitas recomposições: capturar `activeTab`/`visible`/`showHome` daquela
+ * composição congela o passado (guia de fundo sobrescrevendo a barra da
+ * ativa, popup sequestrando a guia errada). A composição publica este
+ * snapshot a cada recomposição num holder atômico e TODO callback lê dele.
+ */
+data class BrowserLiveSnapshot(
+    val activeId: String,
+    val visible: Boolean,
+    val activeShowHome: Boolean
+) {
+    /** Guia dona está ativa E com a página realmente exibida (sem home por cima). */
+    fun isPageVisible(tabId: String): Boolean =
+        visible && tabId == activeId && !activeShowHome
+}
+
+/** O que fazer com um popup já julgado pela política de navegação. */
+enum class BrowserPopupDisposition {
+    /** Dona ativa e visível: abre guia nova agora. */
+    OPEN_NEW_TAB,
+
+    /** Dona oculta/inativa ou destino pede confirmação: vira pendência. */
+    PEND_CONFIRMATION,
+
+    /** Destino é app externo: pendência de confirmação externa. */
+    PEND_EXTERNAL,
+
+    /** Barrado pela política: conta e descarta. */
+    BLOCK
+}
+
+/**
+ * Popup só abre guia na hora se a guia dona está ativa e visível. Popup de
+ * guia de fundo/oculta NUNCA sequestra a navegação: vira pendência e o
+ * usuário decide ao voltar para a guia dona.
+ */
+fun browserPopupDisposition(
+    decision: BrowserNavigationDecision,
+    ownerPageVisible: Boolean
+): BrowserPopupDisposition = when (decision) {
+    BrowserNavigationDecision.ALLOW ->
+        if (ownerPageVisible) {
+            BrowserPopupDisposition.OPEN_NEW_TAB
+        } else {
+            BrowserPopupDisposition.PEND_CONFIRMATION
+        }
+    BrowserNavigationDecision.CONFIRM_CROSS_HOST ->
+        BrowserPopupDisposition.PEND_CONFIRMATION
+    BrowserNavigationDecision.CONFIRM_EXTERNAL ->
+        BrowserPopupDisposition.PEND_EXTERNAL
+    BrowserNavigationDecision.BLOCK,
+    BrowserNavigationDecision.IGNORE -> BrowserPopupDisposition.BLOCK
+}
+
+/**
+ * Página atual de uma guia como unidade atômica: URL, host derivado e
+ * fechamento viajam juntos. Antes eram dois @Volatile separados e a thread
+ * de fundo do shouldInterceptRequest podia ler URL de uma navegação com
+ * host de outra; guia fechada também não tinha sinal no holder.
+ */
+data class BrowserPageSnapshot(
+    val url: String = "",
+    val host: String? = null,
+    val closed: Boolean = false,
+    val generation: Int = 0
+) {
+    /** Nova URL da mesma geração viva; fechada não ressuscita por callback tardio. */
+    fun withUrl(newUrl: String): BrowserPageSnapshot =
+        if (closed) {
+            this
+        } else {
+            BrowserPageSnapshot(newUrl, hostFromUrl(newUrl), generation = generation)
+        }
+
+    /**
+     * Fechamento/evicção/renderer morto: limpa a página, marca morta e
+     * AVANÇA a geração — callback da WebView antiga continua inválido
+     * mesmo depois que o holder reabrir para a geração seguinte.
+     */
+    fun closedSnapshot(): BrowserPageSnapshot =
+        BrowserPageSnapshot(closed = true, generation = generation + 1)
+
+    /** Reabertura (factory nova no mesmo holder): geração nova, sem página. */
+    fun reopened(): BrowserPageSnapshot =
+        BrowserPageSnapshot(generation = generation + 1)
+
+    /** Callback pertence à geração viva atual (não a uma WebView destruída). */
+    fun isCurrent(callbackGeneration: Int): Boolean =
+        !closed && generation == callbackGeneration
+}
+
+/**
  * Estado persistível de uma guia. O histórico interno da WebView NÃO entra
  * aqui (não é serializável de forma confiável): após rotação/processo, a
  * guia recarrega [url] e o voltar interno recomeça — limite declarado.
