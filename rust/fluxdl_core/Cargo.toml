@@ -33,12 +33,11 @@ libc = "0.2"
 # propósito: alinha reqwest 0.12/ring do grafo atual; a linha 9.x traz
 # reqwest 0.13 (aws-lc-sys/cmake + platform-verifier) — risco nas ABIs
 # Android. Sem default-features: o padrão é native-tls/OpenSSL.
-librqbit = { version = "=8.0.0", default-features = false }
+librqbit = { version = "=8.0.0", default-features = false, features = ["rust-tls"] }
 # librqbit-core nunca teve 8.0.0: o librqbit 8.0.0 usa ^4.1 sem
 # defaults (com defaults ligaria sha1-crypto-hash/OpenSSL contra o
 # sha1-crypto-hash do rust-tls).
-librqbit-core = { version = "4.1", default-features = false, features = ["sha1-crypto-hash"] }
-librqbit-bencode = { version = "3", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-core = { version = "=8.0.0", default-features = false, features = ["sha1-ring"] }
 
 [dev-dependencies]
 sha2 = "0.11"
