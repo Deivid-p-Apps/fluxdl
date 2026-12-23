@@ -37,7 +37,7 @@ librqbit = { version = "=8.0.0", default-features = false, features = ["rust-tls
 # librqbit-core nunca teve 8.0.0: o librqbit 8.0.0 usa ^4.1 sem
 # defaults (com defaults ligaria sha1-crypto-hash/OpenSSL contra o
 # sha1-ring do rust-tls).
-librqbit-core = { version = "4.1", default-features = false }
+librqbit-core = { version = "4.1", default-features = false, features = ["sha1-ring"] }
 
 [dev-dependencies]
 sha2 = "0.11"
