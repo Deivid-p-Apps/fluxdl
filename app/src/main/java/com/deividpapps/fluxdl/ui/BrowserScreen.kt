@@ -11,9 +11,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.ViewGroup
+import android.provider.MediaStore
 import android.webkit.CookieManager
-import android.webkit.MimeTypeMap
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
@@ -118,7 +117,17 @@ import com.deividpapps.fluxdl.data.AppSettings
 import com.deividpapps.fluxdl.data.BROWSER_MAX_TABS
 import com.deividpapps.fluxdl.data.BROWSER_PENDING_TTL_MS
 import com.deividpapps.fluxdl.data.BrowserDownloadDisposition
+import com.deividpapps.fluxdl.data.BrowserCaptureKind
 import com.deividpapps.fluxdl.data.BrowserLiveSnapshot
+import com.deividpapps.fluxdl.data.BrowserPageErrorKind
+import com.deividpapps.fluxdl.data.addBoundedSeen
+import com.deividpapps.fluxdl.data.browserErrorDismissible
+import com.deividpapps.fluxdl.data.browserEvictionCandidates
+import com.deividpapps.fluxdl.data.browserSaveMimeType
+import com.deividpapps.fluxdl.data.isBrowserRouteFragmentChange
+import com.deividpapps.fluxdl.data.isSameBrowserDocument
+import com.deividpapps.fluxdl.data.parseBrowserFileChooserSpec
+import com.deividpapps.fluxdl.data.sanitizeChooserFilenameHint
 import com.deividpapps.fluxdl.data.BrowserPendingEnqueueAction
 import com.deividpapps.fluxdl.data.BrowserPendingKind
 import com.deividpapps.fluxdl.data.BrowserPopupLimiter
@@ -177,7 +186,6 @@ import com.deividpapps.fluxdl.data.isKnownPopunderUrl
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.rawSchemeFromUrl
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.Locale
 import kotlinx.coroutines.delay
 
 
@@ -217,6 +225,9 @@ fun BrowserScreen(
     val sslErrorMsg = stringResource(R.string.browser_ssl_error)
     val loadErrorMsg = stringResource(R.string.browser_load_error)
     val httpErrorMsg = stringResource(R.string.browser_http_error)
+    val fileChooserBusyMsg = stringResource(R.string.browser_file_chooser_busy)
+    val fileChooserFailedMsg =
+        stringResource(R.string.browser_file_chooser_failed)
     val invalidAddressMsg = stringResource(R.string.browser_invalid_address)
     val blobUnsupportedMsg = stringResource(R.string.browser_blob_unsupported)
     val rendererGoneMsg = stringResource(R.string.browser_renderer_gone)
@@ -493,10 +504,15 @@ fun BrowserScreen(
             isBrowserPendingExpired(chooser.enqueuedAtMs, nowMs) &&
             !isFileChooserFront()
         ) {
+            // Inline (deliverFileChooser é declarada depois; função
+            // local não pode ser chamada antes da declaração).
             pendingFileChooser = null
             val callback = fileChooserHolder.callback
             fileChooserHolder.callback = null
             fileChooserHolder.tabId = null
+            try { fileChooserHolder.captureFile?.delete() } catch (_: Exception) { }
+            fileChooserHolder.captureFile = null
+            fileChooserHolder.captureUri = null
             try {
                 callback?.onReceiveValue(null)
             } catch (_: Exception) {
@@ -676,14 +692,14 @@ fun BrowserScreen(
                 if (!bitmap.isRecycled) bitmap.recycle()
             } catch (_: Exception) {
             }
-        }, 600L)
+        }, 2_000L)
     }
 
     /**
      * Miniatura real só da guia ATIVA, visível, com página exibida e WebView
      * anexada — capturar inativa/desanexada substituía miniatura boa por
      * imagem vazia. Freio de 1s (onPageFinished + transições chamam muito)
-     * e reuso do bitmap quando o tamanho não muda.
+     * Bitmap novo a cada captura: o antigo pode estar em exibição.
      */
     fun captureThumbnail(tabId: String, force: Boolean = false) {
         // Estado vivo: miniatura só da guia ativa com página exibida AGORA,
@@ -701,25 +717,28 @@ fun BrowserScreen(
             val targetH = (270f * webView.height / webView.width).toInt()
                 .coerceIn(120, 480)
             val old = thumbnails[tabId]
-            val bitmap = if (old != null && !old.isRecycled &&
-                old.width == targetW && old.height == targetH
-            ) {
-                old
-            } else {
+            // Bitmap novo sempre: reusar o antigo desenhava por cima da
+            // miniatura que a grade pode estar exibindo neste frame.
+            val bitmap =
                 Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            }
             val canvas = Canvas(bitmap)
             canvas.scale(targetW.toFloat() / webView.width, targetH.toFloat() / webView.height)
             webView.draw(canvas)
-            if (bitmap !== old) {
-                thumbnails[tabId] = bitmap
-                recycleLater(old)
-            }
+            thumbnails[tabId] = bitmap
+            recycleLater(old)
         } catch (_: Exception) {
         }
     }
 
-    fun pauseTab(tabId: String) {
+    fun pauseTab(tabId: String, stampLastUsed: Boolean = false) {
+        // Sair da guia é o último uso dela: sem este carimbo, a guia
+        // recém-deixada parecia a mais antiga e a evicção LRU a
+        // descartava antes de guias esquecidas (inversão na prática).
+        // Pausa global (ON_STOP/ocultação) NÃO carimba: carimbar todas
+        // em sequência transformava a ordem LRU em ordem do mapa.
+        if (stampLastUsed) {
+            holders[tabId]?.lastUsedAtMs = SystemClock.elapsedRealtime()
+        }
         try {
             holders[tabId]?.webView?.onPause()
         } catch (_: Exception) {
@@ -732,6 +751,9 @@ fun BrowserScreen(
      * escondido atrás da home ou da Home do app.
      */
     fun resumeTab(tabId: String) {
+        // Grade de guias aberta: página atrás dela não retoma (áudio
+        // escondido) por NENHUM caminho — efeito, factory ou closeTab.
+        if (showTabs) return
         if (!liveState.snapshot().visible || tabId != tabsState.activeId) return
         val tab = tabById(tabId) ?: return
         if (tab.showHome || !tab.hasPage) return
@@ -795,14 +817,15 @@ fun BrowserScreen(
     /** No máximo [BROWSER_MAX_LIVE_WEBVIEWS] WebViews vivas; ativa nunca sai. */
     fun enforceLiveWebViewLimit() {
         val live = holders.entries
-            .filter { it.value.webView != null && it.key != tabsState.activeId }
-            .sortedBy { it.value.lastUsedAtMs }
-        var excess = live.size + 1 - BROWSER_MAX_LIVE_WEBVIEWS
-        for ((tabId, _) in live) {
-            if (excess <= 0) break
-            evictTabWebView(tabId)
-            excess--
-        }
+            .filter { it.value.webView != null }
+            .associate { it.key to it.value.lastUsedAtMs }
+        val active = tabsState.active
+        browserEvictionCandidates(
+            live, tabsState.activeId, BROWSER_MAX_LIVE_WEBVIEWS,
+            activeWillCreateWebView = !active.rendererGone &&
+                (active.webViewCreated ||
+                    (active.hasPage && !active.showHome))
+        ).forEach { evictTabWebView(it) }
     }
 
     fun selectTab(tabId: String) {
@@ -812,7 +835,7 @@ fun BrowserScreen(
         }
         val target = tabById(tabId) ?: return
         captureThumbnail(tabsState.activeId, force = true)
-        pauseTab(tabsState.activeId)
+        pauseTab(tabsState.activeId, stampLastUsed = true)
         focusManager.clearFocus()
         keyboardController?.hide()
         tabsState = selectBrowserTab(tabsState, tabId)
@@ -842,11 +865,12 @@ fun BrowserScreen(
         }
         val holder = holderFor(tabId)
         holder.lastUsedAtMs = SystemClock.elapsedRealtime()
+        holder.resetNavChain(normalized)
         when {
             tab.rendererGone -> updateTab(tabId) {
                 it.copy(
                     url = normalized, showHome = false, homeReturnsToPage = false,
-                    error = null, rendererGone = false, webViewCreated = true,
+                    error = null, errorKind = null, rendererGone = false, webViewCreated = true,
                     generation = it.generation + 1,
                     lastUserNavAtMs = SystemClock.elapsedRealtime()
                 )
@@ -854,7 +878,7 @@ fun BrowserScreen(
             holder.webView != null -> {
                 updateTab(tabId) {
                     it.copy(
-                        showHome = false, homeReturnsToPage = false, error = null,
+                        showHome = false, homeReturnsToPage = false, error = null, errorKind = null,
                         lastUserNavAtMs = SystemClock.elapsedRealtime()
                     )
                 }
@@ -865,7 +889,7 @@ fun BrowserScreen(
                 // Primeira navegação: a factory nasce já com esta URL.
                 it.copy(
                     url = normalized, showHome = false, homeReturnsToPage = false,
-                    error = null, webViewCreated = true,
+                    error = null, errorKind = null, webViewCreated = true,
                     lastUserNavAtMs = SystemClock.elapsedRealtime()
                 )
             }
@@ -913,7 +937,7 @@ fun BrowserScreen(
             return false
         }
         captureThumbnail(tabsState.activeId, force = true)
-        pauseTab(tabsState.activeId)
+        pauseTab(tabsState.activeId, stampLastUsed = true)
         focusManager.clearFocus()
         keyboardController?.hide()
         tabsState = next
@@ -941,6 +965,17 @@ fun BrowserScreen(
         val callback = fileChooserHolder.callback
         fileChooserHolder.callback = null
         fileChooserHolder.tabId = null
+        // Captura cancelada: o temporário vazio não fica no cache.
+        // Captura entregue: o arquivo fica (a página lê dele).
+        val captureFile = fileChooserHolder.captureFile
+        val captureUri = fileChooserHolder.captureUri
+        fileChooserHolder.captureFile = null
+        fileChooserHolder.captureUri = null
+        if (captureFile != null &&
+            (uris == null || captureUri == null || captureUri !in uris)
+        ) {
+            try { captureFile.delete() } catch (_: Exception) { }
+        }
         try {
             callback?.onReceiveValue(uris)
         } catch (_: Exception) {
@@ -973,7 +1008,10 @@ fun BrowserScreen(
             }
             syncAddressFor(target)
             holderFor(target.id).lastUsedAtMs = SystemClock.elapsedRealtime()
-            resumeTab(target.id)
+            // Grade aberta: a nova ativa espera atrás dela pausada;
+            // retomar aqui tocava áudio/vídeo escondido atrás da grade.
+            // O efeito de fechar a grade retoma.
+            if (!showTabs) resumeTab(target.id)
         }
         enforceLiveWebViewLimit()
     }
@@ -1018,6 +1056,16 @@ fun BrowserScreen(
             ?.takeIf { it.isNotBlank() && it != download.url }
     )
 
+    /** Zera sniff/vídeos da guia (troca de documento, reload, SPA). */
+    fun resetSniffState(tabId: String, holder: WebViewHolder) {
+        sniffedByTab.remove(tabId)
+        videosByTab.remove(tabId)
+        holder.sniffSeen.clear()
+        holder.videoSeen.clear()
+        holder.videoEnrichSeen.clear()
+        holder.lastDomScanUrl = ""
+    }
+
     /**
      * Vídeo detectado entra na lista da guia; anúncio/popunder nunca.
      * Chamável de thread de fundo (shouldInterceptRequest): recebe o holder
@@ -1039,7 +1087,15 @@ fun BrowserScreen(
         val key = video.url.substringBefore('#')
         val enriching = video.posterUrl != null || video.title.isNotBlank() ||
             video.durationSeconds != null
-        if (!holder.videoSeen.add(key) && !enriching) return
+        // Teto no dedupe: página gerando .mp4?i=n sem parar para de
+        // postar pra main e de inflar memória. Enrich (poster/título)
+        // passa uma única vez por vídeo — repetir era flood igual.
+        val isNew = addBoundedSeen(holder.videoSeen, key)
+        if (!isNew &&
+            !(enriching && addBoundedSeen(holder.videoEnrichSeen, key))
+        ) {
+            return
+        }
         mainHandler.post {
             if (!holder.isCurrent(generation) || !isTabAlive(tabId)) return@post
             val pageUrl = holder.pageUrl
@@ -1108,7 +1164,7 @@ fun BrowserScreen(
                         sniffedByTab[tabId] = addSniffCandidates(
                             sniffedByTab[tabId] ?: emptyList(), urls, pageUrl
                         )
-                        holder.sniffSeen.addAll(urls)
+                        urls.forEach { addBoundedSeen(holder.sniffSeen, it) }
                     }
                     val domVideos = extractDomVideos(json, pageUrl)
                         .filterNot { isKnownPopunderUrl(it.url) }
@@ -1117,7 +1173,10 @@ fun BrowserScreen(
                         }
                     if (domVideos.isNotEmpty()) {
                         domVideos.forEach {
-                            holder.videoSeen.add(it.url.substringBefore('#'))
+                            addBoundedSeen(
+                                holder.videoSeen,
+                                it.url.substringBefore('#')
+                            )
                         }
                         videosByTab[tabId] = addDetectedVideos(
                             videosByTab[tabId] ?: emptyList(), domVideos
@@ -1230,7 +1289,10 @@ fun BrowserScreen(
         val webView = holder?.webView
         when {
             holder?.deferredStartUrl != null -> resumeTab(tabsState.activeId)
-            webView != null -> webView.reload()
+            webView != null -> {
+                holder.resetNavChain(tabsState.active.url)
+                webView.reload()
+            }
             tabsState.active.hasPage -> navigateTo(tabsState.active.url)
         }
     }
@@ -1308,6 +1370,15 @@ fun BrowserScreen(
             )
         ) {
             BrowserNavigationDecision.ALLOW -> {
+                if (isForMainFrame && isHttpUrl(url)) {
+                    // Cadeia do erro: redirect entra na cadeia atual;
+                    // navegação pra documento novo recomeça a cadeia.
+                    if (isRedirect) {
+                        holder.noteNavUrl(url)
+                    } else {
+                        holder.resetNavChain(url)
+                    }
+                }
                 // Só gesto real carimba: redirect dentro da cadeia NÃO
                 // renova o carimbo (cadeia autorrenovável manteria o
                 // gesto vivo pra attachment automático abrir folha+probe
@@ -1438,7 +1509,7 @@ fun BrowserScreen(
     /** Menu: home interna sobre a página da guia (voltar retorna a ela). */
     fun openInternalHome() {
         captureThumbnail(tabsState.activeId, force = true)
-        pauseTab(tabsState.activeId)
+        pauseTab(tabsState.activeId, stampLastUsed = true)
         focusManager.clearFocus()
         keyboardController?.hide()
         updateActive {
@@ -1455,7 +1526,7 @@ fun BrowserScreen(
     /** Botão Downloads: volta pra Home do app sem perder as guias. */
     fun exitToAppHome() {
         captureThumbnail(tabsState.activeId, force = true)
-        pauseTab(tabsState.activeId)
+        pauseTab(tabsState.activeId, stampLastUsed = true)
         focusManager.clearFocus()
         keyboardController?.hide()
         showLinks = false
@@ -1540,6 +1611,102 @@ fun BrowserScreen(
     ) { uris: List<Uri> ->
         deliverFileChooser(if (uris.isEmpty()) null else uris.toTypedArray())
     }
+    // MODE_SAVE e captura (câmera/vídeo/áudio) via intent do sistema:
+    // o resultado volta como Uri única pro callback da página.
+    val fileChooserIntentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val dataUri = result.data?.data
+        val captureUri = fileChooserHolder.captureUri
+        val captureFile = fileChooserHolder.captureFile
+        when {
+            result.resultCode != android.app.Activity.RESULT_OK ->
+                deliverFileChooser(null)
+            // Arquivo do EXTRA_OUTPUT cheio vence a Uri do resultado
+            // (OEM que devolve cópia/thumbnail não substitui o original).
+            captureUri != null && (captureFile?.length() ?: 0L) > 0L ->
+                deliverFileChooser(arrayOf(captureUri))
+            dataUri != null -> deliverFileChooser(arrayOf(dataUri))
+            captureUri != null -> {
+                showMessage(fileChooserFailedMsg)
+                deliverFileChooser(null)
+            }
+            else -> deliverFileChooser(null)
+        }
+    }
+
+    fun launchFileChooserSave(chooser: PendingFileChooser) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = browserSaveMimeType(
+                chooser.mimeTypes.toList(), chooser.filenameHint
+            )
+            putExtra(Intent.EXTRA_TITLE, chooser.filenameHint)
+        }
+        try {
+            fileChooserIntentLauncher.launch(intent)
+        } catch (_: Exception) {
+            // Sem app de câmera/gravador: cai pro seletor de arquivo
+            // em vez de derrubar o pedido inteiro.
+            try {
+                fileChooserSingleLauncher.launch(chooser.mimeTypes)
+            } catch (_: Exception) {
+                showMessage(fileChooserFailedMsg)
+                deliverFileChooser(null)
+            }
+        }
+    }
+
+    fun launchFileChooserCapture(chooser: PendingFileChooser) {
+        try {
+            val dir = java.io.File(context.cacheDir, "capture")
+            dir.mkdirs()
+            // Varredura: captura entregue fica pra página ler, mas não
+            // pra sempre no cache (privacidade/espaço).
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            dir.listFiles()?.forEach { old ->
+                if (old.lastModified() < cutoff) {
+                    try { old.delete() } catch (_: Exception) { }
+                }
+            }
+            val (action, ext) = when (chooser.captureKind) {
+                BrowserCaptureKind.IMAGE ->
+                    MediaStore.ACTION_IMAGE_CAPTURE to "jpg"
+                BrowserCaptureKind.VIDEO ->
+                    MediaStore.ACTION_VIDEO_CAPTURE to "mp4"
+                BrowserCaptureKind.AUDIO ->
+                    MediaStore.Audio.Media.RECORD_SOUND_ACTION to "m4a"
+                BrowserCaptureKind.NONE -> return
+            }
+            val intent = Intent(action)
+            if (chooser.captureKind != BrowserCaptureKind.AUDIO) {
+                // Câmera/vídeo gravam no nosso temporário via
+                // FileProvider; áudio devolve a Uri no resultado.
+                val file = java.io.File(
+                    dir, "captura-" + System.nanoTime() + "." + ext
+                )
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    context, context.packageName + ".fileprovider", file
+                )
+                fileChooserHolder.captureFile = file
+                fileChooserHolder.captureUri = uri
+                intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                // FLAG_GRANT_* sozinho não concede o EXTRA_OUTPUT em
+                // vários OEMs: ClipData com a Uri é o que concede.
+                intent.clipData = ClipData.newUri(
+                    context.contentResolver, "captura", uri
+                )
+                intent.addFlags(
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            fileChooserIntentLauncher.launch(intent)
+        } catch (_: Exception) {
+            showMessage(fileChooserFailedMsg)
+            deliverFileChooser(null)
+        }
+    }
 
     // Sair pra Home do app mantém esta composição viva (oculta) no FluxApp:
     // guias/WebViews sobrevivem. Dispose aqui é rotação/fim da Activity:
@@ -1595,6 +1762,7 @@ fun BrowserScreen(
             holders.values.forEach {
                 it.sniffSeen.clear()
                 it.videoSeen.clear()
+                it.videoEnrichSeen.clear()
             }
         }
         BrowserDataClearHooks.register(hook)
@@ -1604,8 +1772,10 @@ fun BrowserScreen(
     // Página revelada/escondida por qualquer caminho (home interna,
     // troca de guia, volta da Home do app): resume/pausa e dispara o
     // load adiado de quem nasceu oculta.
-    LaunchedEffect(visible, activeTab.id, activeTab.showHome, activeTab.hasPage) {
-        if (visible && !activeTab.showHome && activeTab.hasPage) {
+    LaunchedEffect(
+        visible, activeTab.id, activeTab.showHome, activeTab.hasPage, showTabs
+    ) {
+        if (visible && !showTabs && !activeTab.showHome && activeTab.hasPage) {
             resumeTab(activeTab.id)
             // Página que terminou em guia de fundo não gravou histórico
             // escondida; ao ser exibida já pronta, grava agora (1x/URL).
@@ -1630,6 +1800,29 @@ fun BrowserScreen(
         } else {
             pauseTab(activeTab.id)
         }
+    }
+
+    // Grade de guias: abrir pausa a ativa (nada tocando atrás dela);
+    // fechar retoma — se um pendente estiver na frente, a retomada
+    // espera ele resolver (este efeito relança quando as filas mudam).
+    LaunchedEffect(
+        showTabs, pendingDownloads, pendingExternals, pendingCrossHosts,
+        pendingFileChooser
+    ) {
+        if (showTabs) {
+            pauseTab(tabsState.activeId)
+        } else if (visible && frontPendingKind() == null &&
+            !isFileChooserFront() && !showLinks && !showVideos &&
+            !showHistory && !showMenu
+        ) {
+            resumeTab(tabsState.activeId)
+        }
+    }
+
+    // Home interna abriu/fechou ou a página atrás dela trocou: a barra
+    // de endereço ressincroniza com a guia (sem atropelar digitação).
+    LaunchedEffect(activeTab.showHome, activeTab.url, activeTab.id) {
+        if (!isAddressFocused) syncAddressDisplay()
     }
 
     // Oculto atrás da Home do app: pausa a guia ativa e fecha folhas;
@@ -1889,7 +2082,7 @@ fun BrowserScreen(
                         hasPage -> IconButton(
                             modifier = Modifier.size(48.dp),
                             onClick = {
-                                updateActive { it.copy(error = null) }
+                                updateActive { it.copy(error = null, errorKind = null) }
                                 reloadActivePage()
                             }
                         ) {
@@ -1929,14 +2122,13 @@ fun BrowserScreen(
                         progressState.intValue = 0
                         updateActive {
                             it.copy(
-                                rendererGone = false, error = null,
+                                rendererGone = false, error = null, errorKind = null,
                                 canGoBack = false, canGoForward = false,
                                 webViewCreated = true,
                                 generation = it.generation + 1
                             )
                         }
                     },
-                    onDismiss = null
                 )
             } else if (activeTab.webViewCreated) {
                 val tabId = activeTab.id
@@ -1970,6 +2162,9 @@ fun BrowserScreen(
                                 val startUrl = tabById(tabId)?.url
                                     ?.takeIf { isHttpUrl(it) } ?: "about:blank"
                                 val generation = holder.beginGeneration(startUrl)
+                                holder.resetNavChain(
+                                    if (isHttpUrl(startUrl)) startUrl else ""
+                                )
                                 createBrowserWebView(
                                     backgroundColor = browserBg.toArgb(),
                                     ctx = ctx,
@@ -1981,7 +2176,7 @@ fun BrowserScreen(
                                     // Oculta/restaurada: nasce pausada
                                     // sem rede; load no resume exibido.
                                     loadImmediately = liveState.snapshot()
-                                        .isPageVisible(tabId),
+                                        .isPageVisible(tabId) && !showTabs,
                                     popupLimiter = popupLimiter,
                                     callbacks = BrowserWebViewCallbacks(
                                         onNavigation = { uri, mainFrame, gesture, redirect, method ->
@@ -2028,6 +2223,11 @@ fun BrowserScreen(
                                                         nowMs =
                                                             SystemClock.elapsedRealtime()
                                                     )
+                                                if (url in holder.navChainSnapshot()) {
+                                                    holder.noteNavUrl(url)
+                                                } else {
+                                                    holder.resetNavChain(url)
+                                                }
                                                 holder.pageUrl = url
                                                 // Progresso da página anterior
                                                 // não vale pra esta: histórico
@@ -2037,10 +2237,7 @@ fun BrowserScreen(
                                                 holder.mainFrameErrorInLoad = false
                                                 holder.lastDomScanUrl = ""
                                                 if (changed) {
-                                                    sniffedByTab.remove(tabId)
-                                                    videosByTab.remove(tabId)
-                                                    holder.sniffSeen.clear()
-                                                    holder.videoSeen.clear()
+                                                    resetSniffState(tabId, holder)
                                                 }
                                                 updateTab(tabId) {
                                                     it.copy(
@@ -2054,7 +2251,7 @@ fun BrowserScreen(
                                                             } else {
                                                                 false
                                                             },
-                                                        error = null,
+                                                        error = null, errorKind = null,
                                                         canGoBack = view?.canGoBack() == true,
                                                         canGoForward =
                                                             view?.canGoForward() == true
@@ -2122,10 +2319,38 @@ fun BrowserScreen(
                                         },
                                         onVisitedHistory = { view, url, isReload ->
                                             if (isHttpUrl(url)) {
+                                                val previousUrl = holder.pageUrl
+                                                val documentChanged =
+                                                    previousUrl.isNotBlank() &&
+                                                        (!isSameBrowserDocument(
+                                                            previousUrl, url
+                                                        ) ||
+                                                            isBrowserRouteFragmentChange(
+                                                                previousUrl, url
+                                                            ))
                                                 holder.pageUrl = url
+                                                if (documentChanged || isReload) {
+                                                    // SPA trocou de documento
+                                                    // ou reload: links/vídeos
+                                                    // da página anterior não
+                                                    // valem pra esta (antes
+                                                    // misturavam e o scan novo
+                                                    // era barrado pelo dedupe).
+                                                    resetSniffState(tabId, holder)
+                                                }
                                                 updateTab(tabId) {
                                                     it.copy(
                                                         url = url,
+                                                        error = if (documentChanged) {
+                                                            null
+                                                        } else {
+                                                            it.error
+                                                        },
+                                                        errorKind = if (documentChanged) {
+                                                            null
+                                                        } else {
+                                                            it.errorKind
+                                                        },
                                                         canGoBack = view?.canGoBack() == true,
                                                         canGoForward =
                                                             view?.canGoForward() == true
@@ -2158,7 +2383,13 @@ fun BrowserScreen(
                                             holder.progress = 100
                                             holder.finishedOkUrl = ""
                                             holder.mainFrameErrorInLoad = true
-                                            updateTab(tabId) { it.copy(error = sslErrorMsg) }
+                                            updateTab(tabId) {
+                                                it.copy(
+                                                    error = sslErrorMsg,
+                                                    errorKind =
+                                                        BrowserPageErrorKind.SSL
+                                                )
+                                            }
                                             if (tabId == liveState.snapshot().activeId) {
                                                 progressState.intValue = 100
                                             }
@@ -2167,7 +2398,13 @@ fun BrowserScreen(
                                             holder.progress = 100
                                             holder.finishedOkUrl = ""
                                             holder.mainFrameErrorInLoad = true
-                                            updateTab(tabId) { it.copy(error = loadErrorMsg) }
+                                            updateTab(tabId) {
+                                                it.copy(
+                                                    error = loadErrorMsg,
+                                                    errorKind =
+                                                        BrowserPageErrorKind.LOAD
+                                                )
+                                            }
                                             if (tabId == liveState.snapshot().activeId) {
                                                 progressState.intValue = 100
                                             }
@@ -2175,13 +2412,19 @@ fun BrowserScreen(
                                         onMainFrameHttpError = {
                                             holder.finishedOkUrl = ""
                                             holder.mainFrameErrorInLoad = true
-                                            updateTab(tabId) { it.copy(error = httpErrorMsg) }
+                                            updateTab(tabId) {
+                                                it.copy(
+                                                    error = httpErrorMsg,
+                                                    errorKind =
+                                                        BrowserPageErrorKind.HTTP
+                                                )
+                                            }
                                         },
                                         onSniffCandidate = { url, pageUrl ->
                                             // Fundo: holder direto + set
                                             // sincronizado; mapa só na main.
                                             if (holder.isCurrent(generation) &&
-                                                holder.sniffSeen.add(url)
+                                                addBoundedSeen(holder.sniffSeen, url)
                                             ) {
                                                 mainHandler.post {
                                                     if (holder.isCurrent(generation) &&
@@ -2234,7 +2477,7 @@ fun BrowserScreen(
                                                 holder.mainFrameErrorInLoad = false
                                                 updateTab(tabId) {
                                                     it.copy(
-                                                        rendererGone = true, error = null,
+                                                        rendererGone = true, error = null, errorKind = null,
                                                         canGoBack = false,
                                                         canGoForward = false
                                                     )
@@ -2253,45 +2496,35 @@ fun BrowserScreen(
                                 onFileChooser = { callback, params ->
                                     if (!holder.isCurrent(generation) ||
                                         !liveState.snapshot().isPageVisible(tabId) ||
-                                        !isTabAlive(tabId)
+                                        !isTabAlive(tabId) ||
+                                        fileChooserHolder.callback != null
                                     ) {
                                         // Guia oculta/inativa/morta não abre
-                                        // seletor sobre outra tela.
+                                        // seletor sobre outra tela; segundo
+                                        // pedido com um já em andamento é
+                                        // recusado sem derrubar o primeiro
+                                        // (antes substituía o callback e o
+                                        // resultado ia pra página errada).
+                                        if (fileChooserHolder.callback != null &&
+                                            liveState.snapshot().isPageVisible(tabId)
+                                        ) {
+                                            showMessage(fileChooserBusyMsg)
+                                        }
                                         try {
                                             callback.onReceiveValue(null)
                                         } catch (_: Exception) {
                                         }
                                         true
                                     } else {
-                                    try {
-                                        fileChooserHolder.callback?.onReceiveValue(null)
-                                    } catch (_: Exception) {
-                                    }
                                     fileChooserHolder.callback = callback
                                     fileChooserHolder.tabId = tabId
-                                    val rawTypes = params?.acceptTypes?.toList()
-                                        ?.filter { it.isNotBlank() } ?: emptyList()
-                                    val mapped = rawTypes.mapNotNull { type ->
-                                        if (type.contains('/')) {
-                                            type
-                                        } else {
-                                            val ext = type.trimStart('.')
-                                                .lowercase(Locale.ROOT)
-                                            if (ext.isEmpty()) {
-                                                null
-                                            } else {
-                                                MimeTypeMap.getSingleton()
-                                                    .getMimeTypeFromExtension(ext) ?: "*/*"
-                                            }
-                                        }
-                                    }.distinct()
-                                    val mimeTypes = if (mapped.isEmpty()) {
-                                        arrayOf("*/*")
-                                    } else {
-                                        mapped.toTypedArray()
-                                    }
-                                    val multiple = params?.mode ==
-                                        WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                                    val spec = parseBrowserFileChooserSpec(
+                                        rawAcceptTypes =
+                                            params?.acceptTypes?.toList(),
+                                        mode = params?.mode ?: 0,
+                                        captureEnabled =
+                                            params?.isCaptureEnabled == true
+                                    )
                                     // Origem visível antes do seletor: o
                                     // FileChooserParams não diz se o pedido
                                     // veio de iframe cross-origin, então a
@@ -2302,10 +2535,21 @@ fun BrowserScreen(
                                         originHost = hostFromUrl(
                                             holder.pageUrl
                                         ) ?: holder.pageUrl,
-                                        mimeTypes = mimeTypes,
-                                        multiple = multiple,
+                                        mimeTypes =
+                                            spec.mimeTypes.toTypedArray(),
+                                        multiple = spec.multiple,
                                         enqueuedAtMs =
-                                            SystemClock.elapsedRealtime()
+                                            SystemClock.elapsedRealtime(),
+                                        save = spec.save,
+                                        captureKind = spec.captureKind,
+                                        filenameHint =
+                                            sanitizeChooserFilenameHint(
+                                                try {
+                                                    params?.filenameHint
+                                                } catch (_: Exception) {
+                                                    null
+                                                }
+                                            )
                                     )
                                     true
                                     }
@@ -2374,15 +2618,38 @@ fun BrowserScreen(
             }
 
             val error = activeTab.error
+            val errorKind = activeTab.errorKind
             if (error != null && !showHome && !activeTab.rendererGone) {
-                BrowserErrorOverlay(
-                    message = error,
-                    onRetry = {
-                        updateActive { it.copy(error = null) }
-                        if (hasPage) reloadActivePage()
-                    },
-                    onDismiss = { updateActive { it.copy(error = null) } }
-                )
+                if (errorKind != null && browserErrorDismissible(errorKind)) {
+                    // HTTP: a página renderizou atrás — banner no topo,
+                    // nunca overlay cobrindo o corpo do 404/500.
+                    BrowserHttpErrorBanner(
+                        message = error,
+                        onRetry = {
+                            updateActive {
+                                it.copy(error = null, errorKind = null)
+                            }
+                            if (hasPage) reloadActivePage()
+                        },
+                        onDismiss = {
+                            updateActive {
+                                it.copy(error = null, errorKind = null)
+                            }
+                        }
+                    )
+                } else {
+                    // Carga/SSL: sem página válida atrás e SEM "ver mesmo
+                    // assim" (em SSL isso seria bypass de certificado).
+                    BrowserErrorOverlay(
+                        message = error,
+                        onRetry = {
+                            updateActive {
+                                it.copy(error = null, errorKind = null)
+                            }
+                            if (hasPage) reloadActivePage()
+                        },
+                        )
+                }
             }
 
             // Badge de vídeos estilo 1DM: só aparece quando há vídeo na
@@ -2789,6 +3056,7 @@ fun BrowserScreen(
             onClear = {
                 videosByTab.remove(activeTab.id)
                 webViewHolder.videoSeen.clear()
+                webViewHolder.videoEnrichSeen.clear()
             },
             onDownload = { video ->
                 showVideos = false
@@ -2967,36 +3235,79 @@ fun BrowserScreen(
             AlertDialog(
                 onDismissRequest = { deliverFileChooser(null) },
                 title = {
-                    Text(stringResource(R.string.browser_file_chooser_title))
-                },
-                text = {
                     Text(
                         stringResource(
-                            R.string.browser_file_chooser_message,
-                            chooser.originHost
+                            if (chooser.save) {
+                                R.string.browser_file_chooser_save_title
+                            } else {
+                                R.string.browser_file_chooser_title
+                            }
                         )
                     )
+                },
+                text = {
+                    Column {
+                        Text(
+                            stringResource(
+                                if (chooser.save) {
+                                    R.string.browser_file_chooser_save_message
+                                } else {
+                                    R.string.browser_file_chooser_message
+                                },
+                                chooser.originHost
+                            )
+                        )
+                        if (chooser.captureKind != BrowserCaptureKind.NONE) {
+                            TextButton(
+                                onClick = {
+                                    pendingFileChooser = null
+                                    launchFileChooserCapture(chooser)
+                                }
+                            ) {
+                                Text(
+                                    stringResource(
+                                        when (chooser.captureKind) {
+                                            BrowserCaptureKind.IMAGE ->
+                                                R.string.browser_file_chooser_camera
+                                            BrowserCaptureKind.VIDEO ->
+                                                R.string.browser_file_chooser_video
+                                            else ->
+                                                R.string.browser_file_chooser_audio
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(
                         onClick = {
                             pendingFileChooser = null
                             try {
-                                if (chooser.multiple) {
-                                    fileChooserMultipleLauncher
-                                        .launch(chooser.mimeTypes)
-                                } else {
-                                    fileChooserSingleLauncher
-                                        .launch(chooser.mimeTypes)
+                                when {
+                                    chooser.save ->
+                                        launchFileChooserSave(chooser)
+                                    chooser.multiple ->
+                                        fileChooserMultipleLauncher
+                                            .launch(chooser.mimeTypes)
+                                    else ->
+                                        fileChooserSingleLauncher
+                                            .launch(chooser.mimeTypes)
                                 }
                             } catch (_: Exception) {
+                                showMessage(fileChooserFailedMsg)
                                 deliverFileChooser(null)
                             }
                         }
                     ) {
                         Text(
                             stringResource(
-                                R.string.browser_file_chooser_open
+                                if (chooser.save) {
+                                    R.string.browser_file_chooser_save_open
+                                } else {
+                                    R.string.browser_file_chooser_open
+                                }
                             )
                         )
                     }

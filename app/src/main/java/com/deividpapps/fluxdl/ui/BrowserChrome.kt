@@ -32,7 +32,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -131,8 +133,7 @@ internal fun BottomNavItem(
 @Composable
 internal fun BrowserErrorOverlay(
     message: String,
-    onRetry: () -> Unit,
-    onDismiss: (() -> Unit)?
+    onRetry: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.background.copy(alpha = 0.96f),
@@ -167,10 +168,58 @@ internal fun BrowserErrorOverlay(
             Button(onClick = onRetry) {
                 Text(stringResource(R.string.browser_retry))
             }
-            if (onDismiss != null) {
-                Spacer(Modifier.height(4.dp))
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.browser_see_page))
+        }
+    }
+}
+
+/**
+ * Aviso de erro HTTP: banner no topo, NUNCA overlay — o corpo de um
+ * 404/500 que renderizou continua visível, rolável e utilizável atrás.
+ * Dispensável porque a página existe; erro de carga/SSL usa o overlay
+ * sem "ver mesmo assim".
+ */
+@Composable
+internal fun BrowserHttpErrorBanner(
+    message: String,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shadowElevation = 6.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.ErrorOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.browser_retry))
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.browser_dismiss_error))
                 }
             }
         }

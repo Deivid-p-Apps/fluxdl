@@ -917,7 +917,10 @@ class BrowserUtilsTest {
         assertEquals(DOM_MAX_CANDIDATES, extractDomCandidates(many, "https://site.example/").size)
 
         // Script não varre <picture><source> (apenas video/audio source) e limita a 200.
-        assertTrue(DOM_SNIFF_SCRIPT.contains("video source[src],audio source[src]"))
+        assertTrue(DOM_SNIFF_SCRIPT.contains("audio[src],audio source[src],video source[src]"))
+        // Shadow DOM aberto + iframe same-origin entram na varredura.
+        assertTrue(DOM_SNIFF_SCRIPT.contains("shadowRoot"))
+        assertTrue(DOM_SNIFF_SCRIPT.contains("contentDocument"))
         assertFalse(DOM_SNIFF_SCRIPT.contains("picture"))
         assertTrue(DOM_SNIFF_SCRIPT.contains("MAX=200"))
         assertTrue(DOM_SNIFF_SCRIPT.contains("a[href][download]"))

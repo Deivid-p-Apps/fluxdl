@@ -37,6 +37,9 @@ import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.browserSubframeHardBlock
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
+import com.deividpapps.fluxdl.data.shouldShowBrowserHttpError
+import com.deividpapps.fluxdl.data.shouldShowBrowserLoadError
+import com.deividpapps.fluxdl.data.shouldShowBrowserSslError
 import java.io.ByteArrayInputStream
 import java.util.Collections
 import java.util.WeakHashMap
@@ -304,8 +307,19 @@ internal fun createBrowserWebView(
             handler: SslErrorHandler?,
             error: SslError?
         ) {
+            // Sempre cancela (nunca proceed): certificado inválido não
+            // carrega, sem exceção nem "ver mesmo assim". Overlay só se
+            // é o documento principal atual; sub-recurso inseguro some
+            // em silêncio sem cobrir a página que carregou.
             handler?.cancel()
-            if (holder.isCurrent(generation)) callbacks.onSslError()
+            if (holder.isCurrent(generation) &&
+                shouldShowBrowserSslError(
+                    error?.url.orEmpty(),
+                    holder.navChainSnapshot()
+                )
+            ) {
+                callbacks.onSslError()
+            }
         }
 
         override fun onReceivedError(
@@ -315,8 +329,16 @@ internal fun createBrowserWebView(
         ) {
             super.onReceivedError(view, request, error)
             val url = request?.url?.toString().orEmpty()
-            if (holder.isCurrent(generation) && request?.isForMainFrame == true &&
-                url != "about:blank"
+            // Só erro do frame principal da página ATUAL: sub-recurso,
+            // callback obsoleto de navegação anterior e ERR_ABORTED
+            // (parar/trocar no meio) não viram overlay sobre página boa.
+            if (holder.isCurrent(generation) &&
+                shouldShowBrowserLoadError(
+                    isForMainFrame = request?.isForMainFrame == true,
+                    requestUrl = url,
+                    pageUrls = holder.navChainSnapshot(),
+                    errorCode = error?.errorCode ?: 0
+                )
             ) {
                 callbacks.onMainFrameError()
             }
@@ -337,7 +359,15 @@ internal fun createBrowserWebView(
                 callbacks.onSniffCandidate(reqUrl, pageUrl)
                 callbacks.onMediaCandidate(reqUrl, pageUrl, errorResponse?.mimeType, null)
             }
-            if (request?.isForMainFrame == true) {
+            // HTTP de erro no frame principal atual vira banner (a tela
+            // decide), nunca overlay cobrindo o corpo que renderizou.
+            if (shouldShowBrowserHttpError(
+                    isForMainFrame = request?.isForMainFrame == true,
+                    requestUrl = reqUrl,
+                    pageUrls = holder.navChainSnapshot(),
+                    statusCode = errorResponse?.statusCode ?: 0
+                )
+            ) {
                 callbacks.onMainFrameHttpError()
             }
         }

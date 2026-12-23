@@ -315,7 +315,7 @@ private fun TabCard(
                 Modifier.fillMaxWidth().aspectRatio(4f / 3f)
                     .background(MaterialTheme.colorScheme.surface)
             ) {
-                if (thumbnail != null) {
+                if (thumbnail != null && !thumbnail.isRecycled) {
                     Image(
                         bitmap = thumbnail.asImageBitmap(),
                         contentDescription = null,
@@ -623,7 +623,7 @@ private fun PosterThumb(video: DetectedVideo, headers: Map<String, String>) {
         modifier = Modifier.size(width = 72.dp, height = 48.dp)
     ) {
         val bmp = bitmap
-        if (bmp != null) {
+        if (bmp != null && !bmp.isRecycled) {
             Image(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = null,

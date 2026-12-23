@@ -142,33 +142,97 @@ fun addDetectedVideos(
 ): List<DetectedVideo> = candidates.fold(current) { acc, c -> addDetectedVideo(acc, c) }
 
 /**
- * Itens "V|url|poster|titulo|duracaoSeg" do scan de DOM (vídeo de verdade:
- * <video> currentSrc/src/source + poster). Campos vazios viram null/0.
- * Título/poster vêm do DOM; nada é inventado.
+ * Classificação de candidato que veio de um <video> do DOM: o elemento é
+ * sinal forte, então URL sem extensão (ex.: `videoplayback` do YouTube,
+ * CDN com query assinada) conta como vídeo — antes era descartada e o
+ * vídeo principal sumia da lista. Segmento solto e mime de áudio puro
+ * continuam fora; mime declarado no <source type> manda quando existe.
+ */
+/** Extensões sabidamente não-vídeo: <video src="capa.jpg"> não é vídeo. */
+private val NON_VIDEO_EXTENSIONS = setOf(
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico", "heic",
+    "mp3", "m4a", "ogg", "wav", "flac", "opus", "aac", "wma",
+    "zip", "rar", "7z", "tar", "gz", "pdf", "doc", "docx", "xls",
+    "xlsx", "ppt", "pptx", "txt", "csv", "md", "epub", "apk", "exe",
+    "html", "htm", "css", "js", "json", "xml"
+)
+
+fun classifyDomVideo(url: String, mimeType: String? = null): DetectedMediaKind? {
+    if (!isHttpUrl(url)) return null
+    val ext = extensionFromUrl(url)
+    if (ext in SEGMENT_EXTENSIONS) return null
+    val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+    if (mime != null && mime.startsWith("audio/") &&
+        mime !in setOf(
+            "audio/mpegurl", "audio/x-mpegurl"
+        )
+    ) {
+        return null
+    }
+    classifyDetectedMedia(url, mimeType)?.let { return it }
+    // Sem classificação por extensão/mime: só aceita sem extensão ou
+    // com extensão desconhecida (endpoint que serve vídeo, ex.:
+    // videoplayback, /stream.php). Extensão sabidamente não-vídeo fora.
+    return if (ext == null || ext !in NON_VIDEO_EXTENSIONS) {
+        DetectedMediaKind.VIDEO
+    } else {
+        null
+    }
+}
+
+/**
+ * Itens do scan de DOM: "V|url|poster|titulo|duracaoSeg|mime" (vídeo de
+ * verdade, um por candidato do <video>: currentSrc, src e cada <source>)
+ * e "M|url|mime" (mídia solta com type declarado). Campos vazios viram
+ * null/0. Título/poster vêm do DOM; nada é inventado. Dedupe por URL sem
+ * fragmento aqui também: o mesmo arquivo via currentSrc+source não
+ * ocupa duas vagas do teto.
  */
 fun extractDomVideos(json: String, pageUrl: String): List<DetectedVideo> {
     val out = mutableListOf<DetectedVideo>()
+    val seen = HashSet<String>()
     for (raw in extractJsonStrings(json)) {
-        if (!raw.startsWith("V|")) continue
+        val isVideo = raw.startsWith("V|")
+        val isMedia = raw.startsWith("M|")
+        if (!isVideo && !isMedia) continue
         val parts = raw.split("|")
         if (parts.size < 2) continue
         val url = resolveDomUrl(parts[1], pageUrl) ?: continue
-        val kind = classifyDetectedMedia(url) ?: continue
-        val poster = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
-            ?.let { resolveDomUrl(it, pageUrl) }
-        val title = parts.getOrNull(3)?.trim().orEmpty()
-        val duration = parts.getOrNull(4)?.toDoubleOrNull()
-            ?.takeIf { it.isFinite() && it > 0 }
-        out += DetectedVideo(
-            url = url,
-            pageUrl = pageUrl,
-            title = title,
-            posterUrl = poster,
-            kind = kind,
-            format = detectedMediaFormat(url, kind),
-            durationSeconds = duration,
-            fromDom = true
-        )
+        if (detectedVideoKey(url) in seen) continue
+        if (isMedia) {
+            // Mídia solta só entra com classificação de verdade (extensão
+            // ou mime de vídeo/playlist): <audio> sem extensão não vira
+            // "vídeo" na lista.
+            val mime = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+            val kind = classifyDetectedMedia(url, mime) ?: continue
+            seen.add(detectedVideoKey(url))
+            out += DetectedVideo(
+                url = url,
+                pageUrl = pageUrl,
+                kind = kind,
+                format = detectedMediaFormat(url, kind),
+                fromDom = true
+            )
+        } else {
+            val mime = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
+            val kind = classifyDomVideo(url, mime) ?: continue
+            seen.add(detectedVideoKey(url))
+            val poster = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+                ?.let { resolveDomUrl(it, pageUrl) }
+            val title = parts.getOrNull(3)?.trim().orEmpty()
+            val duration = parts.getOrNull(4)?.toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it > 0 }
+            out += DetectedVideo(
+                url = url,
+                pageUrl = pageUrl,
+                title = title,
+                posterUrl = poster,
+                kind = kind,
+                format = detectedMediaFormat(url, kind),
+                durationSeconds = duration,
+                fromDom = true
+            )
+        }
         if (out.size >= BROWSER_MAX_VIDEOS) break
     }
     return out

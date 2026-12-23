@@ -4,6 +4,7 @@ import android.net.Uri
 import android.webkit.ValueCallback
 import android.webkit.WebView
 import androidx.compose.runtime.saveable.Saver
+import com.deividpapps.fluxdl.data.BrowserCaptureKind
 import com.deividpapps.fluxdl.data.BrowserLiveSnapshot
 import com.deividpapps.fluxdl.data.BrowserPageSnapshot
 import com.deividpapps.fluxdl.data.BrowserTabState
@@ -89,6 +90,9 @@ internal class BrowserLiveStateHolder(initial: BrowserLiveSnapshot) {
 internal class FileChooserHolder {
     var callback: ValueCallback<Array<Uri>>? = null
     var tabId: String? = null
+    /** Arquivo temporário de captura (câmera/vídeo) aguardando resultado. */
+    var captureFile: java.io.File? = null
+    var captureUri: Uri? = null
 }
 
 /** Pedido de arquivo aguardando confirmação com a origem visível. */
@@ -97,7 +101,11 @@ internal data class PendingFileChooser(
     val originHost: String,
     val mimeTypes: Array<String>,
     val multiple: Boolean,
-    val enqueuedAtMs: Long = 0L
+    val enqueuedAtMs: Long = 0L,
+    /** MODE_SAVE: a página quer um destino gravável, não um envio. */
+    val save: Boolean = false,
+    val captureKind: BrowserCaptureKind = BrowserCaptureKind.NONE,
+    val filenameHint: String = "arquivo"
 )
 
 internal class WebViewHolder {
@@ -127,6 +135,42 @@ internal class WebViewHolder {
         Collections.synchronizedSet(HashSet<String>())
     val videoSeen: MutableSet<String> =
         Collections.synchronizedSet(HashSet<String>())
+    /** Vídeos já enriquecidos 1x (poster/título): flood de enrich não
+     * posta pra main sem parar. Limpa junto com videoSeen. */
+    val videoEnrichSeen: MutableSet<String> =
+        Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Cadeia da navegação atual (inicial/semeada + redirects + documento
+     * atual, teto 16): erro de frame principal só vira overlay/banner
+     * se casa com ela. Sem cadeia (antes de qualquer navegação), nada
+     * casa — sub-recurso com erro não cobre a página.
+     */
+    private val navChainUrls: MutableSet<String> =
+        Collections.synchronizedSet(LinkedHashSet<String>())
+
+    fun resetNavChain(url: String) {
+        synchronized(navChainUrls) {
+            navChainUrls.clear()
+            if (url.isNotBlank()) navChainUrls.add(url)
+        }
+    }
+
+    fun noteNavUrl(url: String) {
+        if (url.isBlank()) return
+        synchronized(navChainUrls) {
+            navChainUrls.add(url)
+            while (navChainUrls.size > 16) {
+                navChainUrls.remove(navChainUrls.first())
+            }
+        }
+    }
+
+    fun navChainSnapshot(): List<String> = synchronized(navChainUrls) {
+        val urls = navChainUrls.toList()
+        val current = pageUrl
+        if (current.isBlank() || current in urls) urls else urls + current
+    }
 
     // Página atual como snapshot atômico (URL + host + fechada): a thread
     // de fundo do shouldInterceptRequest lê o holder DIRETO capturado na

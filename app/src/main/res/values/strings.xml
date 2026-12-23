@@ -203,7 +203,7 @@
     <string name="browser_external_failed">Nenhum aplicativo encontrado para abrir esse link.</string>
     <string name="browser_error_title">Não foi possível carregar</string>
     <string name="browser_retry">Tentar de novo</string>
-    <string name="browser_see_page">Ver página mesmo assim</string>
+    <string name="browser_dismiss_error">Dispensar</string>
     <string name="browser_links_empty_title">Nenhum link ainda</string>
     <string name="options_section">Opções</string>
     <string name="settings_browser">Navegador</string>
@@ -257,6 +257,14 @@
     <string name="browser_file_chooser_title">Enviar arquivo para o site?</string>
     <string name="browser_file_chooser_message">A página %1$s pediu um arquivo do seu aparelho. Se o pedido veio de um quadro incorporado, quem recebe pode ser outro site. Só continue se você reconhece o pedido.</string>
     <string name="browser_file_chooser_open">Escolher arquivo</string>
+    <string name="browser_file_chooser_save_title">Salvar arquivo do site?</string>
+    <string name="browser_file_chooser_save_message">A página %1$s quer salvar um arquivo no seu aparelho. Você escolhe onde ele fica; nada é gravado sem a sua escolha.</string>
+    <string name="browser_file_chooser_save_open">Escolher onde salvar</string>
+    <string name="browser_file_chooser_camera">Usar câmera</string>
+    <string name="browser_file_chooser_video">Gravar vídeo</string>
+    <string name="browser_file_chooser_audio">Gravar áudio</string>
+    <string name="browser_file_chooser_busy">Já há um pedido de arquivo em andamento.</string>
+    <string name="browser_file_chooser_failed">Não foi possível abrir o seletor de arquivo.</string>
     <string name="browser_download_confirm_message">A página pediu para baixar %1$s de %2$s. Nada foi baixado ainda. Só continue se você reconhece o destino.</string>
     <string name="browser_pending_limit">Muitas pendências nesta guia. Resolva ou feche uma para continuar.</string>
     <string name="settings_history_count_one">1 página visitada</string>

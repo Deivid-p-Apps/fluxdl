@@ -221,6 +221,8 @@ data class BrowserTabState(
     val generation: Int = 0,
     val rendererGone: Boolean = false,
     val error: String? = null,
+    /** Tipo do erro: HTTP é banner dispensável, LOAD/SSL overlay sem bypass. */
+    val errorKind: BrowserPageErrorKind? = null,
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val desktopMode: Boolean = false,

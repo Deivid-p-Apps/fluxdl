@@ -24,31 +24,53 @@ const val DOM_MAX_CANDIDATES = 200
 /**
  * Script de varredura de DOM (evaluateJavascript, sem JavascriptInterface).
  * Retorna um array JSON de strings prefixadas: V| (vídeo com poster/título/
- * duração), M| (mídia video/audio/source), D| (link com download) ou A|
- * (link comum). Limita a 200. Streams blob:/MSE não são capturados.
+ * duração/mime, um item por candidato do <video>), M| (mídia com mime),
+ * D| (link com download) ou A| (link comum). Atravessa shadow DOM aberto
+ * e iframe same-origin (teto de 40 raízes); iframe cross-origin é
+ * inacessível por desenho da plataforma. Limita a 200 itens.
+ * Streams blob:/MSE não são capturados.
  */
 const val DOM_SNIFF_SCRIPT = """(function(){try{
 var out=[];var MAX=200;
-function abs(u){try{var h=new URL(u,location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
-function add(p,u){if(out.length>=MAX)return;var h=abs(u);if(h)out.push(p+'|'+h)}
+function abs(u,base){if(!u||!String(u).trim())return null;try{var h=new URL(u,base||location.href).href;return /^https?:/i.test(h)?h:null}catch(e){return null}}
+function add(p,u,base){if(out.length>=MAX)return;var h=abs(u,base);if(h)out.push(p+'|'+h)}
 function clean(s){return (s||'').replace(/[|\n\r]/g,' ').trim().slice(0,120)}
-var vids=document.querySelectorAll('video');
+var roots=[document];var seenRoots=[document];
+for(var ri=0;ri<roots.length&&roots.length<40;ri++){
+var root=roots[ri];
+var all=root.querySelectorAll('*');
+var lim=Math.min(all.length,5000);
+for(var ai=0;ai<lim&&roots.length<40;ai++){
+if(all[ai].shadowRoot&&seenRoots.indexOf(all[ai].shadowRoot)<0){seenRoots.push(all[ai].shadowRoot);roots.push(all[ai].shadowRoot)}
+if(all[ai].tagName==='IFRAME'){try{var d=all[ai].contentDocument;if(d&&seenRoots.indexOf(d)<0){seenRoots.push(d);roots.push(d)}}catch(e){}}
+}}
+for(var rj=0;rj<roots.length&&out.length<MAX;rj++){
+var doc=roots[rj];
+var base=doc.baseURI||location.href;
+var docTitle=doc.title||document.title;
+var vids=doc.querySelectorAll('video');
 for(var vi=0;vi<vids.length&&out.length<MAX;vi++){var v=vids[vi];
-var cands=[v.currentSrc||'',v.getAttribute('src')||''];
+var cands=[[v.currentSrc||'',''],[v.getAttribute('src')||'',v.getAttribute('type')||'']];
 var sos=v.querySelectorAll('source[src]');
-for(var si=0;si<sos.length;si++)cands.push(sos[si].getAttribute('src')||'');
-var h=null;
-for(var ci=0;ci<cands.length;ci++){h=abs(cands[ci]);if(h)break}
-if(!h)continue;
-var poster=abs(v.getAttribute('poster')||'')||'';
+for(var si=0;si<sos.length;si++)cands.push([sos[si].getAttribute('src')||'',sos[si].getAttribute('type')||'']);
+var poster=abs(v.getAttribute('poster')||'',base)||'';
 var dur=(isFinite(v.duration)&&v.duration>0)?Math.round(v.duration):'';
-out.push('V|'+h+'|'+poster+'|'+clean(v.getAttribute('title')||v.getAttribute('aria-label')||document.title)+'|'+dur)}
-var m=document.querySelectorAll('video[src],audio[src],video source[src],audio source[src]');
-for(var i=0;i<m.length&&out.length<MAX;i++){add('M',m[i].getAttribute('src')||m[i].src)}
-var d=document.querySelectorAll('a[href][download]');
-for(var k=0;k<d.length&&out.length<MAX;k++){add('D',d[k].getAttribute('href'))}
-var a=document.querySelectorAll('a[href]:not([download])');
-for(var j=0;j<a.length&&out.length<MAX;j++){var u=a[j].getAttribute('href');if(!u)continue;add('A',u)}
+var title=clean(v.getAttribute('title')||v.getAttribute('aria-label')||docTitle);
+var emitted=0;var seenC=[];
+for(var ci=0;ci<cands.length&&emitted<4&&out.length<MAX;ci++){
+var h=abs(cands[ci][0],base);if(!h||seenC.indexOf(h)>=0)continue;
+if(/\.(ts|m4s|aac|vtt|srt)([?#]|$)/i.test(h))continue;
+seenC.push(h);
+out.push('V|'+h+'|'+poster+'|'+title+'|'+dur+'|'+clean(cands[ci][1]));emitted++}}
+var m=doc.querySelectorAll('audio[src],audio source[src],video source[src]');
+for(var i=0;i<m.length&&out.length<MAX;i++){
+var mh=abs(m[i].getAttribute('src')||m[i].src||'',base);
+if(mh)out.push('M|'+mh+'|'+clean(m[i].getAttribute('type')||''))}
+var d=doc.querySelectorAll('a[href][download]');
+for(var k=0;k<d.length&&out.length<MAX;k++){add('D',d[k].getAttribute('href'),base)}
+var a=doc.querySelectorAll('a[href]:not([download])');
+for(var j=0;j<a.length&&out.length<MAX;j++){var u=a[j].getAttribute('href');if(!u)continue;add('A',u,base)}
+}
 return out;
 }catch(e){return [];}})()"""
 
@@ -949,7 +971,8 @@ fun extractDomCandidates(json: String, pageUrl: String): List<String> {
             raw.startsWith("A|") -> "A"
             else -> continue
         }
-        val urlPart = raw.substring(2).trim()
+        // M|url|mime: o mime é pro extractDomVideos; aqui só a URL.
+        val urlPart = raw.substring(2).substringBefore('|').trim()
         if (urlPart.isEmpty()) continue
         val url = if (isHttpUrl(urlPart)) {
             urlPart
