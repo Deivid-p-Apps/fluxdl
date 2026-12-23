@@ -77,7 +77,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/cargo-ndk
             rust/fluxdl_core/target
-          key: cargo-ndk4.1.2-${{ hashFiles('rust/fluxdl_core/Cargo.lock') }}
+          key: cargo-${{ hashFiles('rust/fluxdl_core/Cargo.lock') }}
 
       - name: Testes do motor Rust (servidor HTTP local)
         working-directory: rust/fluxdl_core
