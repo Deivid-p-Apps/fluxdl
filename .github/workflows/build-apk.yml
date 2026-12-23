@@ -138,6 +138,14 @@ jobs:
           fi
           cargo-ndk --version
 
+      - name: Publicar log instalacao cargo-ndk
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-ndk-install-log
+          path: cargo-ndk-install.log
+          if-no-files-found: ignore
+
       - name: Compilar Rust para arm64-v8a, armeabi-v7a e x86_64
         working-directory: rust/fluxdl_core
         run: |
