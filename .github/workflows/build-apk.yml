@@ -126,10 +126,15 @@ jobs:
       - name: cargo-ndk 4.1.2 (fixado)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          cargo-ndk --version || true
           if cargo-ndk --version 2>/dev/null | grep -Eq '^cargo-ndk 4\.1\.2$'; then
             echo "cargo-ndk 4.1.2 já presente (cache)"
           else
-            cargo install cargo-ndk --version 4.1.2 --locked --force
+            set -o pipefail
+            cargo install cargo-ndk --version 4.1.2 --locked --force 2>&1 | tee cargo-ndk-install.log || {
+              grep -E '^error|failed|requires' cargo-ndk-install.log | head -n 20 | while IFS= read -r linha; do echo "::error::${linha//%/%25}"; done
+              exit 1
+            }
           fi
           cargo-ndk --version
 
