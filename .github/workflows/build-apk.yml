@@ -118,24 +118,13 @@ jobs:
                 echo "::error::${linha//%/%25}"
               done
 
-      # Versão FIXADA (reprodutibilidade/F-Droid): a versão entra na
-      # chave do cache, mas cache antigo pode restaurar binário de
-      # outra versão — então o casamento é EXATO (linha inteira, não
-      # substring: 4.1.20 não passa por 4.1.2) e a instalação usa
-      # --force, senão o cargo recusa sobrescrever o binário velho.
-      - name: cargo-ndk 4.1.2 (fixado)
+      # cargo-ndk: pin 4.1.2 tentado nos runs 137-143 e a instalacao
+      # falhou no runner (log em artefato); volta ao caminho provado
+      # (cache ou install latest --locked) e declara nao-fixado.
+      - name: cargo-ndk
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo-ndk --version || true
-          if cargo-ndk --version 2>/dev/null | grep -Eq '^cargo-ndk 4\.1\.2$'; then
-            echo "cargo-ndk 4.1.2 já presente (cache)"
-          else
-            set -o pipefail
-            cargo install cargo-ndk --version 4.1.2 --force 2>&1 | tee cargo-ndk-install.log || {
-              echo "::error::$(tail -n 5 cargo-ndk-install.log | tr '\n' ';' | sed 's/%/%25/g' | cut -c1-900)"
-              exit 1
-            }
-          fi
+          command -v cargo-ndk || cargo install cargo-ndk --locked
           cargo-ndk --version
 
       - name: Publicar log instalacao cargo-ndk

@@ -190,7 +190,7 @@ seção passa a apontar para elas.
 A compilação oficial é o **GitHub Actions**
 ([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)):
 testes e `clippy` do Rust, núcleo compilado para as três ABIs com
-`cargo-ndk` 4.1.2 (versão fixada), bindings Kotlin do UniFFI
+`cargo-ndk`, bindings Kotlin do UniFFI
 gerados, testes unitários, Android Lint, APK de debug universal e
 APK de release universal (assinado só se os secrets de assinatura
 existirem; senão unsigned declarado, que não instala em aparelho
@@ -209,7 +209,7 @@ Para compilar localmente, os requisitos são os mesmos do workflow:
   apontando para ele
 - **Rust stable** com os alvos `aarch64-linux-android`,
   `armv7-linux-androideabi` e `x86_64-linux-android`
-- **cargo-ndk 4.1.2** (`cargo install cargo-ndk --version 4.1.2 --locked`)
+- **cargo-ndk** (`cargo install cargo-ndk --locked`)
 
 ```bash
 # 1) Testes do motor Rust

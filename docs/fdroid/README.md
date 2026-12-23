@@ -40,7 +40,7 @@ e [Build Metadata Reference](https://f-droid.org/docs/Build_Metadata_Reference/)
 - **Receita fdroiddata em rascunho**:
   [`metadata/com.deividpapps.fluxdl.yml`](metadata/com.deividpapps.fluxdl.yml),
   espelhando o workflow (srclib `rustup`, toolchain fixado,
-  `cargo-ndk 4.1.2` fixado, NDK `28.2.13676358`, Rust + UniFFI,
+  `cargo-ndk` (pin 4.1.2 falhou no runner, runs 137-143; CI usa latest), NDK `28.2.13676358`, Rust + UniFFI,
   Gradle release). Não testada no fdroidserver.
 
 ## R8/minify: desligado, com justificativa
@@ -125,7 +125,7 @@ só parte delas é erro de configuração, nunca unsigned silencioso.
   F-Droid na hora da submissão; se não existirem, a receita espera
   ou o projeto volta versões (decisão do dono).
 - **Rust**: o CI usa `stable` móvel; a receita fixa `1.100.1`
-  (stable do projeto em 23/12/2026) e `cargo-ndk 4.1.2`. Alinhar
+  (stable do projeto em 23/12/2026) e `cargo-ndk`. Alinhar
   CI e receita no mesmo toolchain antes de submeter, senão a build
   do F-Droid não é a build testada. Crates vêm do crates.io com
   `Cargo.lock` (`--locked`); `aws-lc-sys`/`cmake`/`libsqlite3-sys`
