@@ -3997,7 +3997,7 @@ fn start_probe_mode_server() -> String {
                     ),
                     ("/huge", "GET") => (
                         "200 OK",
-                        "Content-Length: 18446744073709551615\r\n".into(),
+                        "Content-Length: 9223372036854775808\r\n".into(),
                         Vec::new(),
                     ),
                     _ => ("404 Not Found", "Content-Length: 0\r\n".into(), Vec::new()),
