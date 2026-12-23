@@ -350,6 +350,8 @@ fun BrowserScreen(
             }
         )
     }
+    return lines.joinToString("\n")
+}
     var addressField by rememberSaveable(stateSaver = addressSaver) {
         mutableStateOf(
             TextFieldValue(formatAddressForDisplay(activeTab.url))
@@ -473,7 +475,14 @@ fun BrowserScreen(
             isBrowserPendingExpired(chooser.enqueuedAtMs, nowMs) &&
             !isFileChooserFront()
         ) {
-            deliverFileChooser(null)
+            pendingFileChooser = null
+            val callback = fileChooserHolder.callback
+            fileChooserHolder.callback = null
+            fileChooserHolder.tabId = null
+            try {
+                callback?.onReceiveValue(null)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -2973,9 +2982,10 @@ fun BrowserScreen(
 
 // Avisos do destino em PT-BR, um por linha, depois da mensagem.
 @Composable
-private fun destinationWarningsText(summary: BrowserDestinationSummary): String =
-    summary.warnings.joinToString("\n") { warning ->
-        stringResource(
+private fun destinationWarningsText(summary: BrowserDestinationSummary): String {
+    val lines = mutableListOf<String>()
+    for (warning in summary.warnings) {
+        lines += stringResource(
             when (warning) {
                 BrowserDestinationWarning.DOWNGRADE ->
                     R.string.browser_destination_warning_downgrade
