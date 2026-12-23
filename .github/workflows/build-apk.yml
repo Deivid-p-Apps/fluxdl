@@ -118,17 +118,15 @@ jobs:
                 echo "::error::${linha//%/%25}"
               done
 
-      # cargo-ndk: pin 4.1.2 tentado nos runs 137-143 e a instalacao
-      # falhou no runner (log em artefato); volta ao caminho provado
-      # (cache ou install latest --locked) e declara nao-fixado.
-      - name: cargo-ndk
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! cargo-ndk --version; then
-            rm -f "$HOME/.cargo/bin/cargo-ndk"
-            cargo install cargo-ndk --locked
-            cargo-ndk --version
-          fi
+      # cargo install cargo-ndk falhando no runner (runs 137-147);
+      # binario pre-compilado via install-action.
+      - name: cargo-ndk (binario)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Conferir cargo-ndk
+        run: cargo-ndk --version
 
       - name: Publicar log instalacao cargo-ndk
         if: always()
