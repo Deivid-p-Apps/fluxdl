@@ -3431,7 +3431,7 @@ async fn tiny_progress_hits_unproductive_cap() {
         .unwrap()
         .requests
         .iter()
-        .filter(|(_, m)| m == "GET")
+        .filter(|(_, m)| m.starts_with("GET"))
         .count();
     // Limite inferior também: sem ele, falhar no 1º GET passaria no
     // teto superior e a asserção não provaria o orçamento de ~120.
