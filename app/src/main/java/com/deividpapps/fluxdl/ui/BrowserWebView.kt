@@ -20,6 +20,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
+import android.webkit.WebViewDatabase
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.RequiresApi
@@ -168,7 +169,7 @@ internal fun clearBrowserWebData(
             temp.clearCache(true)
             temp.clearHistory()
             temp.clearFormData()
-            temp.clearHttpAuthUsernamePassword()
+            WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword()
             temp.clearSslPreferences()
         } catch (_: Exception) {
         } finally {
@@ -181,7 +182,7 @@ internal fun clearBrowserWebData(
         targets.forEach { webView ->
             step { webView.clearFormData() }
             step { webView.clearMatches() }
-            step { webView.clearHttpAuthUsernamePassword() }
+            step { WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword() }
             step { webView.clearSslPreferences() }
         }
     }
