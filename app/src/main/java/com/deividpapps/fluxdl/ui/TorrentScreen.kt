@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -86,7 +87,6 @@ import com.deividpapps.fluxdl.data.percent
 import com.deividpapps.fluxdl.data.ratio
 import com.deividpapps.fluxdl.data.selectionTotalBytes
 import com.deividpapps.fluxdl.service.TorrentRuntime
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -470,7 +470,7 @@ private fun TorrentCard(
                     Text(
                         stringResource(
                             R.string.torrent_ratio,
-                            String.format(Locale.getDefault(), "%.2f", ratio)
+                            String.format(LocalConfiguration.current.locales[0], "%.2f", ratio)
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
