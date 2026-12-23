@@ -73,7 +73,6 @@ import com.deividpapps.fluxdl.core.ProbeResult
 import com.deividpapps.fluxdl.data.buildRetryAfterProbeRedirect
 import com.deividpapps.fluxdl.data.extensionFromUrl
 import com.deividpapps.fluxdl.data.fileNameFromUrl
-import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.headersAfterUrlChange
 import com.deividpapps.fluxdl.data.headersToText
 import com.deividpapps.fluxdl.data.hostFromUrl
@@ -83,6 +82,7 @@ import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
 import com.deividpapps.fluxdl.data.mergeProbeJarCookies
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
+import com.deividpapps.fluxdl.data.probeInfoText
 import com.deividpapps.fluxdl.data.readableFolderName
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
@@ -156,6 +156,9 @@ fun NewDownloadSheet(
     var autoProbeJob by remember { mutableStateOf<Job?>(null) }
     var probing by remember { mutableStateOf(false) }
     var probeInfo by remember { mutableStateOf<String?>(null) }
+    // false = fallback não confirmado: banner INFO (não SUCCESS) e
+    // tamanho exibido como dica, nunca como fato.
+    var probeConfirmed by remember { mutableStateOf(true) }
     var localError by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
@@ -170,6 +173,13 @@ fun NewDownloadSheet(
     val rangesNo = stringResource(R.string.ranges_no)
     val sizeDetectedFmt = stringResource(R.string.size_detected)
     val probeDetailsFmt = stringResource(R.string.probe_details)
+    val probeUnconfirmedSizeFmt = stringResource(R.string.probe_unconfirmed_size)
+    val probeUnconfirmedSizeMimeFmt =
+        stringResource(R.string.probe_unconfirmed_size_mime)
+    val probeUnconfirmedUnknownFmt =
+        stringResource(R.string.probe_unconfirmed_unknown)
+    val probeUnconfirmedUnknownMimeFmt =
+        stringResource(R.string.probe_unconfirmed_unknown_mime)
     val invalidUrlMsg = stringResource(R.string.invalid_url)
     val probeFailedFmt = stringResource(R.string.probe_failed_can_add)
     val fetchingRealNameMsg = stringResource(R.string.fetching_real_name)
@@ -205,6 +215,8 @@ fun NewDownloadSheet(
 
     fun applyProbeSuccess(
         info: ProbeResult,
+        confirmed: Boolean,
+        unconfirmedReason: String?,
         cookiesJson: String,
         probedInputUrl: String,
         headersStart: String,
@@ -251,17 +263,22 @@ fun NewDownloadSheet(
             // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
             nameEdited = true
         }
-        val size = formatBytes(info.totalBytes)
-        val ranges = if (info.supportsRanges) rangesYes else rangesNo
-        val mime = info.contentType
-            ?.substringBefore(';')
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-        probeInfo = if (mime != null) {
-            probeDetailsFmt.format(size, ranges, mime)
-        } else {
-            sizeDetectedFmt.format(size, ranges)
-        }
+        probeConfirmed = confirmed
+        probeInfo = probeInfoText(
+            totalBytes = info.totalBytes,
+            supportsRanges = info.supportsRanges,
+            contentType = info.contentType,
+            confirmed = confirmed,
+            unconfirmedReason = unconfirmedReason,
+            rangesYes = rangesYes,
+            rangesNo = rangesNo,
+            sizeDetectedFmt = sizeDetectedFmt,
+            probeDetailsFmt = probeDetailsFmt,
+            unconfirmedSizeFmt = probeUnconfirmedSizeFmt,
+            unconfirmedSizeMimeFmt = probeUnconfirmedSizeMimeFmt,
+            unconfirmedUnknownFmt = probeUnconfirmedUnknownFmt,
+            unconfirmedUnknownMimeFmt = probeUnconfirmedUnknownMimeFmt
+        )
         return true
     }
 
@@ -302,7 +319,9 @@ fun NewDownloadSheet(
         val firstProbe = firstOutcome.probe
         if (firstProbe != null) {
             return applyProbeSuccess(
-                firstProbe, firstOutcome.cookiesJson, trimmed, headersAtStart
+                firstProbe, firstOutcome.confirmed,
+                firstOutcome.unconfirmedReason,
+                firstOutcome.cookiesJson, trimmed, headersAtStart
             )
         }
         val failureFinalUrl = firstOutcome.finalUrl.trim()
@@ -341,6 +360,8 @@ fun NewDownloadSheet(
         }
         return applyProbeSuccess(
             info = secondProbe,
+            confirmed = secondOutcome.confirmed,
+            unconfirmedReason = secondOutcome.unconfirmedReason,
             cookiesJson = secondOutcome.cookiesJson,
             probedInputUrl = trimmed,
             headersStart = headersAtStart,
@@ -540,7 +561,11 @@ fun NewDownloadSheet(
                             }
                         }
                         localError != null -> NoticeBanner(localError!!, NoticeKind.ERROR)
-                        probeInfo != null -> NoticeBanner(probeInfo!!, NoticeKind.SUCCESS)
+                        probeInfo != null -> NoticeBanner(
+                            probeInfo!!,
+                            if (probeConfirmed) NoticeKind.SUCCESS
+                            else NoticeKind.INFO
+                        )
                     }
                 }
             }

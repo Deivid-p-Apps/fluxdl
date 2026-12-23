@@ -44,6 +44,10 @@
     <string name="cancel">Cancelar</string>
     <string name="size_detected">Servidor: %1$s • %2$s</string>
     <string name="probe_details">Servidor: %1$s • %2$s • %3$s</string>
+    <string name="probe_unconfirmed_size">Tamanho não confirmado: ~%1$s • %2$s</string>
+    <string name="probe_unconfirmed_size_mime">Tamanho não confirmado: ~%1$s • %2$s • %3$s</string>
+    <string name="probe_unconfirmed_unknown">Tamanho não confirmado • %1$s</string>
+    <string name="probe_unconfirmed_unknown_mime">Tamanho não confirmado • %1$s • %2$s</string>
     <string name="hls_manifest_warning">Este link é uma playlist HLS/DASH; o arquivo baixado será o manifesto.</string>
     <string name="ranges_yes">aceita retomada (Range)</string>
     <string name="ranges_no">sem retomada (1 conexão)</string>

@@ -90,6 +90,14 @@ pub struct ProbeOutcome {
     pub error: Option<String>,
     pub final_url: String,
     pub cookies_json: String,
+    /// true só quando o GET Range de confirmação provou total/ranges.
+    /// false = fallback não confirmado (dica do HEAD, 206/416
+    /// malformado) ou erro: a UI NÃO pode exibir o tamanho da dica
+    /// como fato — mostra "tamanho não confirmado".
+    pub confirmed: bool,
+    /// Motivo PT-BR do fallback não confirmado (None se confirmado
+    /// ou se houve erro, que já vem em `error`).
+    pub unconfirmed_reason: Option<String>,
 }
 
 /// Um segmento (chunk) do mapa de conexões exibido nos Detalhes.

@@ -44,6 +44,7 @@ import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.parseHeadersText
 import com.deividpapps.fluxdl.data.parseProbeCookiesForUrl
 import com.deividpapps.fluxdl.data.pathFromUrl
+import com.deividpapps.fluxdl.data.probeInfoText
 import com.deividpapps.fluxdl.data.resolveProbeOutcome
 import com.deividpapps.fluxdl.data.shouldApplyProbeResult
 import com.deividpapps.fluxdl.data.stripSensitiveHeadersForHostChange
@@ -1397,5 +1398,42 @@ class BrowserUtilsTest {
             "https://cdn.vikingfile.com/file.zip", "vikingfile.com"))
         assertFalse(shouldBlockBrowserSubRequest(
             "https://example.com/app.js", null))
+    }
+
+    @Test
+    fun probeInfoText_unconfirmedNeverShowsHintAsFact() {
+        fun text(total: Long, confirmed: Boolean, reason: String?, mime: String?) =
+            probeInfoText(
+                totalBytes = total,
+                supportsRanges = false,
+                contentType = mime,
+                confirmed = confirmed,
+                unconfirmedReason = reason,
+                rangesYes = "aceita retomada (Range)",
+                rangesNo = "sem retomada (1 conexão)",
+                sizeDetectedFmt = "Servidor: %1$s • %2$s",
+                probeDetailsFmt = "Servidor: %1$s • %2$s • %3$s",
+                unconfirmedSizeFmt = "Tamanho não confirmado: ~%1$s • %2$s",
+                unconfirmedSizeMimeFmt = "Tamanho não confirmado: ~%1$s • %2$s • %3$s",
+                unconfirmedUnknownFmt = "Tamanho não confirmado • %1$s",
+                unconfirmedUnknownMimeFmt = "Tamanho não confirmado • %1$s • %2$s"
+            )
+        // Confirmado: fato, sem motivo.
+        assertEquals(
+            "Servidor: 512 B • sem retomada (1 conexão) • video/mp4",
+            text(512, true, null, "video/mp4; codecs=x")
+        )
+        // Fallback com dica: tamanho como estimativa + motivo do motor.
+        assertEquals(
+            "Tamanho não confirmado: ~512 B • sem retomada (1 conexão) " +
+                "(GET Range recusado com HTTP 403)",
+            text(512, false, "GET Range recusado com HTTP 403", null)
+        )
+        // Fallback sem dica: nenhum número inventado.
+        assertEquals(
+            "Tamanho não confirmado • sem retomada (1 conexão) • video/mp4 " +
+                "(206 com Content-Range inválido)",
+            text(-1, false, "206 com Content-Range inválido", "video/mp4")
+        )
     }
 }

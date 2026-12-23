@@ -3944,6 +3944,26 @@ fn start_probe_mode_server() -> String {
                         Vec::new(),
                     ),
                     ("/get-403", "GET") => ("403 Forbidden", "Content-Length: 0\r\n".into(), Vec::new()),
+                    ("/divergent", "HEAD") => (
+                        "302 Found",
+                        "Content-Length: 0\r\nLocation: /hint-target\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/hint-target", "HEAD") => (
+                        "200 OK",
+                        "Content-Length: 1111\r\nAccept-Ranges: bytes\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/divergent", "GET") => (
+                        "302 Found",
+                        "Content-Length: 0\r\nLocation: /get-target\r\n".into(),
+                        Vec::new(),
+                    ),
+                    ("/get-target", "GET") => (
+                        "403 Forbidden",
+                        "Content-Length: 0\r\n".into(),
+                        Vec::new(),
+                    ),
                     ("/gone", "HEAD") => (
                         "200 OK",
                         "Content-Length: 5000\r\nAccept-Ranges: bytes\r\n".into(),
@@ -4058,6 +4078,45 @@ fn probe_does_not_trust_lying_head() {
         .unwrap();
     assert_eq!(p.total_bytes, 4321);
     assert!(!p.supports_ranges);
+
+    // Outcome público expõe confirmed/motivo: fallback NÃO confirmado
+    // (a UI mostra "tamanho não confirmado", não a dica como fato) e
+    // probe provado confirmado sem motivo.
+    let outcome = engine.probe_spec_outcome_with_provider(
+        &spec(format!("{base}/get-403"), &out, 2, None),
+        None,
+    );
+    assert!(!outcome.confirmed, "fallback marcado como confirmado");
+    assert!(
+        outcome
+            .unconfirmed_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("403")),
+        "motivo do fallback ausente: {:?}",
+        outcome.unconfirmed_reason
+    );
+    assert_eq!(outcome.probe.unwrap().total_bytes, 4321);
+    let outcome = engine.probe_spec_outcome_with_provider(
+        &spec(format!("{base}/lying-head"), &out, 2, None),
+        None,
+    );
+    assert!(outcome.confirmed, "probe provado sem flag de confirmado");
+    assert!(outcome.unconfirmed_reason.is_none());
+
+    // Fallback com destino divergente: HEAD pousou em /hint-target,
+    // GET em /get-target (403). A dica descreve outro recurso — erro
+    // classificado, nunca o tamanho velho do HEAD.
+    let err = engine.probe_spec(&spec(format!("{base}/divergent"), &out, 2, None));
+    assert!(
+        err.is_err(),
+        "dica de destino divergente ressuscitou no fallback: {err:?}"
+    );
+    let outcome = engine.probe_spec_outcome_with_provider(
+        &spec(format!("{base}/divergent"), &out, 2, None),
+        None,
+    );
+    assert!(outcome.probe.is_none() && !outcome.confirmed);
+    assert!(outcome.final_url.ends_with("/get-target"), "{}", outcome.final_url);
 
     // Recurso sumiu no GET: HEAD velho não ressuscita.
     let err = engine.probe_spec(&spec(format!("{base}/gone"), &out, 2, None));
@@ -4266,6 +4325,69 @@ async fn resume_probe_drop_preserves_progress_and_grid() {
     engine.resume_download(&id, None).unwrap();
     let done = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+    engine.shutdown();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tick_cursor_survives_cap_between_ticks() {
+    // Cabeça de 512 itens elegíveis que sempre falham ao abrir o
+    // destino (pasta apagada após reinício): o teto de examinados por
+    // tick NÃO pode reiniciar o cursor, senão o item bom atrás deles
+    // nunca é examinado. Tick 1 bate no teto, tick 2 continua do
+    // cursor e completa o bom.
+    let data = pattern(50_000, 0);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data.clone(),
+        etag: "\"v1\"".to_string(),
+        no_range: false,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }));
+    let url = start_server(state).await;
+    let dir = test_dir("tick-cursor-cap");
+    let db_path = dir.join("fluxdl.db");
+    let bad_dir = dir.join("sumiu");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let scheduled = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 1_500;
+    let out = dir.join("eligible.bin");
+    let good_id;
+    {
+        let engine = CoreEngine::new(db_path.to_str().unwrap(), None).unwrap();
+        for i in 0..512 {
+            let mut s = spec(
+                url.clone(),
+                &bad_dir.join(format!("bad-{i}.bin")),
+                1,
+                None,
+            );
+            s.priority = 1;
+            s.scheduled_at_ms = scheduled;
+            engine.add_download(s, None).unwrap();
+        }
+        let mut s = spec(url, &out, 1, None);
+        s.priority = -1;
+        s.scheduled_at_ms = scheduled;
+        good_id = engine.add_download(s, None).unwrap();
+        engine.shutdown();
+    }
+    // Destino dos 512 some: elegíveis no SQL (output_path presente),
+    // mas claim+abertura sempre falham e voltam para a fila.
+    std::fs::remove_dir_all(&bad_dir).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    let engine = CoreEngine::new(db_path.to_str().unwrap(), None).unwrap();
+    engine.set_limits(1, 0, None);
+    let done = wait_for(&engine, &good_id, is_terminal, 30).await;
+    assert_eq!(
+        done.status, "COMPLETED",
+        "cursor reiniciou no teto e escondeu o resto: {:?}",
+        done.error
+    );
     assert_file_eq(&out, &data);
     engine.shutdown();
 }

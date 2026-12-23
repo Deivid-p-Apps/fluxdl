@@ -769,6 +769,47 @@ fun buildRetryAfterProbeRedirect(
     return ProbeRetry(target, parseHeadersText(headerText))
 }
 
+
+/**
+ * Texto honesto do resultado do probe na folha de novo download.
+ * Confirmado (GET Range provou): tamanho como fato. NÃO confirmado
+ * (fallback pela dica do HEAD, 206/416 malformado): o tamanho da
+ * dica NUNCA aparece como fato — "Tamanho não confirmado: ~X" com o
+ * motivo do motor, ou sem número quando nem a dica existe.
+ */
+fun probeInfoText(
+    totalBytes: Long,
+    supportsRanges: Boolean,
+    contentType: String?,
+    confirmed: Boolean,
+    unconfirmedReason: String?,
+    rangesYes: String,
+    rangesNo: String,
+    sizeDetectedFmt: String,
+    probeDetailsFmt: String,
+    unconfirmedSizeFmt: String,
+    unconfirmedSizeMimeFmt: String,
+    unconfirmedUnknownFmt: String,
+    unconfirmedUnknownMimeFmt: String
+): String {
+    val ranges = if (supportsRanges) rangesYes else rangesNo
+    val mime = contentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() }
+    val base = if (confirmed) {
+        val size = formatBytes(totalBytes)
+        if (mime != null) probeDetailsFmt.format(size, ranges, mime)
+        else sizeDetectedFmt.format(size, ranges)
+    } else if (totalBytes >= 0) {
+        val size = formatBytes(totalBytes)
+        if (mime != null) unconfirmedSizeMimeFmt.format(size, ranges, mime)
+        else unconfirmedSizeFmt.format(size, ranges)
+    } else {
+        if (mime != null) unconfirmedUnknownMimeFmt.format(ranges, mime)
+        else unconfirmedUnknownFmt.format(ranges)
+    }
+    val reason = unconfirmedReason?.trim()?.takeIf { it.isNotBlank() }
+    return if (!confirmed && reason != null) "$base ($reason)" else base
+}
+
 /**
  * Lógica pura do sucesso do probe no sheet:
  * - URL passa a ser o final_url (se não vazio);

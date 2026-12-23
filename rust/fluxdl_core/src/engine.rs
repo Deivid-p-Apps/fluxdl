@@ -103,8 +103,9 @@ const MAX_CONCURRENT: i32 = 8;
 /// Teto de candidatos examinados num tick (B5): a elegibilidade já
 /// filtra sem-destino/excluindo no SQL, então isto só limita o dano
 /// de uma fila gigante de itens que falham no claim/abertura — o
-/// próximo tick continua (cursor é por tick, nada fica escondido
-/// para sempre atrás de uma janela fixa).
+/// próximo tick continua DO CURSOR preservado entre ticks
+/// (`tick_cursor`), então nem a cabeça que sempre falha esconde o
+/// resto para sempre.
 const TICK_MAX_EXAMINED: i32 = 512;
 
 /// Política de retry (B4). Falhas consecutivas sem progresso real têm
@@ -465,6 +466,13 @@ pub struct CoreEngine {
     /// resume/update_url criava uma fila de ticks disputando DB e
     /// runtime com o worker que o delete aguarda no ack).
     tick_queued: AtomicBool,
+    /// Cursor da fila preservado ENTRE ticks quando o teto de
+    /// examinados (TICK_MAX_EXAMINED) é atingido: sem isto, cada tick
+    /// recomeçava do topo e uma cabeça de 512 itens que sempre falham
+    /// no claim/abertura escondia o resto da fila para sempre. Ao
+    /// esgotar a fila (ou encher os slots), volta a None e o próximo
+    /// tick recomeça pela prioridade.
+    tick_cursor: Mutex<Option<RunnableCursor>>,
     /// Tombstones de exclusão em andamento: o delete marca o id ANTES de
     /// esperar o ack e só limpa depois de remover a linha. Resume/
     /// update_url/tick respeitam a marca, então nenhum worker novo nasce
@@ -544,6 +552,7 @@ impl CoreEngine {
             global_limiter: Arc::new(RateLimiter::new(0)),
             tick_lock: tokio::sync::Mutex::new(()),
             tick_queued: AtomicBool::new(false),
+            tick_cursor: Mutex::new(None),
             deleting: Mutex::new(HashSet::new()),
             lifecycle_lock: Mutex::new(()),
             counter: AtomicU64::new(0),
@@ -1004,8 +1013,12 @@ impl CoreEngine {
             .collect();
         let deleting_ids: Vec<String> =
             self.deleting.lock().unwrap().iter().cloned().collect();
-        let mut cursor: Option<RunnableCursor> = None;
+        // Retoma de onde o tick anterior parou se ele bateu no teto;
+        // senão começa do topo (prioridade efetiva manda).
+        let mut cursor: Option<RunnableCursor> =
+            self.tick_cursor.lock().unwrap().take();
         let mut examined: i32 = 0;
+        let mut cap_hit = false;
         loop {
             if slots <= 0 {
                 break;
@@ -1015,6 +1028,7 @@ impl CoreEngine {
                     "tick: teto de {TICK_MAX_EXAMINED} candidatos examinados \
                      atingido com {slots} slot(s) livre(s); próximo tick continua"
                 );
+                cap_hit = true;
                 break;
             }
             let page_limit = batch.min(TICK_MAX_EXAMINED - examined);
@@ -1029,6 +1043,9 @@ impl CoreEngine {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("tick: falha ao paginar a fila: {e}");
+                    // Preserva o cursor: o próximo tick retoma daqui em
+                    // vez de reexaminar a cabeça da fila.
+                    *self.tick_cursor.lock().unwrap() = cursor;
                     return;
                 }
             };
@@ -1128,6 +1145,12 @@ impl CoreEngine {
             if batch_len < page_limit {
                 break;
             }
+        }
+        // Só o teto preserva o cursor entre ticks. Fila esgotada ou
+        // slots cheios: próximo tick recomeça do topo, para a
+        // prioridade efetiva (com aging) decidir de novo.
+        if cap_hit {
+            *self.tick_cursor.lock().unwrap() = cursor;
         }
     }
 
@@ -1614,6 +1637,8 @@ impl CoreEngine {
             error: Some(msg),
             final_url: String::new(),
             cookies_json: "{}".to_string(),
+            confirmed: false,
+            unconfirmed_reason: None,
         };
         if spec.url.len() > MAX_URL_LEN {
             return err_outcome("URL longa demais".to_string());
@@ -1645,12 +1670,16 @@ impl CoreEngine {
                     cookies_json: internal.probe.cookies_json.clone(),
                     probe: Some(internal.probe),
                     error: None,
+                    confirmed: internal.confirmed,
+                    unconfirmed_reason: internal.unconfirmed_reason,
                 },
                 Err(err) => ProbeOutcome {
                     probe: None,
                     error: Some(err.message().to_string()),
                     final_url,
                     cookies_json: serialize_jar(&jar),
+                    confirmed: false,
+                    unconfirmed_reason: None,
                 },
             }
         })
@@ -4846,7 +4875,12 @@ async fn probe_remote_core(
         // retenta em vez de apagar). 404/410 e limitadores NÃO caem
         // aqui: recurso sumiu ou servidor pedindo espera vence o
         // HEAD velho, e o erro fatal/retry não é mascarado.
-        match head_hint {
+        // Fallback só com a dica do MESMO destino final do GET:
+        // HEAD e GET podem seguir redirects divergentes (CDN rotaciona
+        // destino entre as duas requisições) e a dica antiga descreve
+        // OUTRO recurso — tamanho/nome/validadores dela não valem aqui.
+        // Divergiu: erro classificado do GET, sem ressuscitar a dica.
+        match hint_same_dest.cloned() {
             Some(mut hint) => {
                 hint.supports_ranges = false;
                 hint.total_bytes = normalize_total(hint.total_bytes);
