@@ -35,6 +35,7 @@ class BootReceiver : BroadcastReceiver() {
                 DownloadRuntime.init(appContext)
                 DownloadRuntime.resumeIncomplete(appContext, includePaused = true)
                 DownloadRuntime.ensureBackground(appContext, force = true)
+                TorrentRuntime.startIfPersisted(appContext).join()
             } catch (e: Exception) {
                 Log.w(TAG, "retomada no boot falhou", e)
             } finally {

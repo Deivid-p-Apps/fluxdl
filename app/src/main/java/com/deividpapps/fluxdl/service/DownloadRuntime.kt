@@ -497,9 +497,11 @@ object DownloadRuntime {
      * logada: engolir em silêncio foi o que escondeu o ANR de background.
      */
     fun ensureBackground(context: Context, force: Boolean = false) {
-        engine ?: return
         val appContext = context.applicationContext
-        val anyPending = _snapshots.value.any { isPendingStatus(it.status) }
+        // Torrent ativo também mantém o processo vivo (frente separada,
+        // mesmo mecanismo de background — sem duplicar FGS/job).
+        val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
+            TorrentRuntime.hasActive.value
         if (!anyPending) {
             if (backgroundEnsured) {
                 backgroundEnsured = false
@@ -511,7 +513,11 @@ object DownloadRuntime {
         if (!force && now - lastBackgroundEnsureMs < 5_000) return
         lastBackgroundEnsureMs = now
         backgroundEnsured = true
-        val wifiOnly = settingsStore?.current?.wifiOnly ?: false
+        // Torrent não segue o "somente Wi-Fi" do HTTP (declarado na
+        // tela/README): com torrent ativo, o job não pode exigir Wi-Fi
+        // senão o processo morre na rede móvel com torrent baixando.
+        val wifiOnly = (settingsStore?.current?.wifiOnly ?: false) &&
+            !TorrentRuntime.hasActive.value
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             DownloadJobService.schedule(appContext, wifiOnly)
         } else {

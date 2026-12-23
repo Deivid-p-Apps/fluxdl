@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
@@ -89,6 +90,7 @@ import kotlinx.coroutines.launch
 sealed interface Screen {
     data object Home : Screen
     data object Browser : Screen
+    data object Torrent : Screen
     data object Settings : Screen
     data class Details(val id: String) : Screen
 }
@@ -99,6 +101,7 @@ private val ScreenSaver = Saver<Screen, String>(
         when (screen) {
             Screen.Home -> "home"
             Screen.Browser -> "browser"
+            Screen.Torrent -> "torrent"
             Screen.Settings -> "settings"
             is Screen.Details -> "details:" + screen.id
         }
@@ -106,6 +109,7 @@ private val ScreenSaver = Saver<Screen, String>(
     restore = { raw ->
         when {
             raw == "browser" -> Screen.Browser
+            raw == "torrent" -> Screen.Torrent
             raw == "settings" -> Screen.Settings
             raw.startsWith("details:") -> Screen.Details(raw.removePrefix("details:"))
             else -> Screen.Home
@@ -117,7 +121,9 @@ private val ScreenSaver = Saver<Screen, String>(
 @Composable
 fun FluxAppRoute(
     pendingUrl: String?,
-    onConsumePendingUrl: () -> Unit
+    onConsumePendingUrl: () -> Unit,
+    pendingTorrent: String? = null,
+    onConsumePendingTorrent: () -> Unit = {}
 ) {
     val context = LocalContext.current
     // Sem init bloqueante na composição: o motor sobe em IO desde a
@@ -271,6 +277,9 @@ fun FluxAppRoute(
         LaunchedEffect(pendingUrl) {
             if (!pendingUrl.isNullOrBlank()) showNew = true
         }
+        LaunchedEffect(pendingTorrent) {
+            if (!pendingTorrent.isNullOrBlank()) screen = Screen.Torrent
+        }
         LaunchedEffect(state.message) {
             val msg = state.message
             if (!msg.isNullOrBlank()) {
@@ -322,6 +331,10 @@ fun FluxAppRoute(
                         },
                         onBrowser = {
                             screen = Screen.Browser
+                            scope.launch { drawerState.close() }
+                        },
+                        onTorrent = {
+                            screen = Screen.Torrent
                             scope.launch { drawerState.close() }
                         },
                         onOpenDetails = { id ->
@@ -409,6 +422,23 @@ fun FluxAppRoute(
                         // Navegador tem chrome próprio (barra pill + inferior):
                         // sem TopAppBar aqui, nada de barra dupla.
                         is Screen.Browser -> Unit
+                        is Screen.Torrent -> TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
+                            title = {
+                                Text(
+                                    stringResource(R.string.torrent),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            navigationIcon = {
+                                IconButton(onClick = { screen = Screen.Home }) {
+                                    Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.home))
+                                }
+                            }
+                        )
                         is Screen.Settings -> TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
@@ -522,6 +552,13 @@ fun FluxAppRoute(
                             onOpenFile = openFile
                         )
                         is Screen.Browser -> Unit
+                        is Screen.Torrent -> TorrentScreen(
+                            settings = state.settings,
+                            vm = vm,
+                            initialSource = pendingTorrent,
+                            onConsumeInitialSource = onConsumePendingTorrent,
+                            onFeedback = feedback
+                        )
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,
@@ -574,6 +611,7 @@ private fun DrawerContent(
     currentScreen: Screen,
     onHome: () -> Unit,
     onBrowser: () -> Unit,
+    onTorrent: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
     onOpenDetails: (String) -> Unit,
     onSettings: () -> Unit
@@ -626,6 +664,12 @@ private fun DrawerContent(
             icon = { Icon(Icons.Filled.Language, null) },
             selected = currentScreen is Screen.Browser,
             onClick = onBrowser
+        )
+        NavigationDrawerItem(
+            label = { Text(stringResource(R.string.torrent)) },
+            icon = { Icon(Icons.Filled.Hub, null) },
+            selected = currentScreen is Screen.Torrent,
+            onClick = onTorrent
         )
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.settings)) },

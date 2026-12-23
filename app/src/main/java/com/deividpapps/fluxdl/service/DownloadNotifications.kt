@@ -52,7 +52,8 @@ object DownloadNotifications {
     fun build(
         context: Context,
         list: List<DownloadSnapshot>,
-        showProgress: Boolean = true
+        showProgress: Boolean = true,
+        torrentSummary: String? = null
     ): Notification {
         val actives = list.filter { it.status == "DOWNLOADING" || it.status == "VERIFYING" }
         val current = actives.maxByOrNull { it.speedBps } ?: actives.firstOrNull()
@@ -109,6 +110,11 @@ object DownloadNotifications {
                 )
                 builder.setProgress(0, 0, true)
             }
+            torrentSummary != null && actives.isEmpty() -> {
+                builder.setContentTitle(context.getString(R.string.torrent))
+                builder.setContentText(torrentSummary)
+                builder.setProgress(0, 0, true)
+            }
             queued > 0 -> {
                 builder.setContentTitle(context.getString(R.string.notif_queued))
                 builder.setContentText("$queued ${context.getString(R.string.queued)}")
@@ -149,13 +155,14 @@ object DownloadNotifications {
     fun notify(
         context: Context,
         list: List<DownloadSnapshot>,
-        showProgress: Boolean = true
+        showProgress: Boolean = true,
+        torrentSummary: String? = null
     ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
             nm.notify(
                 DownloadForegroundService.NOTIF_ID,
-                build(context, list, showProgress)
+                build(context, list, showProgress, torrentSummary)
             )
         } catch (e: Exception) {
             // POST_NOTIFICATIONS negada não lança aqui (só não exibe);

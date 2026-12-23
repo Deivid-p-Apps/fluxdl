@@ -25,6 +25,9 @@ class MainActivity : ComponentActivity() {
 
     /** URL nova detectada na área de transferência (app aberto). */
     private var clipboardUrl by mutableStateOf<String?>(null)
+
+    /** Magnet/.torrent recebido de outro app. */
+    private var pendingTorrent by mutableStateOf<String?>(null)
     private var lastClipboardText: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,7 +54,9 @@ class MainActivity : ComponentActivity() {
                 onConsumePendingUrl = {
                     sharedUrl = null
                     clipboardUrl = null
-                }
+                },
+                pendingTorrent = pendingTorrent,
+                onConsumePendingTorrent = { pendingTorrent = null }
             )
         }
     }
@@ -106,11 +111,37 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_SEND -> {
+                val stream = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(
+                        Intent.EXTRA_STREAM, android.net.Uri::class.java
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+                }
+                if (stream != null &&
+                    intent.type == "application/x-bittorrent"
+                ) {
+                    pendingTorrent = stream.toString()
+                    return
+                }
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                extractUrl(text)?.let { sharedUrl = it }
+                val magnet = com.deividpapps.fluxdl.data.extractMagnet(text)
+                if (magnet != null) {
+                    pendingTorrent = magnet
+                } else {
+                    extractUrl(text)?.let { sharedUrl = it }
+                }
             }
             Intent.ACTION_VIEW -> {
-                extractUrl(intent.dataString)?.let { sharedUrl = it }
+                val data = intent.dataString
+                when {
+                    data != null && data.startsWith("magnet:", ignoreCase = true) ->
+                        pendingTorrent = data
+                    intent.type == "application/x-bittorrent" && data != null ->
+                        pendingTorrent = data
+                    else -> extractUrl(data)?.let { sharedUrl = it }
+                }
             }
         }
     }

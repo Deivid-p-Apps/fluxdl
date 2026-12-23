@@ -12,3 +12,4 @@ pub mod ffi;
 pub mod model;
 pub mod ratelimit;
 pub mod target;
+pub mod torrent;

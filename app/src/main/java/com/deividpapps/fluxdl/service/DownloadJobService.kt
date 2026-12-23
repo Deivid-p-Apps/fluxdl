@@ -94,7 +94,8 @@ class DownloadJobService : JobService() {
                 }
                 while (isActive) {
                     val list = DownloadRuntime.snapshots.value
-                    if (list.none { isPendingStatus(it.status) }) {
+                    if (list.none { isPendingStatus(it.status) } &&
+                            !TorrentRuntime.hasActive.value) {
                         finish(run, wantsReschedule = false)
                         return@launch
                     }
@@ -169,13 +170,14 @@ class DownloadJobService : JobService() {
             list.joinToString("|") {
                 "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
                     "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
-            }
+            } + "#" + (TorrentRuntime.notificationSummary() ?: "")
         }
         if (signature == run.lastNotificationSignature) return true
         val notification = try {
             DownloadNotifications.build(
                 this, list,
-                showProgress
+                showProgress,
+                TorrentRuntime.notificationSummary()
             )
         } catch (e: Exception) {
             Log.w(TAG, "build da notificação falhou; usando mínima", e)

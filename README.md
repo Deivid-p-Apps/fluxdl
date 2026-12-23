@@ -86,3 +86,25 @@ app/src/test/         Testes unitários da UI (filtros/formatos/categorias)
 ---
 
 Desenvolvido por Deivid-p-Apps.
+
+## Torrent
+
+Frente separada do motor HTTP, com **librqbit 8.0.0** (Apache-2.0,
+https://github.com/ikatson/rqbit) embutida no crate Rust: magnet,
+infohash ou arquivo `.torrent`, prévia com seleção de arquivos,
+progresso/peers/velocidades, pausar/retomar/excluir, seed ao concluir
+e limites de velocidade. Sessão persistida (JSON + fastresume) em
+pasta interna; arquivos em `Android/data/.../files/Download/Torrent`.
+Limites declarados deste ciclo: BitTorrent v1, TCP+DHT+trackers (sem
+uTP/LSD — a linha 9.x da lib arrasta aws-lc/cmake para o Android;
+UPnP desligado, sem listener se a porta estiver ocupada), link
+http(s) de .torrent não é aceito (a lib baixaria o metadado sem teto;
+abra o arquivo, teto de 16 MiB), limites de velocidade valem para
+torrents novos e mudar o limite não afeta já adicionados até a próxima abertura
+(mínimo 16 KiB/s), torrent não segue o "somente Wi-Fi" nem o proxy
+dos downloads comuns, semear continua até pausar (sem teto de razão/
+tempo), adicionar pausado ainda resolve metadados via peers, e dois
+torrents com o mesmo nome de arquivo na pasta Torrent podem colidir.
+No torrent, o IP do aparelho fica visível para peers, trackers e
+DHT; a tela avisa isso sempre e a prévia só busca metadados após
+toque explícito.

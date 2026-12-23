@@ -29,6 +29,15 @@ serde_json = "1"
 sha2 = "0.11"
 # dup/fstatvfs/statvfs (descritor do MediaStore/SAF e espaço livre).
 libc = "0.2"
+# Torrent (frente separada): librqbit Apache-2.0. 8.0.0 fixado de
+# propósito: alinha reqwest 0.12/ring do grafo atual; a linha 9.x traz
+# reqwest 0.13 (aws-lc-sys/cmake + platform-verifier) — risco nas ABIs
+# Android. Sem default-features: o padrão é native-tls/OpenSSL.
+librqbit = { version = "=8.0.0", default-features = false, features = ["rust-tls"] }
+# librqbit-core nunca teve 8.0.0: o librqbit 8.0.0 usa ^4.1 sem
+# defaults (com defaults ligaria sha1-crypto-hash/OpenSSL contra o
+# sha1-ring do rust-tls).
+librqbit-core = { version = "4.1", default-features = false }
 
 [dev-dependencies]
 sha2 = "0.11"

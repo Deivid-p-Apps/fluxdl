@@ -51,6 +51,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
+            <!-- Receber arquivo .torrent pelo menu Compartilhar -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-bittorrent" />
+            </intent-filter>
+
             <!-- Abrir links http/https vindos do navegador -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -58,6 +65,23 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
+            </intent-filter>
+
+            <!-- Abrir links magnet de outros apps -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+
+            <!-- Abrir arquivos .torrent -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/x-bittorrent" />
             </intent-filter>
         </activity>
 

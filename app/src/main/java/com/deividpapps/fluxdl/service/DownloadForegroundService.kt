@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 
@@ -61,8 +62,11 @@ class DownloadForegroundService : Service() {
             collectJob = scope.launch {
                 // Motor fora da main thread e depois do startForeground.
                 DownloadRuntime.init(applicationContext)
-                DownloadRuntime.snapshots
-                    .distinctUntilChangedBy { list ->
+                combine(
+                    DownloadRuntime.snapshots,
+                    TorrentRuntime.snapshots
+                ) { http, torrents -> http to torrents }
+                    .distinctUntilChangedBy { (list, torrents) ->
                         // Status + percentual: progresso atualiza a
                         // notificação sem postar a cada snapshot do motor.
                         list.map { snap ->
@@ -72,17 +76,27 @@ class DownloadForegroundService : Service() {
                                 -1
                             }
                             Triple(snap.id, snap.status, pct)
+                        }.toSet() to torrents.map {
+                            listOf(it.id, it.status, it.progressBytes, it.downloadBps / 1024, it.uploadBps / 1024, it.peersLive)
                         }.toSet()
                     }
-                    .collect { list ->
-                        if (list.none { isPendingStatus(it.status) }) {
+                    .collect { (list, torrents) ->
+                        // Decisão pelos dados do combine, nunca por
+                        // StateFlow lido fora (valor velho parava o
+                        // FGS com torrent ativo ou nunca parava).
+                        if (list.none { isPendingStatus(it.status) } &&
+                            torrents.none {
+                                com.deividpapps.fluxdl.data
+                                    .isTorrentActive(it.status)
+                            }) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         } else {
                             DownloadNotifications.notify(
                                 applicationContext, list,
                                 DownloadRuntime.settingsStore?.current
-                                    ?.notifications ?: true
+                                    ?.notifications ?: true,
+                                TorrentRuntime.notificationSummary(torrents)
                             )
                         }
                     }
