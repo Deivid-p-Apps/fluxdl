@@ -171,7 +171,7 @@
     <string name="browser_download_action">Baixar</string>
     <string name="browser_history">Histórico</string>
     <string name="browser_history_empty">Nenhuma página visitada ainda.</string>
-    <string name="browser_clear_history">Limpar histórico</string>
+    <string name="browser_clear_history">Limpar histórico e dados</string>
     <string name="browser_desktop_mode">Modo desktop</string>
     <string name="browser_ssl_error">Conexão insegura: certificado inválido. O carregamento foi cancelado.</string>
     <string name="browser_load_error">Não foi possível carregar a página. Verifique sua conexão e tente de novo.</string>
@@ -220,7 +220,7 @@
     <string name="settings_simultaneous">%1$d simultâneos</string>
     <string name="settings_desktop_on">Modo desktop ativado</string>
     <string name="settings_desktop_off">Modo móvel</string>
-    <string name="settings_history_cleared">Histórico limpo</string>
+    <string name="settings_history_cleared">Histórico, cookies e cache limpos. Guias abertas continuam.</string>
     <string name="settings_version">Versão</string>
     <string name="settings_engine">Motor de download</string>
     <string name="settings_engine_value">Rust (tokio + reqwest/rustls) via UniFFI</string>

@@ -67,6 +67,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -534,6 +535,7 @@ private fun BrowserSettings(
         decodeBrowserHistory(settings.browserHistory).size
     }
     val clearedMsg = stringResource(R.string.settings_history_cleared)
+    val context = LocalContext.current
     SettingsPage {
         SectionCard(title = stringResource(R.string.settings_browser)) {
             SettingsRow(
@@ -568,10 +570,13 @@ private fun BrowserSettings(
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 onClick = {
+                    // Histórico + cookies/storage/cache de verdade
+                    // (WebViews vivas do navegador limpam junto pelo
+                    // cache global; sessão de site cai).
                     vm.clearBrowserHistory()
+                    clearBrowserWebData(context, emptyList())
                     onFeedback(clearedMsg)
                 },
-                enabled = historyCount > 0,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
             ) {
                 Icon(Icons.Filled.Delete, contentDescription = null)

@@ -62,6 +62,8 @@ import com.deividpapps.fluxdl.data.BrowserNavigationDecision
 import com.deividpapps.fluxdl.data.decideBrowserNavigation
 import com.deividpapps.fluxdl.data.isSameSiteHost
 import com.deividpapps.fluxdl.data.readableFolderName
+import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
+import com.deividpapps.fluxdl.data.sanitizeBrowserTitle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -524,6 +526,83 @@ class BrowserUtilsTest {
         assertEquals("https://e.com/51", capped.first().url)
         assertEquals("https://e.com/49", capped.last().url)
         assertFalse(capped.any { it.url == "https://e.com/50" })
+    }
+
+    @Test
+    fun historyUrl_neverPersistsSecrets() {
+        // Token/sessão/assinatura/userinfo/fragmento fora; parâmetro
+        // comum (busca, vídeo) fica pra sugestão continuar útil.
+        assertEquals(
+            "https://example.com/watch?v=abc&page=2",
+            sanitizeBrowserHistoryUrl(
+                "https://user:senha@example.com/watch?v=abc" +
+                    "&access_token=SEGREDO&page=2&sig=xyz#frag"
+            )
+        )
+        assertEquals(
+            "https://example.com/callback?state=9",
+            sanitizeBrowserHistoryUrl(
+                "https://example.com/callback?code=oauth123&state=9"
+            )
+        )
+        // camelCase, nome codificado, ';' e apelidos também caem.
+        listOf(
+            "accessToken", "authToken", "refreshToken", "idToken",
+            "sessionId", "clientSecret", "%74oken", "access%5Ftoken",
+            "_csrf", "pwd", "sid", "bearer"
+        ).forEach { name ->
+            assertEquals(
+                name,
+                "https://a.com/?q=oi",
+                sanitizeBrowserHistoryUrl("https://a.com/?$name=SEGREDO&q=oi")
+            )
+        }
+        assertEquals(
+            "https://a.com/?q=oi",
+            sanitizeBrowserHistoryUrl("https://a.com/?token=SEGREDO;q=oi")
+        )
+        // Maiúsculas/sigla, concatenados e matrix param no path.
+        listOf(
+            "TOKEN", "APIKEY", "CSRF", "SID", "JWT", "AuthTOKEN",
+            "accesstoken", "sessionid", "jsessionid", "PHPSESSID",
+            "passphrase", "privatekey", "access+token"
+        ).forEach { name ->
+            assertEquals(
+                name,
+                "https://a.com/?q=oi",
+                sanitizeBrowserHistoryUrl("https://a.com/?$name=SEGREDO&q=oi")
+            )
+        }
+        assertEquals(
+            "https://a.com/app/home?q=oi",
+            sanitizeBrowserHistoryUrl(
+                "https://a.com/app;jsessionid=SEGREDO/home?q=oi"
+            )
+        )
+        // Título com URL embutida sanitiza no lugar.
+        assertEquals(
+            "https://a.com/?q=oi - Site",
+            sanitizeBrowserTitle("https://a.com/?token=SEGREDO&q=oi - Site")
+        )
+        // Histórico legado (string montada à mão, formato antigo com
+        // token em claro) é purgado na leitura.
+        val legacy =
+            "https%3A%2F%2Fa.com%2F%3Ftoken%3DSEGREDO%26q%3Doi\tA\t1"
+        assertEquals(
+            "https://a.com/?q=oi",
+            decodeBrowserHistory(legacy).single().url
+        )
+        assertFalse(
+            encodeBrowserHistory(decodeBrowserHistory(legacy))
+                .contains("SEGREDO")
+        )
+        // Inserção deduplica já sanitizada.
+        val added = addBrowserHistoryEntry(
+            listOf(BrowserHistoryEntry("https://a.com/?q=oi", "velho", 1L)),
+            BrowserHistoryEntry("https://a.com/?q=oi&token=x", "novo", 2L)
+        )
+        assertEquals(1, added.size)
+        assertEquals("novo", added.single().title)
     }
 
     @Test

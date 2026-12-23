@@ -317,7 +317,7 @@ fun encodeBrowserTabs(state: BrowserTabsState): String {
         lines += listOf(
             escapeTabField(tab.id),
             escapeTabField(tab.url),
-            escapeTabField(tab.title),
+            escapeTabField(sanitizeBrowserTitle(tab.title)),
             if (tab.showHome) "1" else "0",
             if (tab.desktopMode) "1" else "0"
         ).joinToString("\t")
@@ -341,7 +341,7 @@ fun decodeBrowserTabs(encoded: String): BrowserTabsState? {
         BrowserTabState(
             id = id,
             url = if (hasPage) url else "",
-            title = unescapeTabField(parts[2]),
+            title = sanitizeBrowserTitle(unescapeTabField(parts[2])),
             showHome = showHome,
             // Home interna sobre página restaurada: voltar/avançar retorna
             // a ela (a WebView nasce nessa volta, ver BrowserScreen).

@@ -8,7 +8,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
@@ -17,6 +19,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.RequiresApi
@@ -33,6 +36,8 @@ import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
 import java.io.ByteArrayInputStream
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Callbacks e factory da WebView do navegador (proteções incluídas). */
@@ -65,6 +70,126 @@ internal class BrowserWebViewCallbacks(
 )
 
 /**
+ * WebViews vivas do navegador (referência fraca: nunca segura uma
+ * morta). Existe pra "limpar dados" em Configurações alcançar também
+ * as guias vivas escondidas atrás da Home, não só o cache global.
+ */
+internal object BrowserWebViewRegistry {
+    private val live: MutableSet<WebView> =
+        Collections.synchronizedSet(
+            Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
+        )
+
+    fun register(webView: WebView) { live.add(webView) }
+    fun unregister(webView: WebView) { live.remove(webView) }
+    fun snapshot(): List<WebView> = synchronized(live) { live.toList() }
+}
+
+/**
+ * Destrói uma WebView passo a passo, cada passo isolado: se stopLoading
+ * (ou qualquer limpeza) lançar, os passos seguintes — inclusive o
+ * destroy final — ainda rodam. Antes um try único fazia a primeira
+ * exceção pular o destroy e vazar a WebView (renderer, timers, áudio).
+ * Só chamar na main thread.
+ */
+internal fun destroyBrowserWebView(webView: WebView?) {
+    if (webView == null) return
+    BrowserWebViewRegistry.unregister(webView)
+    fun step(block: () -> Unit) {
+        try { block() } catch (_: Exception) { }
+    }
+    step { webView.stopLoading() }
+    step { webView.setDownloadListener(null) }
+    step { webView.webChromeClient = null }
+    step { webView.webViewClient = WebViewClient() }
+    step { webView.loadUrl("about:blank") }
+    step { webView.clearHistory() }
+    step { (webView.parent as? ViewGroup)?.removeView(webView) }
+    step { webView.removeAllViews() }
+    step { webView.destroy() }
+}
+
+/** Persiste cookies em disco (sessão não morre com o processo). */
+internal fun flushBrowserCookies() {
+    try { CookieManager.getInstance().flush() } catch (_: Exception) { }
+}
+
+/**
+ * Limpeza extra registrada pela tela do navegador (pendências em fila
+ * com header, sniff/vídeos): "limpar dados" em Configurações alcança o
+ * mesmo estado que limpar dentro do navegador — os 3 pontos são
+ * equivalentes. Desregistrada no dispose da tela.
+ */
+internal object BrowserDataClearHooks {
+    private val hooks = mutableSetOf<() -> Unit>()
+    fun register(hook: () -> Unit) { synchronized(hooks) { hooks.add(hook) } }
+    fun unregister(hook: () -> Unit) { synchronized(hooks) { hooks.remove(hook) } }
+    fun runAll() {
+        val copy = synchronized(hooks) { hooks.toList() }
+        copy.forEach { try { it() } catch (_: Exception) { } }
+    }
+}
+
+/**
+ * Limpa os dados do navegador de verdade: cookies, credencial HTTP,
+ * preferências SSL, geolocalização, storage (localStorage/IndexedDB/
+ * WebSQL), cache de recursos e dados de formulário. Histórico interno
+ * (back-stack) de guia VIVA não é limpo — mataria o botão voltar das
+ * guias abertas; só a temporária limpa o dela. Sem WebView viva, uma
+ * temporária faz a limpeza global (cache é por app) e morre em seguida.
+ * O histórico da lista do app é limpo por quem chama (ViewModel).
+ * Guias abertas e downloads NÃO são tocados. Limites declarados:
+ * registro/cache de Service Worker não tem API pública de limpeza no
+ * WebView e sessão em memória da página aberta (token em JS) só cai
+ * ao recarregar — cookies/storage em disco somem já.
+ */
+internal fun clearBrowserWebData(
+    context: android.content.Context,
+    liveWebViews: Collection<WebView>
+) {
+    fun step(block: () -> Unit) {
+        try { block() } catch (_: Exception) { }
+    }
+    step {
+        CookieManager.getInstance().removeAllCookies {
+            flushBrowserCookies()
+        }
+    }
+    step { WebStorage.getInstance().deleteAllData() }
+    step { GeolocationPermissions.getInstance().clearAll() }
+    BrowserDataClearHooks.runAll()
+    // União com o registro: guia viva escondida também limpa.
+    val targets = (liveWebViews + BrowserWebViewRegistry.snapshot())
+        .filterNotNull().distinct()
+    if (targets.isEmpty()) {
+        var temp: WebView? = null
+        try {
+            temp = WebView(context)
+            temp.clearCache(true)
+            temp.clearHistory()
+            temp.clearFormData()
+            temp.clearHttpAuthUsernamePassword()
+            temp.clearSslPreferences()
+        } catch (_: Exception) {
+        } finally {
+            destroyBrowserWebView(temp)
+        }
+    } else {
+        // Cache é global do app: uma vez basta. Back-stack de guia
+        // viva fica (botão voltar continua funcionando).
+        step { targets.first().clearCache(true) }
+        targets.forEach { webView ->
+            step { webView.clearFormData() }
+            step { webView.clearMatches() }
+            step { webView.clearHttpAuthUsernamePassword() }
+            step { webView.clearSslPreferences() }
+        }
+    }
+    // Sem flush imediato: ele gravaria o estado anterior ao
+    // removeAllCookies assíncrono; quem persiste é o callback dele.
+}
+
+/**
  * Cria a WebView com toda a proteção e interceptação. Separado do layout pra
  * manter o composable legível; comportamento de download/sniff/cookies é o
  * mesmo de antes, só ganhou bloqueio de anúncio/popup e confirmação externa.
@@ -77,6 +202,7 @@ internal fun createBrowserWebView(
     generation: Int,
     desktopMode: Boolean,
     startUrl: String,
+    loadImmediately: Boolean = true,
     popupLimiter: BrowserPopupLimiter,
     callbacks: BrowserWebViewCallbacks
 ): WebView {
@@ -87,6 +213,12 @@ internal fun createBrowserWebView(
     // Geração já aberta por quem chamou (beginGeneration): callbacks desta
     // WebView capturam o token e morrem com ela, mesmo se o holder reabrir.
     holder.webView = webView
+    // Geração nova nunca herda progresso da anterior: histórico-ao-
+    // exibir exige finish real DESTA página.
+    holder.progress = 0
+    holder.finishedOkUrl = ""
+    holder.mainFrameErrorInLoad = false
+    BrowserWebViewRegistry.register(webView)
 
     val defaultUa = webView.settings.userAgentString.orEmpty()
     holder.mobileUserAgent = mobileUserAgentFrom(defaultUa)
@@ -102,6 +234,9 @@ internal fun createBrowserWebView(
     ws.loadWithOverviewMode = true
     ws.allowContentAccess = false
     ws.allowFileAccess = false
+    // Sem salvar dados de formulário: limpar dados não pode deixar
+    // resíduo de campo preenchido pra trás.
+    ws.saveFormData = false
     ws.cacheMode = WebSettings.LOAD_DEFAULT
     ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     ws.setGeolocationEnabled(false)
@@ -348,15 +483,7 @@ internal fun createBrowserWebView(
                 // apagado por ela — claim depois dela nem posta.
                 timeoutRunnable?.let { handler.removeCallbacks(it) }
                 try {
-                    popup?.let { capture ->
-                        capture.stopLoading()
-                        capture.setDownloadListener(null)
-                        capture.webChromeClient = null
-                        capture.webViewClient = WebViewClient()
-                        capture.removeAllViews()
-                        capture.destroy()
-                    }
-                } catch (_: Exception) {
+                    destroyBrowserWebView(popup)
                 } finally {
                     releaseLimiterOnce()
                 }
@@ -519,6 +646,16 @@ internal fun createBrowserWebView(
         }
     }
 
-    webView.loadUrl(startUrl)
+    if (loadImmediately) {
+        holder.deferredStartUrl = null
+        webView.loadUrl(startUrl)
+    } else {
+        // Restaurada/oculta atrás da Home do app ou da home interna:
+        // nasce pausada e sem rede (nada de JS/autoplay escondido).
+        // O resume com a página exibida dispara o load guardado.
+        holder.deferredStartUrl =
+            startUrl.takeIf { it.isNotBlank() && it != "about:blank" }
+        try { webView.onPause() } catch (_: Exception) { }
+    }
     return webView
 }

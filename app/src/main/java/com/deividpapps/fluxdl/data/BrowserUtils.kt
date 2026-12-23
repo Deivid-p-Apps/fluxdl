@@ -1072,9 +1072,107 @@ data class BrowserHistoryEntry(
     val visitedAtMs: Long
 )
 
+private val SENSITIVE_QUERY_PARTS = setOf(
+    "token", "access", "refresh", "auth", "authorization", "password",
+    "passwd", "pwd", "secret", "session", "sid", "cookie", "credential",
+    "signature", "sig", "key", "apikey", "code", "otp", "jwt", "csrf",
+    "xsrf", "bearer", "private", "salt", "hash",
+    // Concatenados sem separador (accesstoken/sessionid chegam inteiros).
+    "accesstoken", "authtoken", "refreshtoken", "idtoken",
+    "sessionid", "jsessionid", "phpsessid", "sessiontoken",
+    "passphrase", "privatekey", "clientsecret", "csrftoken",
+    "xsrftoken", "resettoken", "authkey", "secretkey", "otpcode",
+    "usertoken", "bearertoken", "csrftoken"
+)
+
+/** Nome de parâmetro normalizado: decodifica %XX (até 2x) e quebra camelCase. */
+private fun sensitiveQueryNameParts(rawName: String): List<String> {
+    var name = rawName.trim()
+    repeat(2) {
+        val decoded = try {
+            URLDecoder.decode(name, "UTF-8")
+        } catch (_: Exception) {
+            name
+        }
+        if (decoded == name) return@repeat
+        name = decoded
+    }
+    val spaced = buildString {
+        name.forEachIndexed { index, ch ->
+            // Fronteira camelCase sem despedaçar sigla: TOKEN fica
+            // "token", accessToken vira access_token, APIKey api_key.
+            val boundary = ch.isUpperCase() && index > 0 && (
+                name[index - 1].isLowerCase() || name[index - 1].isDigit() ||
+                    (index + 1 < name.length && name[index + 1].isLowerCase())
+                )
+            if (boundary) append('_')
+            append(ch.lowercaseChar())
+        }
+    }
+    return spaced.split('_', '-', '.', '[', ']', ' ', '+')
+        .filter { it.isNotEmpty() }
+}
+
+/**
+ * URL segura pra persistir no histórico: sem userinfo (usuário:senha@),
+ * sem fragmento e sem parâmetro de query sensível (token, sessão,
+ * assinatura, código OAuth...). Parâmetro comum (busca, vídeo, página)
+ * fica — sugestão continua útil sem guardar segredo em claro nas
+ * SharedPreferences. Aplicada na escrita E na leitura: histórico velho
+ * com token é purgado ao ser lido/regravado.
+ */
+fun sanitizeBrowserHistoryUrl(raw: String): String {
+    val url = raw.trim()
+    if (!isHttpUrl(url)) return url
+    val noFragment = url.substringBefore('#')
+    val schemeEnd = noFragment.indexOf("://")
+    if (schemeEnd < 0) return noFragment
+    val authorityStart = schemeEnd + 3
+    val authorityEnd = noFragment.indexOfAny(
+        charArrayOf('/', '?'), authorityStart
+    ).let { if (it < 0) noFragment.length else it }
+    val authority = noFragment.substring(authorityStart, authorityEnd)
+    val cleanAuthority = authority.substringAfterLast('@')
+    val rest = noFragment.substring(authorityEnd)
+    // Matrix param no path (;jsessionid=...) também é segredo: sai o
+    // parâmetro, fica o resto do caminho.
+    val path = rest.substringBefore('?').split('/').joinToString("/") { segment ->
+        segment.split(';').filterIndexed { i, seg ->
+            i == 0 || sensitiveQueryNameParts(seg.substringBefore('='))
+                .none { it in SENSITIVE_QUERY_PARTS }
+        }.joinToString(";")
+    }
+    val query = rest.substringAfter('?', "")
+    // '&' e ';' separam parâmetros (servidor pode aceitar os dois).
+    val kept = query.split('&', ';').filter { pair ->
+        if (pair.isBlank()) return@filter false
+        val parts = sensitiveQueryNameParts(pair.substringBefore('='))
+        parts.none { it in SENSITIVE_QUERY_PARTS }
+    }
+    return buildString {
+        append(noFragment.substring(0, authorityStart))
+        append(cleanAuthority)
+        append(path)
+        if (kept.isNotEmpty()) {
+            append('?')
+            append(kept.joinToString("&"))
+        }
+    }
+}
+
+/**
+ * Título seguro pra persistir: URL http(s) embutida no título (página
+ * sem título usa a própria URL, ou "https://a/?token=X - Site") é
+ * sanitizada no lugar, sem apagar o resto do título.
+ */
+fun sanitizeBrowserTitle(title: String): String =
+    Regex("https?://\\S+", RegexOption.IGNORE_CASE).replace(title) { match ->
+        sanitizeBrowserHistoryUrl(match.value)
+    }
+
 fun encodeBrowserHistory(entries: List<BrowserHistoryEntry>): String =
     entries.joinToString("\n") { entry ->
-        formEncode(entry.url) + "\t" + formEncode(entry.title) + "\t" + entry.visitedAtMs.toString()
+        formEncode(sanitizeBrowserHistoryUrl(entry.url)) + "\t" + formEncode(sanitizeBrowserTitle(entry.title)) + "\t" + entry.visitedAtMs.toString()
     }
 
 fun decodeBrowserHistory(encoded: String): List<BrowserHistoryEntry> {
@@ -1089,16 +1187,22 @@ fun decodeBrowserHistory(encoded: String): List<BrowserHistoryEntry> {
         } catch (_: Exception) {
             parts[0]
         }
-        if (url.isBlank()) continue
+        if (url.isBlank() || !isHttpUrl(url)) continue
         val title = try {
             URLDecoder.decode(parts[1], "UTF-8")
         } catch (_: Exception) {
             parts[1]
         }
         val ts = parts[2].toLongOrNull() ?: 0L
-        out.add(BrowserHistoryEntry(url, title, ts))
+        out.add(
+            BrowserHistoryEntry(
+                sanitizeBrowserHistoryUrl(url),
+                sanitizeBrowserTitle(title),
+                ts
+            )
+        )
     }
-    return out.take(BROWSER_MAX_HISTORY)
+    return out.distinctBy { it.url }.take(BROWSER_MAX_HISTORY)
 }
 
 /** Insere/move para o topo (mais recente primeiro), deduplicando por URL e cortando em 50. */
@@ -1106,9 +1210,12 @@ fun addBrowserHistoryEntry(
     current: List<BrowserHistoryEntry>,
     entry: BrowserHistoryEntry
 ): List<BrowserHistoryEntry> {
-    if (entry.url.isBlank()) return current
-    val withoutSame = current.filter { it.url != entry.url }
-    return (listOf(entry) + withoutSame).take(BROWSER_MAX_HISTORY)
+    val clean = entry.copy(url = sanitizeBrowserHistoryUrl(entry.url))
+    if (clean.url.isBlank() || !isHttpUrl(clean.url)) return current
+    val withoutSame = current
+        .map { it.copy(url = sanitizeBrowserHistoryUrl(it.url)) }
+        .filter { it.url != clean.url }
+    return (listOf(clean) + withoutSame).take(BROWSER_MAX_HISTORY)
 }
 
 // ---------------------------------------------------------------------------

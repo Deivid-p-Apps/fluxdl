@@ -94,6 +94,20 @@ internal class WebViewHolder {
     var lastDomScanAtMs: Long = 0L
     var lastThumbnailAtMs: Long = 0L
     var lastUsedAtMs: Long = 0L
+    /** URL aguardando a página ser exibida: WebView restaurada/oculta
+     * nasce pausada e SEM rede; o load só sai no resume visível. */
+    var deferredStartUrl: String? = null
+    /** Última URL já gravada no histórico nesta guia (não duplica ao
+     * trocar de guia; página que terminou em fundo grava ao exibir). */
+    var historyRecordedUrl: String = ""
+    /** URL cujo onPageFinished terminou SEM erro nesta geração.
+     * Progresso não prova finish (erro também põe 100 e error é
+     * limpável no overlay): histórico-ao-exibir exige este flag. */
+    var finishedOkUrl: String = ""
+    /** Latch de erro do load atual: tab.error é UI dispensável e não
+     * prova resultado do load (dispensar overlay no meio do corpo de
+     * um 404 não transforma a página de erro em finish OK). */
+    var mainFrameErrorInLoad: Boolean = false
     val sniffSeen: MutableSet<String> =
         Collections.synchronizedSet(HashSet<String>())
     val videoSeen: MutableSet<String> =

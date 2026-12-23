@@ -80,6 +80,13 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // configChanges evita recriar a Activity (WebViews/pendências
+        // sobrevivem à rotação); o fundo da janela acompanha o tema.
+        applyWindowBackground()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

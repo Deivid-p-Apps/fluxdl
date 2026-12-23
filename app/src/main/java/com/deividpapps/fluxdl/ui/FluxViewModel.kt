@@ -22,6 +22,7 @@ import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.matchesFilter
+import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
 import com.deividpapps.fluxdl.data.toUi
 import com.deividpapps.fluxdl.service.EngineState
 import kotlinx.coroutines.CancellationException
@@ -124,6 +125,17 @@ class FluxViewModel(
     val state: StateFlow<FluxUiState> = _state.asStateFlow()
 
     init {
+        // Histórico legado com token em disco: regrava sanitizado já na
+        // carga, sem esperar a próxima navegação pra purgar o arquivo.
+        val storedHistory = store.current.browserHistory
+        if (storedHistory.isNotBlank()) {
+            val sanitized = encodeBrowserHistory(
+                decodeBrowserHistory(storedHistory)
+            )
+            if (sanitized != storedHistory) {
+                store.update { it.copy(browserHistory = sanitized) }
+            }
+        }
         viewModelScope.launch {
             store.flow.collect { settings ->
                 val pinnedChanged =
@@ -399,12 +411,15 @@ class FluxViewModel(
 
     /** Registra visita no histórico do navegador (máx. 50, deduplicado por URL). */
     fun recordBrowserHistory(url: String, title: String) {
-        val cleanUrl = url.trim()
+        val cleanUrl = sanitizeBrowserHistoryUrl(url.trim())
         if (!isHttpUrl(cleanUrl)) return
         store.update { s ->
             val entry = BrowserHistoryEntry(
                 url = cleanUrl,
-                title = title.trim().ifBlank { cleanUrl },
+                // Título vazio ou igual à URL crua nunca guarda token.
+                title = title.trim()
+                    .takeIf { it.isNotBlank() && it != url.trim() }
+                    ?: cleanUrl,
                 visitedAtMs = System.currentTimeMillis()
             )
             s.copy(

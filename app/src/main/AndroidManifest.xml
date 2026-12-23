@@ -22,6 +22,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|fontScale|density|locale|layoutDirection|keyboard|navigation|colorMode"
             android:theme="@style/Theme.FluxDL"
             android:windowSoftInputMode="adjustResize">
 

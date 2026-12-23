@@ -16,7 +16,6 @@ import android.webkit.MimeTypeMap
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -76,6 +75,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -99,6 +99,9 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.AppSettings
@@ -125,6 +128,10 @@ import com.deividpapps.fluxdl.data.DetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideos
 import com.deividpapps.fluxdl.data.browserSuggestions
+import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
+import com.deividpapps.fluxdl.data.sanitizeBrowserTitle
+import com.deividpapps.fluxdl.data.shouldRecordBrowserHistory
+import com.deividpapps.fluxdl.data.shouldRecordHistoryOnDisplay
 import com.deividpapps.fluxdl.data.classifyDetectedMedia
 import com.deividpapps.fluxdl.data.closeBrowserTab
 import com.deividpapps.fluxdl.data.decodeBrowserTabs
@@ -201,6 +208,7 @@ fun BrowserScreen(
     val addressFieldLabel = stringResource(R.string.browser_address_label)
     val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
     val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
+    val dataClearedMsg = stringResource(R.string.settings_history_cleared)
 
     val startUrl = remember(initialUrl) { normalizeBrowserInput(initialUrl.orEmpty()) }
     // Guias restauradas do processo anterior (URL/título/desktop por guia);
@@ -309,18 +317,41 @@ fun BrowserScreen(
     // bloquear dezenas de recursos não pode postar pra main a cada um. O
     // total agregado é lido quando o menu abre.
     val blockedCounter = remember { AtomicInteger(0) }
-    var addressField by remember {
+    // Texto/seleção da barra sobrevivem a rotação/processo morto;
+    // pendências NÃO são salvas (carregam URL/headers sensíveis e têm
+    // TTL) — rotação não as destrói mais graças ao configChanges.
+    // Saver sanitiza: URL completa com token na barra focada não vai
+    // pro saved-state entre mortes de processo.
+    val addressSaver = remember {
+        Saver<TextFieldValue, List<Any>>(
+            save = { value ->
+                val clean = sanitizeBrowserHistoryUrl(value.text)
+                listOf(
+                    clean,
+                    value.selection.start.coerceIn(0, clean.length),
+                    value.selection.end.coerceIn(0, clean.length)
+                )
+            },
+            restore = { saved ->
+                TextFieldValue(
+                    saved[0] as String,
+                    TextRange(saved[1] as Int, saved[2] as Int)
+                )
+            }
+        )
+    }
+    var addressField by rememberSaveable(stateSaver = addressSaver) {
         mutableStateOf(
             TextFieldValue(formatAddressForDisplay(activeTab.url))
         )
     }
     var isAddressFocused by remember { mutableStateOf(false) }
     var clipboardText by remember { mutableStateOf<String?>(null) }
-    var showLinks by remember { mutableStateOf(false) }
-    var showVideos by remember { mutableStateOf(false) }
-    var showTabs by remember { mutableStateOf(false) }
-    var showHistory by remember { mutableStateOf(false) }
-    var showMenu by remember { mutableStateOf(false) }
+    var showLinks by rememberSaveable { mutableStateOf(false) }
+    var showVideos by rememberSaveable { mutableStateOf(false) }
+    var showTabs by rememberSaveable { mutableStateOf(false) }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
+    var showMenu by rememberSaveable { mutableStateOf(false) }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
@@ -627,10 +658,24 @@ fun BrowserScreen(
         if (!liveState.snapshot().visible || tabId != tabsState.activeId) return
         val tab = tabById(tabId) ?: return
         if (tab.showHome || !tab.hasPage) return
-        holders[tabId]?.lastUsedAtMs = SystemClock.elapsedRealtime()
+        val holder = holders[tabId] ?: return
+        holder.lastUsedAtMs = SystemClock.elapsedRealtime()
+        // Load adiado (nasceu oculta/restaurada): só agora, com a página
+        // exibida, a rede é tocada.
         try {
-            holders[tabId]?.webView?.onResume()
+            holder.webView?.onResume()
         } catch (_: Exception) {
+        }
+        // Só limpa o adiado depois do load sair: se lançar, o próximo
+        // resume tenta de novo em vez de deixar página em branco.
+        val deferred = holder.deferredStartUrl
+        val webView = holder.webView
+        if (deferred != null && webView != null) {
+            try {
+                webView.loadUrl(deferred)
+                holder.deferredStartUrl = null
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -641,20 +686,11 @@ fun BrowserScreen(
         // Fecha ANTES de destruir: callback tardio (inclusive thread de
         // fundo do intercept) vê o holder fechado e não busca/escreve nada.
         holder.markClosed()
-        if (webView != null) {
-            try {
-                webView.stopLoading()
-                webView.setDownloadListener(null)
-                webView.webChromeClient = null
-                webView.webViewClient = WebViewClient()
-                webView.loadUrl("about:blank")
-                webView.clearHistory()
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                webView.removeAllViews()
-                webView.destroy()
-            } catch (_: Exception) {
-            }
-        }
+        holder.deferredStartUrl = null
+        holder.progress = 0
+        holder.finishedOkUrl = ""
+        holder.mainFrameErrorInLoad = false
+        destroyBrowserWebView(webView)
     }
 
     /**
@@ -672,18 +708,11 @@ fun BrowserScreen(
         holder.markClosed()
         holder.lastDomScanUrl = ""
         updateTab(tabId) { it.copy(webViewCreated = false, canGoBack = false, canGoForward = false) }
-        try {
-            webView.stopLoading()
-            webView.setDownloadListener(null)
-            webView.webChromeClient = null
-            webView.webViewClient = WebViewClient()
-            webView.loadUrl("about:blank")
-            webView.clearHistory()
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.removeAllViews()
-            webView.destroy()
-        } catch (_: Exception) {
-        }
+        holder.deferredStartUrl = null
+        holder.progress = 0
+        holder.finishedOkUrl = ""
+        holder.mainFrameErrorInLoad = false
+        destroyBrowserWebView(webView)
     }
 
     /** No máximo [BROWSER_MAX_LIVE_WEBVIEWS] WebViews vivas; ativa nunca sai. */
@@ -752,6 +781,7 @@ fun BrowserScreen(
                         lastUserNavAtMs = SystemClock.elapsedRealtime()
                     )
                 }
+                holder.deferredStartUrl = null
                 holder.webView?.loadUrl(normalized)
             }
             else -> updateTab(tabId) {
@@ -1093,6 +1123,33 @@ fun BrowserScreen(
         if (!enqueued) countBlocked()
     }
 
+    /**
+     * Limpar histórico = limpar dados do navegador de verdade: lista,
+     * cookies, storage, cache e formulário de todas as guias vivas.
+     * Guias abertas e downloads ficam; sessão de site cai (é o ponto).
+     */
+    fun clearBrowserData() {
+        vm.clearBrowserHistory()
+        toast(dataClearedMsg)
+        // Pendências/sniff/vídeos saem pelo hook registrado abaixo —
+        // o mesmo caminho de Configurações, sem divergência.
+        clearBrowserWebData(
+            context,
+            holders.values.mapNotNull { it.webView }
+        )
+    }
+
+    /** Recarregar: load adiado que falhou retenta o adiado, não o blank. */
+    fun reloadActivePage() {
+        val holder = holders[tabsState.activeId]
+        val webView = holder?.webView
+        when {
+            holder?.deferredStartUrl != null -> resumeTab(tabsState.activeId)
+            webView != null -> webView.reload()
+            tabsState.active.hasPage -> navigateTo(tabsState.active.url)
+        }
+    }
+
     fun downloadCurrentUrl() {
         val url = tabsState.active.url
         when {
@@ -1256,7 +1313,11 @@ fun BrowserScreen(
         val webView = holder.webView ?: return
         val ua = if (desktop) holder.desktopUserAgent else holder.mobileUserAgent
         if (ua.isNotBlank()) webView.settings.userAgentString = ua
-        if (tabsState.active.hasPage) webView.reload()
+        // Load adiado ainda não saiu: UA novo vale quando ele sair,
+        // recarregar agora buscaria rede escondido.
+        if (tabsState.active.hasPage && holder.deferredStartUrl == null) {
+            webView.reload()
+        }
     }
 
     /** Menu: home interna sobre a página da guia (voltar retorna a ela). */
@@ -1371,7 +1432,87 @@ fun BrowserScreen(
         onDispose {
             mainHandler.removeCallbacksAndMessages(null)
             deliverFileChooser(null)
+            flushBrowserCookies()
             holders.keys.toList().forEach { destroyTabWebView(it) }
+        }
+    }
+
+    // App em segundo plano: pausa TODAS as WebViews (áudio/JS/timers
+    // param) e persiste cookies. Downloads do motor Rust NÃO são
+    // tocados — background robusto deles é outro caminho. Voltar:
+    // retoma só a guia ativa com página exibida. File chooser aberto
+    // (seletor do sistema) não é cancelado pelo pause.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                // ON_PAUSE pode ser tela dividida/file chooser com a
+                // página visível: só persiste cookie. Pausar de verdade
+                // é no ON_STOP (app fora da tela).
+                Lifecycle.Event.ON_PAUSE -> flushBrowserCookies()
+                Lifecycle.Event.ON_STOP -> {
+                    holders.keys.toList().forEach { pauseTab(it) }
+                    flushBrowserCookies()
+                }
+                Lifecycle.Event.ON_RESUME -> resumeTab(tabsState.activeId)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Limpar dados (qualquer um dos 3 pontos) também derruba
+    // pendências em fila (header pode carregar Cookie), sniff e vídeos.
+    DisposableEffect(Unit) {
+        val hook: () -> Unit = {
+            pendingDownloads = emptyList()
+            pendingExternals = emptyList()
+            pendingCrossHosts = emptyList()
+            sniffedByTab.clear()
+            videosByTab.clear()
+            thumbnails.values.forEach { recycleLater(it) }
+            thumbnails.clear()
+            addressField = TextFieldValue(
+                formatAddressForDisplay(tabsState.active.url)
+            )
+            holders.values.forEach {
+                it.sniffSeen.clear()
+                it.videoSeen.clear()
+            }
+        }
+        BrowserDataClearHooks.register(hook)
+        onDispose { BrowserDataClearHooks.unregister(hook) }
+    }
+
+    // Página revelada/escondida por qualquer caminho (home interna,
+    // troca de guia, volta da Home do app): resume/pausa e dispara o
+    // load adiado de quem nasceu oculta.
+    LaunchedEffect(visible, activeTab.id, activeTab.showHome, activeTab.hasPage) {
+        if (visible && !activeTab.showHome && activeTab.hasPage) {
+            resumeTab(activeTab.id)
+            // Página que terminou em guia de fundo não gravou histórico
+            // escondida; ao ser exibida já pronta, grava agora (1x/URL).
+            val holder = holders[activeTab.id]
+            val tab = tabById(activeTab.id)
+            if (holder != null && tab != null && isHttpUrl(tab.url) &&
+                shouldRecordHistoryOnDisplay(
+                    finishedOkUrl = holder.finishedOkUrl,
+                    tabUrl = tab.url,
+                    historyRecordedUrl = holder.historyRecordedUrl,
+                    hasMainFrameError = holder.mainFrameErrorInLoad,
+                    rendererGone = tab.rendererGone,
+                    hasWebView = holder.webView != null,
+                    hasDeferredLoad = holder.deferredStartUrl != null
+                )
+            ) {
+                holder.historyRecordedUrl = tab.url
+                vm.recordBrowserHistory(tab.url, tab.title.ifBlank { tab.url })
+                scanDom(activeTab.id, holder.webView, knownHolder = holder)
+                captureThumbnail(activeTab.id)
+            }
+        } else {
+            pauseTab(activeTab.id)
         }
     }
 
@@ -1594,14 +1735,7 @@ fun BrowserScreen(
                         hasPage -> IconButton(
                             onClick = {
                                 updateActive { it.copy(error = null) }
-                                val webView = webViewHolder.webView
-                                if (webView != null) {
-                                    webView.reload()
-                                } else {
-                                    // Sem WebView (restaurada/evictada):
-                                    // recarregar nasce a página, não é no-op.
-                                    navigateTo(currentUrl)
-                                }
+                                reloadActivePage()
                             }
                         ) {
                             Icon(
@@ -1662,7 +1796,7 @@ fun BrowserScreen(
                                 // Resume só com página exibida (sem home
                                 // interna cobrindo e navegador visível).
                                 if (liveState.snapshot().isPageVisible(tabId)) {
-                                    try { existing.onResume() } catch (_: Exception) { }
+                                    resumeTab(tabId)
                                 } else {
                                     try { existing.onPause() } catch (_: Exception) { }
                                 }
@@ -1686,6 +1820,10 @@ fun BrowserScreen(
                                     desktopMode = tabById(tabId)?.desktopMode
                                         ?: settings.browserDesktopMode,
                                     startUrl = startUrl,
+                                    // Oculta/restaurada: nasce pausada
+                                    // sem rede; load no resume exibido.
+                                    loadImmediately = liveState.snapshot()
+                                        .isPageVisible(tabId),
                                     popupLimiter = popupLimiter,
                                     callbacks = BrowserWebViewCallbacks(
                                         onNavigation = { uri, mainFrame, gesture, redirect ->
@@ -1701,6 +1839,8 @@ fun BrowserScreen(
                                             if (url == "about:blank") {
                                                 holder.pageUrl = ""
                                                 holder.progress = 100
+                                                holder.finishedOkUrl = ""
+                                                holder.mainFrameErrorInLoad = false
                                                 updateTab(tabId) {
                                                     it.copy(
                                                         showHome = true,
@@ -1730,6 +1870,12 @@ fun BrowserScreen(
                                                             SystemClock.elapsedRealtime()
                                                     )
                                                 holder.pageUrl = url
+                                                // Progresso da página anterior
+                                                // não vale pra esta: histórico
+                                                // ao exibir exige finish real.
+                                                holder.progress = 0
+                                                holder.finishedOkUrl = ""
+                                                holder.mainFrameErrorInLoad = false
                                                 holder.lastDomScanUrl = ""
                                                 if (changed) {
                                                     sniffedByTab.remove(tabId)
@@ -1766,10 +1912,20 @@ fun BrowserScreen(
                                                     }
                                                 holder.pageUrl = url
                                                 holder.progress = 100
+                                                holder.finishedOkUrl =
+                                                    if (!holder.mainFrameErrorInLoad) {
+                                                        url
+                                                    } else {
+                                                        ""
+                                                    }
                                                 updateTab(tabId) {
                                                     it.copy(
                                                         url = url,
-                                                        title = title.ifBlank { url },
+                                                        title = sanitizeBrowserTitle(
+                                                            title.ifBlank {
+                                                                sanitizeBrowserHistoryUrl(url)
+                                                            }
+                                                        ),
                                                         canGoBack = view?.canGoBack() == true,
                                                         canGoForward =
                                                             view?.canGoForward() == true
@@ -1779,7 +1935,24 @@ fun BrowserScreen(
                                                     progressState.intValue = 100
                                                     syncAddressDisplay()
                                                 }
-                                                if (tabById(tabId)?.error == null) {
+                                                // Histórico/scan só de página
+                                                // exibida e sem erro: redirect
+                                                // de fundo, página de erro e
+                                                // guia oculta não gravam.
+                                                val displayed =
+                                                    shouldRecordBrowserHistory(
+                                                        browserVisible =
+                                                            liveState.snapshot().visible,
+                                                        isActiveTab =
+                                                            tabId == liveState.snapshot().activeId,
+                                                        showInternalHome =
+                                                            tabById(tabId)?.showHome == true,
+                                                        hasPage = true,
+                                                        hasMainFrameError =
+                                                            holder.mainFrameErrorInLoad
+                                                    )
+                                                if (displayed) {
+                                                    holder.historyRecordedUrl = url
                                                     vm.recordBrowserHistory(
                                                         url, title.ifBlank { url }
                                                     )
@@ -1815,11 +1988,17 @@ fun BrowserScreen(
                                         },
                                         onTitle = { title ->
                                             if (title.isNotBlank()) {
-                                                updateTab(tabId) { it.copy(title = title) }
+                                                val safeTitle =
+                                                    sanitizeBrowserTitle(title)
+                                                updateTab(tabId) {
+                                                    it.copy(title = safeTitle)
+                                                }
                                             }
                                         },
                                         onSslError = {
                                             holder.progress = 100
+                                            holder.finishedOkUrl = ""
+                                            holder.mainFrameErrorInLoad = true
                                             updateTab(tabId) { it.copy(error = sslErrorMsg) }
                                             if (tabId == liveState.snapshot().activeId) {
                                                 progressState.intValue = 100
@@ -1827,12 +2006,16 @@ fun BrowserScreen(
                                         },
                                         onMainFrameError = {
                                             holder.progress = 100
+                                            holder.finishedOkUrl = ""
+                                            holder.mainFrameErrorInLoad = true
                                             updateTab(tabId) { it.copy(error = loadErrorMsg) }
                                             if (tabId == liveState.snapshot().activeId) {
                                                 progressState.intValue = 100
                                             }
                                         },
                                         onMainFrameHttpError = {
+                                            holder.finishedOkUrl = ""
+                                            holder.mainFrameErrorInLoad = true
                                             updateTab(tabId) { it.copy(error = httpErrorMsg) }
                                         },
                                         onSniffCandidate = { url, pageUrl ->
@@ -1884,10 +2067,12 @@ fun BrowserScreen(
                                                 if (holder.webView !== dead ||
                                                     !isTabAlive(tabId)
                                                 ) {
-                                                    try { dead?.destroy() } catch (_: Exception) { }
+                                                    destroyBrowserWebView(dead)
                                                     return@post
                                                 }
-                                                holder.progress = 100
+                                                holder.progress = 0
+                                                holder.finishedOkUrl = ""
+                                                holder.mainFrameErrorInLoad = false
                                                 updateTab(tabId) {
                                                     it.copy(
                                                         rendererGone = true, error = null,
@@ -1902,17 +2087,8 @@ fun BrowserScreen(
                                                 // Morta até a factory da nova
                                                 // geração reabrir o holder.
                                                 holder.markClosed()
-                                                try {
-                                                    dead?.stopLoading()
-                                                    dead?.setDownloadListener(null)
-                                                    dead?.webChromeClient = null
-                                                    dead?.webViewClient = WebViewClient()
-                                                    (dead?.parent as? ViewGroup)
-                                                        ?.removeView(dead)
-                                                    dead?.removeAllViews()
-                                                    dead?.destroy()
-                                                } catch (_: Exception) {
-                                                }
+                                                holder.deferredStartUrl = null
+                                                destroyBrowserWebView(dead)
                                             }
                                         },
                                 onFileChooser = { callback, params ->
@@ -1995,7 +2171,7 @@ fun BrowserScreen(
                 BrowserHome(
                     history = historyEntries,
                     onNavigate = { navigateTo(it) },
-                    onClearHistory = { vm.clearBrowserHistory() }
+                    onClearHistory = { clearBrowserData() }
                 )
             }
 
@@ -2036,12 +2212,7 @@ fun BrowserScreen(
                     message = error,
                     onRetry = {
                         updateActive { it.copy(error = null) }
-                        val webView = webViewHolder.webView
-                        if (webView != null && hasPage) {
-                            webView.reload()
-                        } else if (hasPage) {
-                            navigateTo(currentUrl)
-                        }
+                        if (hasPage) reloadActivePage()
                     },
                     onDismiss = { updateActive { it.copy(error = null) } }
                 )
@@ -2386,7 +2557,7 @@ fun BrowserScreen(
             entries = historyEntries,
             onDismiss = { showHistory = false },
             onClear = {
-                vm.clearBrowserHistory()
+                clearBrowserData()
                 showHistory = false
             },
             onOpen = { entry ->
@@ -2473,7 +2644,7 @@ fun BrowserScreen(
             },
             onClearHistory = {
                 showMenu = false
-                vm.clearBrowserHistory()
+                clearBrowserData()
             }
         )
     }
