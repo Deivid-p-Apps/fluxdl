@@ -3,15 +3,16 @@ package com.deividpapps.fluxdl.data
 import java.util.Locale
 
 /**
- * Lista única: HTTP, torrent e HLS lado a lado na interface, motores
- * separados por dentro (Rust HTTP x librqbit x HlsRuntime Kotlin).
+ * Lista única: HTTP, torrent, HLS e DASH lado a lado na interface,
+ * motores separados por dentro (Rust HTTP x librqbit x motor de
+ * segmentos Kotlin, que baixa HLS e DASH com a mesma política).
  * Aqui vive só a
  * projeção comum que a lista/detalhe enxergam e as regras puras de
  * filtro, busca, ordenação e lote misto — testadas em JVM, sem
  * Android nem UniFFI. Quem executa continua sendo cada motor.
  */
 
-enum class ItemKind { HTTP, TORRENT, HLS }
+enum class ItemKind { HTTP, TORRENT, HLS, DASH }
 
 /** Chave única na lista/seleção: id HTTP e id torrent nunca colidem. */
 fun httpItemKey(id: String): String = "http:$id"
@@ -19,6 +20,13 @@ fun torrentItemKey(id: Long): String = "torrent:$id"
 
 /** Id HLS já nasce "hls-<uuid>"; a chave só prefixa o tipo. */
 fun hlsItemKey(id: String): String = "hls:$id"
+
+/** Id DASH já nasce "dash-<uuid>"; a chave só prefixa o tipo. */
+fun dashItemKey(id: String): String = "dash:$id"
+
+/** Item do motor de segmentos (HLS ou DASH), pelo id. */
+fun isSegmentDownloadId(id: String): Boolean =
+    isHlsDownloadId(id) || isDashDownloadId(id)
 
 /**
  * Projeção comum de um item da lista única. [status] é o status cru
@@ -43,7 +51,14 @@ data class UnifiedItem(
     val category: DownloadCategory,
     /** Nome + URL (HTTP) ou nome + infohash/arquivos (torrent). */
     val searchText: String,
-    val error: String?
+    val error: String?,
+    /**
+     * DASH entregue em dois arquivos: nome real do áudio ao lado
+     * do vídeo. A confirmação de exclusão (individual e em lote)
+     * nomeia os dois arquivos que sairiam — sem este campo a
+     * Home apagava o áudio sem dizer o nome dele.
+     */
+    val secondaryFileName: String? = null
 ) {
     val percent: Float
         get() = when {
@@ -139,7 +154,7 @@ fun isPinnedKey(pinnedIds: Set<String>, key: String): Boolean =
 enum class PrimaryAction { PAUSE, RESUME, RETRY, OPEN, NONE }
 
 fun primaryActionFor(item: UnifiedItem): PrimaryAction = when (item.kind) {
-    ItemKind.HTTP, ItemKind.HLS -> when (item.status) {
+    ItemKind.HTTP, ItemKind.HLS, ItemKind.DASH -> when (item.status) {
         "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" ->
             PrimaryAction.PAUSE
         "PAUSED" -> PrimaryAction.RESUME
@@ -160,7 +175,7 @@ fun primaryActionFor(item: UnifiedItem): PrimaryAction = when (item.kind) {
 
 /** Pode pausar neste estado? (lote não conta quem já está parado) */
 fun canPause(item: UnifiedItem): Boolean = when (item.kind) {
-    ItemKind.HTTP, ItemKind.HLS -> item.status in
+    ItemKind.HTTP, ItemKind.HLS, ItemKind.DASH -> item.status in
         setOf("QUEUED", "SCHEDULED", "DOWNLOADING", "VERIFYING")
     ItemKind.TORRENT -> item.status in
         setOf("LIVE", "INITIALIZING", "SEEDING")
@@ -172,14 +187,15 @@ fun canPause(item: UnifiedItem): Boolean = when (item.kind) {
  * aviso de cada um — semear continua sendo ação individual.
  */
 fun canResumeInBatch(item: UnifiedItem): Boolean = when (item.kind) {
-    ItemKind.HTTP, ItemKind.HLS -> item.status in setOf("PAUSED", "FAILED", "CANCELLED")
+    ItemKind.HTTP, ItemKind.HLS, ItemKind.DASH -> item.status in setOf("PAUSED", "FAILED", "CANCELLED")
     ItemKind.TORRENT -> item.status in setOf("PAUSED", "ERROR")
 }
 
 /**
  * Plano de lote misto: quais chaves pausar/retomar/excluir, já
  * filtradas por estado. Quem executa roteia pela chave
- * (http: -> motor HTTP, torrent: -> librqbit, hls: -> HlsRuntime).
+ * (http: -> motor HTTP, torrent: -> librqbit, hls:/dash: -> motor
+ * de segmentos).
  */
 data class BatchPlan(
     val pauseKeys: List<String>,
@@ -194,6 +210,35 @@ fun batchPlan(items: List<UnifiedItem>, selectedKeys: Set<String>): BatchPlan {
         resumeKeys = selected.filter { canResumeInBatch(it) }.map { it.key },
         deleteKeys = selected.map { it.key }
     )
+}
+
+/**
+ * Áudios secundários (DASH em dois arquivos) dos itens
+ * selecionados, na ordem da lista: a confirmação de exclusão em
+ * lote nomeia cada um que sairia junto, não só a contagem.
+ */
+fun secondaryFileNamesForSelection(
+    items: List<UnifiedItem>,
+    selectedKeys: Set<String>
+): List<String> = items
+    .filter { it.key in selectedKeys }
+    .mapNotNull { it.secondaryFileName?.takeIf { name -> name.isNotBlank() } }
+
+/**
+ * Tipo p/ o título da notificação de vídeo em partes, pelos ids
+ * ATIVOS: só HLS, só DASH, ou "MIXED" quando os dois baixam
+ * juntos — título pelo primeiro ativo chamava DASH de HLS (ou o
+ * contrário) conforme a ordem da lista. Null sem ativo.
+ */
+fun segmentNotificationKind(activeIds: List<String>): String? {
+    val hasDash = activeIds.any { isDashDownloadId(it) }
+    val hasHls = activeIds.any { isHlsDownloadId(it) }
+    return when {
+        hasDash && hasHls -> "MIXED"
+        hasDash -> "DASH"
+        hasHls -> "HLS"
+        else -> null
+    }
 }
 
 /** O que o campo único de "Novo download" reconheceu no texto. */
@@ -249,12 +294,13 @@ fun UiDownload.toUnified(): UnifiedItem = UnifiedItem(
     createdAtMs = createdAtMs,
     category = category,
     searchText = "$fileName $url",
-    error = error ?: message
+    error = error ?: message,
+    secondaryFileName = secondaryFileName
 )
 
 /**
  * Projeção do download HLS para a lista única: mesmo card/detalhe do
- * HTTP (o [UiDownload] do HlsRuntime já traz segmentos/progresso),
+ * HTTP (o [UiDownload] do SegmentRuntime já traz segmentos/progresso),
  * tipo marcado para chip/roteamento. A URL aqui é a exibível (sem
  * query/token), então a busca nunca expõe segredo.
  */
@@ -271,5 +317,29 @@ fun UiDownload.toUnifiedHls(): UnifiedItem = UnifiedItem(
     createdAtMs = createdAtMs,
     category = category,
     searchText = "$fileName $url",
-    error = error ?: message
+    error = error ?: message,
+    secondaryFileName = secondaryFileName
+)
+
+/**
+ * Projeção do download DASH para a lista única: mesmo card/detalhe
+ * do HLS (o [UiDownload] do motor de segmentos já traz segmentos/
+ * progresso das duas trilhas), tipo marcado para chip/roteamento.
+ * A URL aqui é a exibível (sem query/token).
+ */
+fun UiDownload.toUnifiedDash(): UnifiedItem = UnifiedItem(
+    key = dashItemKey(id),
+    kind = ItemKind.DASH,
+    name = fileName,
+    status = status,
+    totalBytes = totalBytes,
+    doneBytes = downloadedBytes,
+    downloadBps = if (isActive) speedBps else 0L,
+    uploadBps = 0L,
+    etaSeconds = etaSeconds,
+    createdAtMs = createdAtMs,
+    category = category,
+    searchText = "$fileName $url",
+    error = error ?: message,
+    secondaryFileName = secondaryFileName
 )

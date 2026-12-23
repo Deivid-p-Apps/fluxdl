@@ -36,10 +36,14 @@ import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
 import com.deividpapps.fluxdl.data.toUi
 import com.deividpapps.fluxdl.data.HlsVariant
 import com.deividpapps.fluxdl.data.hlsItemKey
-import com.deividpapps.fluxdl.data.isHlsDownloadId
+import com.deividpapps.fluxdl.data.isSegmentDownloadId
 import com.deividpapps.fluxdl.data.toUnifiedHls
+import com.deividpapps.fluxdl.data.toUnifiedDash
+import com.deividpapps.fluxdl.data.isDashDownloadId
+import com.deividpapps.fluxdl.data.dashItemKey
+import com.deividpapps.fluxdl.data.DashQuality
 import com.deividpapps.fluxdl.service.EngineState
-import com.deividpapps.fluxdl.service.HlsRuntime
+import com.deividpapps.fluxdl.service.SegmentRuntime
 import com.deividpapps.fluxdl.service.TorrentRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -58,8 +62,8 @@ data class FluxUiState(
     val downloads: List<UiDownload> = emptyList(),
     /** Torrents do motor librqbit (lista única: mesmo estado). */
     val torrents: List<TorrentSnapshot> = emptyList(),
-    /** Vídeos HLS do HlsRuntime (lista única: mesmo estado). */
-    val hlsDownloads: List<UiDownload> = emptyList(),
+    /** Vídeos HLS/DASH do SegmentRuntime (lista única: mesmo estado). */
+    val segmentDownloads: List<UiDownload> = emptyList(),
     val torrentLoading: Boolean = false,
     val torrentLoadError: String? = null,
     val loading: Boolean = true,
@@ -116,13 +120,14 @@ data class DerivedDownloads(
 )
 
 /**
- * Junta HTTP + torrent + HLS na lista única e deriva
+ * Junta HTTP + torrent + HLS/DASH na lista única e deriva
  * contagens/filtros. [torrentItems] já vem projetado (com
  * firstSeen); [torrentInfoHashes] alimenta o dedupe de
  * captura/importação (magnet já existente não é oferecido de novo).
- * HLS entra no dedupe só pelo HASH da fonte (a URL exibível não tem
- * token e casar por ela bloquearia link novo do mesmo vídeo): o
- * clipboard não reoferece o m3u8 que já está baixando.
+ * HLS/DASH entram no dedupe só pelo HASH da fonte (a URL exibível
+ * não tem token e casar por ela bloquearia link novo do mesmo
+ * vídeo): o clipboard não reoferece o m3u8/.mpd que já está
+ * baixando.
  */
 fun deriveDownloads(
     downloads: List<UiDownload>,
@@ -134,10 +139,13 @@ fun deriveDownloads(
     torrentItems: List<UnifiedItem> = emptyList(),
     torrentInfoHashes: List<String> = emptyList(),
     pinnedOnly: Boolean = false,
-    hlsDownloads: List<UiDownload> = emptyList()
+    segmentDownloads: List<UiDownload> = emptyList()
 ): DerivedDownloads {
     val unified = downloads.map { it.toUnified() } +
-        hlsDownloads.map { it.toUnifiedHls() } + torrentItems
+        segmentDownloads.map {
+            if (isDashDownloadId(it.id)) it.toUnifiedDash()
+            else it.toUnifiedHls()
+        } + torrentItems
     return DerivedDownloads(
         filtered = applyUnifiedFilters(
             unified, filter, category, query, sort, pinnedIds, pinnedOnly
@@ -171,8 +179,8 @@ fun deriveDownloads(
             torrentInfoHashes.forEach { hash ->
                 add("magnet:" + hash.lowercase(java.util.Locale.ROOT))
             }
-            hlsDownloads.forEach { hls ->
-                hls.sourceDedupeHashes.forEach { add("sha256:$it") }
+            segmentDownloads.forEach { segment ->
+                segment.sourceDedupeHashes.forEach { add("sha256:$it") }
             }
         }
     )
@@ -182,7 +190,7 @@ fun deriveDownloads(
 private data class MappedSnapshots(
     val ui: List<UiDownload>,
     val torrents: List<TorrentSnapshot>,
-    val hlsDownloads: List<UiDownload>,
+    val segmentDownloads: List<UiDownload>,
     val totalHistory: List<Float>,
     val histories: Map<String, List<Float>>,
     val historyVersion: Long,
@@ -253,7 +261,7 @@ class FluxViewModel(
     private fun advanceHistoriesFromTorrents(
         torrents: List<TorrentSnapshot>,
         httpDownloads: List<UiDownload>,
-        hlsDownloads: List<UiDownload> = emptyList()
+        segmentDownloads: List<UiDownload> = emptyList()
     ): Triple<List<Float>, Map<String, List<Float>>, Long> =
         synchronized(historyLock) {
             val liveTorrentKeys =
@@ -284,37 +292,41 @@ class FluxViewModel(
             if (!httpActive && (torrentActive || wasTorrentActive)) {
                 val httpBps = httpDownloads
                     .filter { it.isActive }.sumOf { it.speedBps }
-                val hlsBps = hlsDownloads
+                val segmentBps = segmentDownloads
                     .filter { it.isActive }.sumOf { it.speedBps }
                 totalHistory = (totalHistory +
-                    ((httpBps + torrentBps + hlsBps) / 1024f)).takeLast(90)
+                    ((httpBps + torrentBps + segmentBps) / 1024f)).takeLast(90)
             }
             wasTorrentActive = torrentActive
             Triple(totalHistory, speedHistories, ++historyVersion)
         }
 
     /**
-     * Tick do HLS: histórico por vídeo ativo e, sem HTTP nem torrent
-     * ativos para avançar o total, o total também — gráfico não
-     * congela com só HLS baixando.
+     * Tick HLS/DASH: histórico por vídeo ativo e, sem HTTP nem
+     * torrent ativos para avançar o total, o total também — gráfico
+     * não congela com só vídeo em partes baixando.
      */
-    private fun advanceHistoriesFromHls(
-        hls: List<UiDownload>,
+    private fun advanceHistoriesFromSegments(
+        segments: List<UiDownload>,
         httpDownloads: List<UiDownload>,
         torrents: List<TorrentSnapshot>
     ): Triple<List<Float>, Map<String, List<Float>>, Long> =
         synchronized(historyLock) {
-            val liveHlsKeys = hls.mapTo(HashSet()) { hlsItemKey(it.id) }
+            fun keyOf(d: UiDownload): String =
+                if (isDashDownloadId(d.id)) dashItemKey(d.id)
+                else hlsItemKey(d.id)
+            val liveSegmentKeys = segments.mapTo(HashSet()) { keyOf(it) }
             val next = speedHistories.filterKeys {
-                !it.startsWith("hls:") || it in liveHlsKeys
+                (!it.startsWith("hls:") && !it.startsWith("dash:")) ||
+                    it in liveSegmentKeys
             }.toMutableMap()
-            var hlsActive = false
-            var hlsBps = 0L
-            for (d in hls) {
+            var segmentActive = false
+            var segmentBps = 0L
+            for (d in segments) {
                 if (d.isActive) {
-                    hlsActive = true
-                    hlsBps += d.speedBps
-                    val key = hlsItemKey(d.id)
+                    segmentActive = true
+                    segmentBps += d.speedBps
+                    val key = keyOf(d)
                     next[key] = ((next[key] ?: emptyList()) +
                         (d.speedBps / 1024f)).takeLast(90)
                 }
@@ -325,9 +337,9 @@ class FluxViewModel(
                     it.status == "LIVE" || it.status == "INITIALIZING" ||
                         it.status == "SEEDING"
                 }
-            if (!othersActive && hlsActive) {
+            if (!othersActive && segmentActive) {
                 totalHistory = (totalHistory +
-                    (hlsBps / 1024f)).takeLast(90)
+                    (segmentBps / 1024f)).takeLast(90)
             }
             Triple(totalHistory, speedHistories, ++historyVersion)
         }
@@ -396,7 +408,7 @@ class FluxViewModel(
                 val (history, histories, version) =
                     advanceHistoriesFromTorrents(
                         torrents, _state.value.downloads,
-                        _state.value.hlsDownloads
+                        _state.value.segmentDownloads
                     )
                 _state.update {
                     if (version >= it.speedHistoryVersion) {
@@ -423,24 +435,24 @@ class FluxViewModel(
                 _state.update { it.copy(torrentLoadError = error) }
             }
         }
-        // HLS na mesma lista: coletar o StateFlow não baixa nada —
+        // HLS/DASH na mesma lista: coletar o StateFlow não baixa nada —
         // quem retoma é o startIfPersisted da Application/boot.
         viewModelScope.launch {
-            HlsRuntime.downloads.collect { hls ->
+            SegmentRuntime.downloads.collect { segments ->
                 val (history, histories, version) =
-                    advanceHistoriesFromHls(
-                        hls, _state.value.downloads, _state.value.torrents
+                    advanceHistoriesFromSegments(
+                        segments, _state.value.downloads, _state.value.torrents
                     )
                 _state.update {
                     if (version >= it.speedHistoryVersion) {
                         it.copy(
-                            hlsDownloads = hls,
+                            segmentDownloads = segments,
                             totalSpeedHistory = history,
                             histories = histories,
                             speedHistoryVersion = version
                         )
                     } else {
-                        it.copy(hlsDownloads = hls)
+                        it.copy(segmentDownloads = segments)
                     }
                 }
                 scheduleDerivedRecompute()
@@ -464,12 +476,12 @@ class FluxViewModel(
                         torrentItems = torrentItemsOf(st.torrents),
                         torrentInfoHashes = st.torrents.map { it.infoHash },
                         pinnedOnly = st.pinnedOnly,
-                        hlsDownloads = st.hlsDownloads
+                        segmentDownloads = st.segmentDownloads
                     )
                     val (history, histories, version) =
                         advanceHistoriesFromHttp(ui, derived.totalSpeedBps)
                     MappedSnapshots(
-                        ui, st.torrents, st.hlsDownloads,
+                        ui, st.torrents, st.segmentDownloads,
                         history, histories, version,
                         derived,
                         st.filter, st.category, st.query, st.sort, pinnedIds,
@@ -542,7 +554,7 @@ class FluxViewModel(
                         now.sort != mapped.sort ||
                         now.pinnedOnly != mapped.pinnedOnly ||
                         now.torrents !== mapped.torrents ||
-                        now.hlsDownloads !== mapped.hlsDownloads ||
+                        now.segmentDownloads !== mapped.segmentDownloads ||
                         now.settings.pinnedIds != mapped.pinnedIds
                     ) {
                         scheduleDerivedRecompute()
@@ -571,7 +583,7 @@ class FluxViewModel(
                 torrentItems = torrentItemsOf(captured.torrents),
                 torrentInfoHashes = captured.torrents.map { it.infoHash },
                 pinnedOnly = captured.pinnedOnly,
-                hlsDownloads = captured.hlsDownloads
+                segmentDownloads = captured.segmentDownloads
             )
             // deriveDownloads é CPU sem suspensão: sem isto, job
             // cancelado no meio ainda aplicaria o resultado.
@@ -579,7 +591,7 @@ class FluxViewModel(
             _state.update { st ->
                 if (st.downloads === captured.downloads &&
                     st.torrents === captured.torrents &&
-                    st.hlsDownloads === captured.hlsDownloads &&
+                    st.segmentDownloads === captured.segmentDownloads &&
                     st.filter == captured.filter &&
                     st.category == captured.category &&
                     st.query == captured.query &&
@@ -627,12 +639,13 @@ class FluxViewModel(
                     it.copy(
                         message = if (
                             t is com.deividpapps.fluxdl.data.HlsException ||
+                            t is com.deividpapps.fluxdl.data.DashException ||
                             t.message?.startsWith("Atualizar o link") ==
                             true ||
                             t.message?.startsWith("O download foi " +
                                 "excluído") == true
                         ) {
-                            HlsRuntime.humanHlsError(t)
+                            SegmentRuntime.humanHlsError(t)
                         } else {
                             humanizeError(t, action)
                         }
@@ -668,7 +681,11 @@ class FluxViewModel(
                         key.startsWith("torrent:") ->
                             torrentErrorText(t, action)
                         key.startsWith("hls:") ->
-                            HlsRuntime.humanHlsError(t)
+                            SegmentRuntime.humanHlsError(t)
+                        key.startsWith("dash:") ->
+                            SegmentRuntime.humanHlsError(
+                                t, isDash = true
+                            )
                         else -> humanizeError(t, action)
                     }
                 }
@@ -694,7 +711,9 @@ class FluxViewModel(
                 TorrentRuntime.pause(ctx, id)
             }
             key.startsWith("hls:") ->
-                HlsRuntime.pause(key.removePrefix("hls:"))
+                SegmentRuntime.pause(key.removePrefix("hls:"))
+            key.startsWith("dash:") ->
+                SegmentRuntime.pause(key.removePrefix("dash:"))
             key.startsWith("http:") ->
                 repo.pause(key.removePrefix("http:"))
             else -> throw IllegalStateException("chave inválida")
@@ -711,7 +730,9 @@ class FluxViewModel(
                 TorrentRuntime.resume(ctx, id)
             }
             key.startsWith("hls:") ->
-                HlsRuntime.resume(key.removePrefix("hls:"))
+                SegmentRuntime.resume(key.removePrefix("hls:"))
+            key.startsWith("dash:") ->
+                SegmentRuntime.resume(key.removePrefix("dash:"))
             key.startsWith("http:") ->
                 repo.resume(key.removePrefix("http:"))
             else -> throw IllegalStateException("chave inválida")
@@ -763,19 +784,19 @@ class FluxViewModel(
     }
 
     fun pause(id: String) = io(UserAction.PAUSE) {
-        if (isHlsDownloadId(id)) HlsRuntime.pause(id) else repo.pause(id)
+        if (isSegmentDownloadId(id)) SegmentRuntime.pause(id) else repo.pause(id)
     }
 
     fun resume(id: String) = io(UserAction.RESUME) {
-        if (isHlsDownloadId(id)) HlsRuntime.resume(id) else repo.resume(id)
+        if (isSegmentDownloadId(id)) SegmentRuntime.resume(id) else repo.resume(id)
     }
 
     fun retry(id: String) = io(UserAction.RETRY) {
-        if (isHlsDownloadId(id)) HlsRuntime.retry(id) else repo.retry(id)
+        if (isSegmentDownloadId(id)) SegmentRuntime.retry(id) else repo.retry(id)
     }
 
     fun cancel(id: String) = io(UserAction.CANCEL) {
-        if (isHlsDownloadId(id)) HlsRuntime.cancel(id) else repo.cancel(id)
+        if (isSegmentDownloadId(id)) SegmentRuntime.cancel(id) else repo.cancel(id)
     }
 
     fun delete(id: String, deleteFile: Boolean) {
@@ -783,15 +804,18 @@ class FluxViewModel(
         // (fantasma), o arquivo ainda é limpo quando pedido.
         val known = _state.value.downloads.firstOrNull { it.id == id }
         io(UserAction.DELETE) {
-            if (isHlsDownloadId(id)) {
-                HlsRuntime.delete(id, deleteFile)
+            if (isSegmentDownloadId(id)) {
+                SegmentRuntime.delete(id, deleteFile)
             } else {
                 repo.delete(id, deleteFile, known?.outputUri, known?.outputPath)
             }
         }
         _state.update {
-            val next = it.selectedIds -
-                if (isHlsDownloadId(id)) hlsItemKey(id) else httpItemKey(id)
+            val next = it.selectedIds - when {
+                isDashDownloadId(id) -> dashItemKey(id)
+                isSegmentDownloadId(id) -> hlsItemKey(id)
+                else -> httpItemKey(id)
+            }
             it.copy(
                 selectedIds = next,
                 selectionMode = it.selectionMode && next.isNotEmpty()
@@ -919,7 +943,11 @@ class FluxViewModel(
                 // apaga o baixado, sem mantém no aparelho.
                 TorrentRuntime.delete(ctx, id, deleteFile)
             } else if (key.startsWith("hls:")) {
-                HlsRuntime.delete(key.removePrefix("hls:"), deleteFile)
+                SegmentRuntime.delete(key.removePrefix("hls:"), deleteFile)
+            } else if (key.startsWith("dash:")) {
+                SegmentRuntime.delete(
+                    key.removePrefix("dash:"), deleteFile
+                )
             } else {
                 val id = key.removePrefix("http:")
                 val item = known[id]
@@ -931,20 +959,21 @@ class FluxViewModel(
 
     fun updateUrl(id: String, newUrl: String) =
         io(UserAction.UPDATE_URL) {
-            if (isHlsDownloadId(id)) {
+            if (isSegmentDownloadId(id)) {
                 // A UI nem oferece; defesa em profundidade com motivo.
+                val kind = if (isDashDownloadId(id)) "DASH" else "HLS"
                 throw IllegalStateException(
-                    "Atualizar o link não vale para vídeo HLS. Exclua " +
-                        "este item e baixe de novo pela página."
+                    "Atualizar o link não vale para vídeo $kind. " +
+                        "Exclua este item e baixe de novo pela página."
                 )
             }
             repo.updateUrl(id, newUrl)
         }
 
     fun loadChunkMap(id: String) {
-        // HLS não tem mapa de chunks do motor: o detalhe mostra o
-        // resumo de segmentos (segmentsDone/segmentsTotal).
-        if (isHlsDownloadId(id)) {
+        // HLS/DASH não têm mapa de chunks do motor: o detalhe mostra
+        // o resumo de segmentos (segmentsDone/segmentsTotal).
+        if (isSegmentDownloadId(id)) {
             _state.update { it.copy(chunks = emptyList(), chunksOwnerId = id) }
             return
         }
@@ -1029,7 +1058,7 @@ class FluxViewModel(
         onDone: (String?) -> Unit
     ) {
         val items = _state.value.downloads.filter { it.isFinished }
-        val finishedHls = _state.value.hlsDownloads
+        val finishedSegments = _state.value.segmentDownloads
             .filter { it.isFinished }
         val finishedTorrents = _state.value.torrents
             .filter { it.status == "FINISHED" }
@@ -1046,14 +1075,16 @@ class FluxViewModel(
                     failures += humanizeError(t, UserAction.DELETE)
                 }
             }
-            for (item in finishedHls) {
+            for (item in finishedSegments) {
                 try {
-                    HlsRuntime.delete(item.id, true)
+                    SegmentRuntime.delete(item.id, true)
                     removed++
                 } catch (t: CancellationException) {
                     throw t
                 } catch (t: Throwable) {
-                    failures += HlsRuntime.humanHlsError(t)
+                    failures += SegmentRuntime.humanHlsError(
+                        t, isDash = isDashDownloadId(item.id)
+                    )
                 }
             }
             val ctx = appContext
@@ -1075,7 +1106,7 @@ class FluxViewModel(
                     }
                 }
             }
-            val summary = if (items.isEmpty() && finishedHls.isEmpty() &&
+            val summary = if (items.isEmpty() && finishedSegments.isEmpty() &&
                 finishedTorrents.isEmpty()
             ) {
                 emptyMessage
@@ -1187,21 +1218,35 @@ class FluxViewModel(
             val failedUrls = mutableListOf<String>()
             for (url in urls) {
                 try {
-                    // HLS na importação baixa o vídeo (melhor qualidade
-                    // que não exige áudio separado), nunca só o
-                    // manifesto; DASH falha honesto e o link fica
-                    // preservado nos falhos (próximo ciclo).
+                    // HLS/DASH na importação baixam o vídeo (melhor
+                    // qualidade), nunca só o manifesto. Falha (live,
+                    // DRM, formato) preserva o link nos falhos.
                     val ext = com.deividpapps.fluxdl.data
                         .extensionFromUrl(url)
                     if (ext == "mpd") {
-                        throw IllegalStateException(
-                            "Link DASH ainda não baixa o vídeo, só o " +
-                                "manifesto. Ele ficou preservado para " +
-                                "tentar depois."
+                        val inspect = SegmentRuntime.inspectDash(
+                            context, url, emptyMap(), ""
                         )
+                        val quality = inspect.manifest.qualities
+                            .firstOrNull()
+                            ?: throw IllegalStateException(
+                                "Neste vídeo DASH nenhuma qualidade " +
+                                    "pôde ser baixada."
+                            )
+                        SegmentRuntime.addDash(
+                            context = context,
+                            inspect = inspect,
+                            quality = quality,
+                            headers = emptyMap(),
+                            pageUrl = "",
+                            fileNameBase = com.deividpapps.fluxdl.data
+                                .hlsFileNameBase(null, url)
+                        )
+                        success++
+                        continue
                     }
                     if (ext == "m3u8") {
-                        val inspect = HlsRuntime.inspect(
+                        val inspect = SegmentRuntime.inspect(
                             context, url, emptyMap(), ""
                         )
                         val variant = inspect.variants?.firstOrNull {
@@ -1214,7 +1259,7 @@ class FluxViewModel(
                                     "ainda não junta as trilhas."
                             )
                         }
-                        HlsRuntime.add(
+                        SegmentRuntime.add(
                             context = context,
                             inspect = inspect,
                             variant = variant,
@@ -1246,10 +1291,18 @@ class FluxViewModel(
                 } catch (t: Throwable) {
                     failures += when {
                         t is com.deividpapps.fluxdl.data.HlsException ||
-                            t.message?.startsWith("Link DASH") == true ||
+                            t is com.deividpapps.fluxdl.data
+                                .DashException ||
                             t.message?.startsWith("Neste vídeo HLS") ==
-                            true -> HlsRuntime.humanHlsError(
-                                t, itemExists = false
+                            true ||
+                            t.message?.startsWith("Neste vídeo DASH") ==
+                            true -> SegmentRuntime.humanHlsError(
+                                t, itemExists = false,
+                                isDash = t is com.deividpapps.fluxdl
+                                    .data.DashException ||
+                                    t.message?.startsWith(
+                                        "Neste vídeo DASH"
+                                    ) == true
                             )
                         else -> humanizeError(t, UserAction.ADD)
                     }
@@ -1271,9 +1324,9 @@ class FluxViewModel(
         headers: Map<String, String>,
         pageUrl: String,
         cookieProvider: ((String) -> String?)? = null
-    ): Result<HlsRuntime.InspectResult> = try {
+    ): Result<SegmentRuntime.InspectResult> = try {
         Result.success(
-            HlsRuntime.inspect(context, url, headers, pageUrl, cookieProvider)
+            SegmentRuntime.inspect(context, url, headers, pageUrl, cookieProvider)
         )
     } catch (t: CancellationException) {
         throw t
@@ -1281,7 +1334,7 @@ class FluxViewModel(
         // Inspeção ainda não criou item: erro não manda excluir.
         Result.failure(
             IllegalStateException(
-                HlsRuntime.humanHlsError(t, itemExists = false)
+                SegmentRuntime.humanHlsError(t, itemExists = false)
             )
         )
     }
@@ -1289,7 +1342,7 @@ class FluxViewModel(
     /** Adiciona o download HLS na qualidade escolhida. */
     suspend fun addHlsDownload(
         context: Context,
-        inspect: HlsRuntime.InspectResult,
+        inspect: SegmentRuntime.InspectResult,
         variant: HlsVariant?,
         headers: Map<String, String>,
         pageUrl: String,
@@ -1297,7 +1350,7 @@ class FluxViewModel(
         cookieProvider: ((String) -> String?)? = null
     ): Result<String> = try {
         Result.success(
-            HlsRuntime.add(
+            SegmentRuntime.add(
                 context, inspect, variant, headers, pageUrl, fileNameBase,
                 cookieProvider
             )
@@ -1308,7 +1361,60 @@ class FluxViewModel(
         // Adição que falhou não deixou item p/ excluir.
         Result.failure(
             IllegalStateException(
-                HlsRuntime.humanHlsError(t, itemExists = false)
+                SegmentRuntime.humanHlsError(t, itemExists = false)
+            )
+        )
+    }
+
+    /** Inspeciona um manifesto DASH para a folha de qualidade. */
+    suspend fun inspectDash(
+        context: Context,
+        url: String,
+        headers: Map<String, String>,
+        pageUrl: String,
+        cookieProvider: ((String) -> String?)? = null
+    ): Result<SegmentRuntime.DashInspectResult> = try {
+        Result.success(
+            SegmentRuntime.inspectDash(
+                context, url, headers, pageUrl, cookieProvider
+            )
+        )
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        Result.failure(
+            IllegalStateException(
+                SegmentRuntime.humanHlsError(
+                    t, itemExists = false, isDash = true
+                )
+            )
+        )
+    }
+
+    /** Adiciona o download DASH na qualidade escolhida. */
+    suspend fun addDashDownload(
+        context: Context,
+        inspect: SegmentRuntime.DashInspectResult,
+        quality: DashQuality,
+        headers: Map<String, String>,
+        pageUrl: String,
+        fileNameBase: String,
+        cookieProvider: ((String) -> String?)? = null
+    ): Result<String> = try {
+        Result.success(
+            SegmentRuntime.addDash(
+                context, inspect, quality, headers, pageUrl,
+                fileNameBase, cookieProvider
+            )
+        )
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        Result.failure(
+            IllegalStateException(
+                SegmentRuntime.humanHlsError(
+                    t, itemExists = false, isDash = true
+                )
             )
         )
     }

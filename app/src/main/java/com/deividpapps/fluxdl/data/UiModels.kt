@@ -36,7 +36,13 @@ data class UiDownload(
      * clipboard/importação reconhecer o link já em download sem
      * guardar a URL com token na projeção da UI.
      */
-    val sourceDedupeHashes: List<String> = emptyList()
+    val sourceDedupeHashes: List<String> = emptyList(),
+    /**
+     * DASH em dois arquivos: nome real do áudio entregue ao lado
+     * do vídeo (p/ o diálogo de exclusão nomear os dois arquivos
+     * que sairiam). Null nos demais tipos/entregas.
+     */
+    val secondaryFileName: String? = null
 ) {
     val category: DownloadCategory get() = categoryOf(fileName)
     val percent: Float

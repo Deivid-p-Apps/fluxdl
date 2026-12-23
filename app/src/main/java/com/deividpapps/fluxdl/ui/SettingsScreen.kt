@@ -83,6 +83,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.isDashDownloadId
 import com.deividpapps.fluxdl.data.isValidProxy
 import com.deividpapps.fluxdl.data.maskProxyForDisplay
 import com.deividpapps.fluxdl.data.readableFolderName
@@ -784,14 +785,20 @@ private fun StorageSettings(
             // Destrutivo de verdade (apaga os ARQUIVOS concluídos):
             // nunca em um toque só, e nomeando quantos são.
             var showClearCompletedConfirm by rememberSaveable { mutableStateOf(false) }
-            // Conta os TRÊS tipos: o ViewModel apaga também o HLS
-            // concluído com o arquivo — a confirmação nomeia cada um.
+            // Conta cada tipo: o ViewModel apaga também HLS e DASH
+            // concluídos com os arquivos — a confirmação nomeia
+            // cada um (DASH não conta como HLS).
             val completedHttp = state.downloads.count { it.isFinished }
-            val completedHls = state.hlsDownloads.count { it.isFinished }
+            val completedDash = state.segmentDownloads.count {
+                it.isFinished && isDashDownloadId(it.id)
+            }
+            val completedSegments = state.segmentDownloads.count {
+                it.isFinished && !isDashDownloadId(it.id)
+            }
             val completedTorrents =
                 state.torrents.count { it.status == "FINISHED" }
-            val completedCount =
-                completedHttp + completedHls + completedTorrents
+            val completedCount = completedHttp + completedSegments +
+                completedDash + completedTorrents
             val emptyMsg = stringResource(R.string.clear_completed_empty)
             OutlinedButton(
                 onClick = {
@@ -819,8 +826,9 @@ private fun StorageSettings(
                                 R.string.clear_completed_message,
                                 completedCount,
                                 completedHttp,
-                                completedHls,
-                                completedTorrents
+                                completedSegments,
+                                completedTorrents,
+                                completedDash
                             )
                         )
                     },

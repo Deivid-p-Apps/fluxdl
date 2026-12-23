@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -109,6 +111,7 @@ import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.UnifiedItem
 import com.deividpapps.fluxdl.data.isPinnedKey
 import com.deividpapps.fluxdl.data.primaryActionFor
+import com.deividpapps.fluxdl.data.secondaryFileNamesForSelection
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
@@ -133,8 +136,8 @@ fun HomeScreen(
     val httpById = remember(state.downloads) {
         state.downloads.associateBy { it.id }
     }
-    val hlsById = remember(state.hlsDownloads) {
-        state.hlsDownloads.associateBy { it.id }
+    val segmentById = remember(state.segmentDownloads) {
+        state.segmentDownloads.associateBy { it.id }
     }
     val torrentById = remember(state.torrents) {
         state.torrents.associateBy { it.id }
@@ -143,7 +146,7 @@ fun HomeScreen(
     // respondeu; com item na lista, restaurar torrent é uma linha
     // discreta (nunca esconde o que já está baixando).
     if (state.loading && state.downloads.isEmpty() && state.torrents.isEmpty() &&
-        state.hlsDownloads.isEmpty()
+        state.segmentDownloads.isEmpty()
     ) {
         Column(
             Modifier.fillMaxSize().padding(32.dp),
@@ -238,9 +241,9 @@ fun HomeScreen(
                         }
                     }
                 }
-                ItemKind.HLS -> {
-                    // vm.pause/resume/retry roteiam pelo id hls-.
-                    val id = item.key.removePrefix("hls:")
+                ItemKind.HLS, ItemKind.DASH -> {
+                    // vm.pause/resume/retry roteiam pelo id hls-/dash-.
+                    val id = item.key.substringAfter(':')
                     when (primaryActionFor(item)) {
                         PrimaryAction.PAUSE -> vm.pause(id)
                         PrimaryAction.RESUME -> vm.resume(id)
@@ -574,7 +577,7 @@ fun HomeScreen(
 
         val list = state.filteredItems
         val totalItems = state.downloads.size + state.torrents.size +
-            state.hlsDownloads.size
+            state.segmentDownloads.size
         if (totalItems == 0 && !state.loading && !state.torrentLoading) {
             EmptyState(
                 icon = Icons.Filled.Download,
@@ -611,14 +614,14 @@ fun HomeScreen(
                     UnifiedRowCard(
                         modifier = Modifier.animateItem(),
                         item = item,
-                        // HLS reusa a anatomia HTTP do card (progresso
-                        // segmentado, abrir, cancelar); atualizar link
-                        // é escondido pelo tipo dentro do card.
+                        // HLS/DASH reusam a anatomia HTTP do card
+                        // (progresso segmentado, abrir, cancelar);
+                        // atualizar link é escondido pelo tipo.
                         http = when (item.kind) {
                             ItemKind.HTTP ->
                                 httpById[item.key.removePrefix("http:")]
-                            ItemKind.HLS ->
-                                hlsById[item.key.removePrefix("hls:")]
+                            ItemKind.HLS, ItemKind.DASH ->
+                                segmentById[item.key.substringAfter(':')]
                             ItemKind.TORRENT -> null
                         },
                         torrent = if (item.kind == ItemKind.TORRENT) {
@@ -665,6 +668,17 @@ fun HomeScreen(
 
     if (deleteSelection) {
         var deleteFiles by remember { mutableStateOf(false) }
+        // DASH em dois arquivos na seleção: o áudio ao lado sai
+        // junto com "excluir arquivo" — a confirmação nomeia cada
+        // um (regra: confirmação nomeando o que sai), não só a
+        // contagem de downloads.
+        val secondaryNames = remember(
+            state.unifiedItems, state.selectedIds
+        ) {
+            secondaryFileNamesForSelection(
+                state.unifiedItems, state.selectedIds
+            )
+        }
         AlertDialog(
             onDismissRequest = { deleteSelection = false },
             title = { Text(stringResource(R.string.delete_selected_title)) },
@@ -677,6 +691,27 @@ fun HomeScreen(
                             state.selectedIds.size
                         )
                     )
+                    if (secondaryNames.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Column(
+                            Modifier
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            secondaryNames.forEach { secondary ->
+                                Text(
+                                    stringResource(
+                                        R.string.delete_secondary_file_note,
+                                        secondary
+                                    ),
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     DeleteFileCheckboxRow(deleteFiles) { deleteFiles = it }
                 }
@@ -721,6 +756,20 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    // DASH em dois arquivos: o áudio ao lado também
+                    // sai com "excluir arquivo" — nomeia (idem
+                    // detalhe), nunca apaga arquivo sem dizer qual.
+                    target.secondaryFileName?.let { secondary ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            stringResource(
+                                R.string.delete_secondary_file_note,
+                                secondary
+                            ),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
@@ -739,8 +788,8 @@ fun HomeScreen(
                                             id, deleteFile, torrentDeletedMsg
                                         )
                                     }
-                            ItemKind.HLS -> vm.delete(
-                                target.key.removePrefix("hls:"), deleteFile
+                            ItemKind.HLS, ItemKind.DASH -> vm.delete(
+                                target.key.substringAfter(':'), deleteFile
                             )
                         }
                         deleteTarget.value = null
@@ -837,6 +886,7 @@ private fun UnifiedRowCard(
         when (item.kind) {
             ItemKind.TORRENT -> R.string.torrent_kind
             ItemKind.HLS -> R.string.hls_kind
+            ItemKind.DASH -> R.string.dash_kind
             ItemKind.HTTP -> R.string.download_kind
         }
     )
@@ -1080,6 +1130,10 @@ private fun UnifiedRowCard(
                 if (item.kind == ItemKind.HLS) {
                     Spacer(Modifier.width(6.dp))
                     HlsKindChip()
+                }
+                if (item.kind == ItemKind.DASH) {
+                    Spacer(Modifier.width(6.dp))
+                    DashKindChip()
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(

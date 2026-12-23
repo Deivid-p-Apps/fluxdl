@@ -221,6 +221,9 @@ fun NewDownloadSheet(
     val invalidHeaderFmt = stringResource(R.string.invalid_header)
     val isHls = extensionFromUrl(url) == "m3u8"
     val isDash = extensionFromUrl(url) == "mpd"
+    // HLS/DASH têm fluxo próprio (qualidade/segmentos): sem probe do
+    // manifesto, sem opções do motor HTTP, sem botão Adicionar comum.
+    val isSegmentStream = isHls || isDash
     // Fluxo único: magnet/infohash no campo ou .torrent aberto
     // roteia para a prévia do torrent dentro desta mesma folha.
     var torrentBytes by remember(initialUrl) { mutableStateOf<ByteArray?>(null) }
@@ -528,9 +531,11 @@ fun NewDownloadSheet(
         val trimmed = url.trim()
         // Magnet/infohash não sonda servidor HTTP: prévia é no toque.
         if (isTorrentMode) return@LaunchedEffect
-        // HLS tem fluxo próprio (qualidade/segmentos): sondar a
-        // playlist como arquivo só traria o tamanho do manifesto.
-        if (extensionFromUrl(trimmed) == "m3u8") return@LaunchedEffect
+        // HLS/DASH têm fluxo próprio (qualidade/segmentos): sondar o
+        // manifesto como arquivo só traria o tamanho dele.
+        if (extensionFromUrl(trimmed) in setOf("m3u8", "mpd")) {
+            return@LaunchedEffect
+        }
         if (trimmed.isEmpty() || trimmed == probedUrl) return@LaunchedEffect
         if (!isProbablyCompleteHttpUrl(trimmed)) return@LaunchedEffect
         if (trimmed != initialUrl.trim()) delay(600)
@@ -832,7 +837,7 @@ fun NewDownloadSheet(
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
-            if (!isHls) TextButton(
+            if (!isSegmentStream) TextButton(
                 enabled = !probing && url.isNotBlank(),
                 onClick = { scope.launch { probeNow(force = true) } },
                 modifier = Modifier.heightIn(min = 48.dp)
@@ -844,6 +849,22 @@ fun NewDownloadSheet(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.fetch_info))
+            }
+
+            if (isDash) {
+                Spacer(Modifier.height(12.dp))
+                DashQualityPicker(
+                    vm = vm,
+                    url = url.trim(),
+                    pageUrl = parseHeadersText(headersText)["Referer"]
+                        .orEmpty(),
+                    headersProvider = { parseHeadersText(headersText) },
+                    fileNameBase =
+                        com.deividpapps.fluxdl.data.hlsFileNameBase(
+                            fileName, url.trim()
+                        ),
+                    onAdded = onDismiss
+                )
             }
 
             if (isHls) {
@@ -905,8 +926,8 @@ fun NewDownloadSheet(
             }
 
             // Conexões/prioridade/agendamento são do motor HTTP e não
-            // valem para HLS; headers (avançado) valem e ficam.
-            if (!isHls) {
+            // valem para HLS/DASH; headers (avançado) valem e ficam.
+            if (!isSegmentStream) {
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             ExpandableHeader(
                 title = stringResource(R.string.options_section),
@@ -1046,7 +1067,7 @@ fun NewDownloadSheet(
                 ) {
                     Text(stringResource(R.string.cancel))
                 }
-                if (!isHls) Button(
+                if (!isSegmentStream) Button(
                     enabled = !adding && !probing,
                     onClick = {
                         val trimmed = url.trim()

@@ -14,8 +14,13 @@ import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.hlsItemKey
 import com.deividpapps.fluxdl.data.httpItemKey
 import com.deividpapps.fluxdl.data.toUnifiedHls
+import com.deividpapps.fluxdl.data.dashItemKey
+import com.deividpapps.fluxdl.data.isSegmentDownloadId
+import com.deividpapps.fluxdl.data.toUnifiedDash
 import com.deividpapps.fluxdl.data.isPinnedKey
 import com.deividpapps.fluxdl.data.primaryActionFor
+import com.deividpapps.fluxdl.data.secondaryFileNamesForSelection
+import com.deividpapps.fluxdl.data.segmentNotificationKind
 import com.deividpapps.fluxdl.data.torrentItemKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -281,5 +286,116 @@ class UnifiedDownloadsTest {
         assertEquals(DownloadCategory.VIDEO, item.category)
         assertTrue(item.isActive)
         assertFalse(item.searchText.contains("token"))
+    }
+
+    @Test
+    fun dashIsFourthKindInUnifiedList() {
+        val dash = UnifiedItem(
+            key = dashItemKey("dash-abc"), kind = ItemKind.DASH,
+            name = "video.mp4", status = "DOWNLOADING",
+            totalBytes = 3000, doneBytes = 1000, downloadBps = 500,
+            uploadBps = 0, etaSeconds = 4, createdAtMs = 80,
+            category = DownloadCategory.VIDEO,
+            searchText = "video.mp4 https://cdn.example.com",
+            error = null
+        )
+        val all = mixed + dash
+        fun keys(filter: DownloadFilter) = applyUnifiedFilters(
+            all, filter, null, "", SortMode.RECENT
+        ).map { it.key }.toSet()
+        assertTrue("dash:dash-abc" in keys(DownloadFilter.ALL))
+        assertTrue("dash:dash-abc" in keys(DownloadFilter.DOWNLOADING))
+        assertFalse("dash:dash-abc" in keys(DownloadFilter.TORRENT))
+        assertEquals(PrimaryAction.PAUSE, primaryActionFor(dash))
+        assertEquals(
+            PrimaryAction.OPEN,
+            primaryActionFor(dash.copy(status = "COMPLETED"))
+        )
+        val plan = batchPlan(
+            listOf(
+                dash,
+                dash.copy(key = "dash:dash-def", status = "PAUSED")
+            ),
+            setOf("dash:dash-abc", "dash:dash-def")
+        )
+        assertEquals(listOf("dash:dash-abc"), plan.pauseKeys)
+        assertEquals(listOf("dash:dash-def"), plan.resumeKeys)
+        assertEquals(2, plan.deleteKeys.size)
+        assertTrue(isSegmentDownloadId("dash-abc"))
+        assertTrue(isSegmentDownloadId("hls-abc"))
+        assertFalse(isSegmentDownloadId("http-abc"))
+    }
+
+    @Test
+    fun dashProjectionKeepsIdentity() {
+        val download = UiDownload(
+            id = "dash-abc", url = "https://cdn.example.com",
+            fileName = "video.mp4", status = "DOWNLOADING",
+            totalBytes = 3000, downloadedBytes = 1000, speedBps = 500,
+            etaSeconds = 4, supportsRanges = true, etag = null,
+            lastModified = null, connections = 1, connectionsActive = 1,
+            priority = 0, perItemSpeedBps = 0, error = null,
+            message = "Vídeo DASH em partes: segmento 3 de 9",
+            outputUri = null, outputPath = null, expectedSha256 = null,
+            actualSha256 = null, headersJson = "{}", createdAtMs = 80,
+            scheduledAtMs = 0, segmentsTotal = 9, segmentsDone = 3,
+            logText = "", secondaryFileName = "video-audio.m4a"
+        )
+        val item = download.toUnifiedDash()
+        assertEquals("dash:dash-abc", item.key)
+        assertEquals(ItemKind.DASH, item.kind)
+        assertTrue(item.isActive)
+        // O áudio ao lado viaja p/ a confirmação de exclusão da
+        // Home (individual e lote) nomear o que sai.
+        assertEquals("video-audio.m4a", item.secondaryFileName)
+    }
+
+    @Test
+    fun secondaryNamesForBatchDeleteAndNotificationKind() {
+        val dashA = UnifiedItem(
+            key = dashItemKey("dash-a"), kind = ItemKind.DASH,
+            name = "a.mp4", status = "COMPLETED", totalBytes = 10,
+            doneBytes = 10, downloadBps = 0, uploadBps = 0,
+            etaSeconds = -1, createdAtMs = 1,
+            category = DownloadCategory.VIDEO, searchText = "a.mp4",
+            error = null, secondaryFileName = "a-audio.m4a"
+        )
+        val dashB = dashA.copy(
+            key = dashItemKey("dash-b"), name = "b.mp4",
+            secondaryFileName = "b-audio.m4a"
+        )
+        val dashMuxed = dashA.copy(
+            key = dashItemKey("dash-c"), name = "c.mp4",
+            secondaryFileName = null
+        )
+        val items = listOf(dashA, dashB, dashMuxed) + mixed
+        // Só os selecionados com secundário, na ordem da lista.
+        assertEquals(
+            listOf("a-audio.m4a", "b-audio.m4a"),
+            secondaryFileNamesForSelection(
+                items,
+                setOf(dashA.key, dashB.key, dashMuxed.key, "http:1")
+            )
+        )
+        assertEquals(
+            emptyList<String>(),
+            secondaryFileNamesForSelection(items, setOf("http:1"))
+        )
+        // Título da notificação: misto não é o tipo do primeiro.
+        assertEquals(
+            "MIXED",
+            segmentNotificationKind(listOf("hls-1", "dash-2"))
+        )
+        assertEquals(
+            "MIXED",
+            segmentNotificationKind(listOf("dash-2", "hls-1"))
+        )
+        assertEquals(
+            "DASH", segmentNotificationKind(listOf("dash-1", "dash-2"))
+        )
+        assertEquals(
+            "HLS", segmentNotificationKind(listOf("hls-1"))
+        )
+        assertEquals(null, segmentNotificationKind(emptyList()))
     }
 }

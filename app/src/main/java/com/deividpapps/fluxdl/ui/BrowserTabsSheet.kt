@@ -388,10 +388,9 @@ private fun TabCard(
 
 /**
  * Folha de vídeos detectados (estilo 1DM): prévia tocável com VideoView
- * (headers/cookies/referer), baixar só por ação do usuário. HLS abre a
- * escolha de qualidade e baixa os segmentos de verdade
- * ([HlsQualityPicker]); DASH ainda é só o manifesto, declarado na
- * folha (próximo ciclo).
+ * (headers/cookies/referer), baixar só por ação do usuário. HLS e
+ * DASH abrem a escolha de qualidade e baixam os segmentos de
+ * verdade ([HlsQualityPicker]/[DashQualityPicker]).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -402,10 +401,10 @@ internal fun VideosSheet(
     onDismiss: () -> Unit,
     onClear: () -> Unit,
     onDownload: (DetectedVideo) -> Unit,
-    onHlsAdded: () -> Unit
+    onSegmentAdded: () -> Unit
 ) {
     var preview by remember { mutableStateOf<DetectedVideo?>(null) }
-    var expandedHlsUrl by remember { mutableStateOf<String?>(null) }
+    var expandedStreamUrl by remember { mutableStateOf<String?>(null) }
     val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -500,31 +499,51 @@ internal fun VideosSheet(
                         isPreviewing = preview?.url == video.url,
                         onPreview = { preview = video },
                         onDownload = { onDownload(video) },
-                        hlsExpanded = expandedHlsUrl == video.url,
-                        onToggleHls = {
-                            expandedHlsUrl =
-                                if (expandedHlsUrl == video.url) {
+                        streamExpanded = expandedStreamUrl == video.url,
+                        onToggleStream = {
+                            expandedStreamUrl =
+                                if (expandedStreamUrl == video.url) {
                                     null
                                 } else {
                                     video.url
                                 }
                         },
-                        hlsPicker = {
+                        streamPicker = {
                             // Headers recapturados no toque (cookie
                             // fresco), não os da composição da linha.
-                            HlsQualityPicker(
-                                vm = vm,
-                                url = video.url,
-                                pageUrl = video.pageUrl,
-                                headersProvider = { headersFor(video) },
-                                fileNameBase =
-                                    com.deividpapps.fluxdl.data
-                                        .hlsFileNameBase(
-                                            video.title, video.url
-                                        ),
-                                durationSeconds = video.durationSeconds,
-                                onAdded = onHlsAdded
-                            )
+                            if (video.kind == DetectedMediaKind.DASH) {
+                                DashQualityPicker(
+                                    vm = vm,
+                                    url = video.url,
+                                    pageUrl = video.pageUrl,
+                                    headersProvider = {
+                                        headersFor(video)
+                                    },
+                                    fileNameBase =
+                                        com.deividpapps.fluxdl.data
+                                            .hlsFileNameBase(
+                                                video.title, video.url
+                                            ),
+                                    onAdded = onSegmentAdded
+                                )
+                            } else {
+                                HlsQualityPicker(
+                                    vm = vm,
+                                    url = video.url,
+                                    pageUrl = video.pageUrl,
+                                    headersProvider = {
+                                        headersFor(video)
+                                    },
+                                    fileNameBase =
+                                        com.deividpapps.fluxdl.data
+                                            .hlsFileNameBase(
+                                                video.title, video.url
+                                            ),
+                                    durationSeconds =
+                                        video.durationSeconds,
+                                    onAdded = onSegmentAdded
+                                )
+                            }
                         }
                     )
                 }
@@ -540,9 +559,9 @@ private fun VideoRow(
     isPreviewing: Boolean,
     onPreview: () -> Unit,
     onDownload: () -> Unit,
-    hlsExpanded: Boolean = false,
-    onToggleHls: () -> Unit = {},
-    hlsPicker: @Composable () -> Unit = {}
+    streamExpanded: Boolean = false,
+    onToggleStream: () -> Unit = {},
+    streamPicker: @Composable () -> Unit = {}
 ) {
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(
@@ -624,8 +643,10 @@ private fun VideoRow(
             )
             Button(
                 onClick = {
-                    if (video.kind == DetectedMediaKind.HLS) {
-                        onToggleHls()
+                    if (video.kind == DetectedMediaKind.HLS ||
+                        video.kind == DetectedMediaKind.DASH
+                    ) {
+                        onToggleStream()
                     } else {
                         onDownload()
                     }
@@ -654,9 +675,9 @@ private fun VideoRow(
                 )
             }
         }
-        if (video.kind == DetectedMediaKind.HLS && hlsExpanded) {
+        if (video.kind != DetectedMediaKind.VIDEO && streamExpanded) {
             Spacer(Modifier.height(8.dp))
-            hlsPicker()
+            streamPicker()
         }
     }
 }

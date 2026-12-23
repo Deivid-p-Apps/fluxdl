@@ -116,7 +116,7 @@ No torrent, o IP do aparelho fica visível para peers, trackers e
 DHT; a tela avisa isso sempre e a prévia só busca metadados após
 toque explícito.
 
-## Vídeo HLS
+## Vídeo HLS e DASH
 
 Vídeo transmitido em partes (HLS/.m3u8) baixa de verdade: na folha de
 vídeos do navegador (ou colando o link), escolha a qualidade
@@ -147,5 +147,44 @@ limite de velocidade/agendamento do motor HTTP; com proxy ligado nas
 Configurações o HLS recusa/pausa em vez de vazar fora do proxy
 (ressalva: ligar o proxy no meio pausa antes do próximo pedaço, mas
 o pedido já em voo naquele instante pode terminar fora do proxy).
-DASH (.mpd) ainda baixa só o manifesto (na importação em lote falha com
-explicação e o link fica preservado) — vídeo DASH é o próximo ciclo.
+Vídeo DASH (.mpd) também baixa de verdade, no mesmo motor de
+segmentos do HLS: na folha de vídeos do navegador, colando o link,
+pelo clipboard ou na importação (melhor qualidade), escolha a
+qualidade (resolução/bitrate/codecs) e o FluxDL baixa init+segmentos
+fMP4 de vídeo e áudio (SegmentTemplate com $Number$/$Time$/
+$RepresentationID$/$Bandwidth$, SegmentTimeline, SegmentList,
+SegmentBase/arquivo único, BaseURL em cascata) e junta vídeo+áudio
+num MP4 único via MediaMuxer do Android quando os codecs são os
+típicos (H.264/H.265 + AAC). É item da lista única (chip DASH), com
+a mesma política de segurança do HLS (redirect https→http
+recusado no manifesto e nos pedaços, anti-SSRF, cookie só por
+origem, token fora de UI/log), progresso
+por segmentos/bytes, pausar/retomar/cancelar/excluir,
+background/notificação e retomada após morte do processo.
+
+Limites declarados do DASH: o mux via MediaMuxer **não foi provado
+em aparelho neste ciclo** — se ele falhar no aparelho, ou se os
+codecs em MP4 não forem juntáveis pelo Android (VP9/AV1/Opus/AC-3
+em `video/mp4`/`audio/mp4`), a entrega é em **dois arquivos
+declarados no item** (vídeo `.mp4` + áudio `-audio.m4a` ao lado),
+nunca vídeo mudo sem aviso; só vídeo entrega o MP4 fragmentado e
+só áudio entrega `.m4a`. Trilha **WebM é recusada** com explicação
+(não vira dois arquivos). Transmissão ao vivo (type=dynamic), DRM
+(ContentProtection em vídeo/áudio; só em legenda não derruba o
+vídeo), manifesto com vários Periods, SegmentTemplate/SegmentList
+sem `initialization` e pedaço/arquivo único (SegmentBase) acima de
+**1 GiB** são recusados com explicação; legendas não são baixadas;
+de vários idiomas de áudio baixa o principal (Role main, senão o
+primeiro), declarado na folha de qualidade e no rótulo; BaseURL ou
+segmento `http` a partir de manifesto `https` é recusado, e
+redirect https→http de manifesto/pedaço também é recusado (sem
+downgrade de conteúdo; vale p/ HLS pelo mesmo motor); tetos de
+manifesto/segmentos (por trilha e **global, somando todas as
+qualidades** — o áudio principal é reservado antes do vídeo, então
+manifesto com qualidades demais oferece as maiores que cabem no
+teto **com áudio**, e a folha avisa quantas menores foram
+cortadas)/duração (declarada e calculada) recusam com explicação,
+nunca truncam em silêncio; a montagem pré-checa espaço livre
+(pico de ~2× os pedaços em qualquer entrega, contando a cópia p/
+o destino no mesmo volume; espaço livre desconhecido/0 não pula
+a checagem) e apaga temporários ao consumir.

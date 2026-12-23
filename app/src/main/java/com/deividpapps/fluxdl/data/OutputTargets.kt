@@ -18,7 +18,35 @@ import java.io.File
  */
 class OutputTargets(private val context: Context) {
 
-    data class Created(val uri: String?, val path: String?, val fd: Int)
+    /**
+     * [displayName] é o nome REAL no destino, já com o sufixo de
+     * colisão ("video (1).mp4") quando houve: quem entrega em
+     * dois arquivos nomeia este na nota/diálogo, nunca o nome
+     * pretendido antes da colisão.
+     */
+    data class Created(
+        val uri: String?,
+        val path: String?,
+        val fd: Int,
+        val displayName: String? = null
+    )
+
+    /** Nome real de um documento recém-criado (colisão inclusa). */
+    private fun queryDisplayName(uri: Uri): String? = try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(0)?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     private fun mimeFor(fileName: String): String {
         val ext = fileName.substringAfterLast('.', "").lowercase()
@@ -88,7 +116,12 @@ class OutputTargets(private val context: Context) {
                         createdUri = docUri
                         val fd = context.contentResolver.openFileDescriptor(docUri, "rw")
                             ?.detachFd() ?: -1
-                        if (fd >= 0) return Created(docUri.toString(), null, fd)
+                        if (fd >= 0) {
+                            return Created(
+                                docUri.toString(), null, fd,
+                                queryDisplayName(docUri) ?: candidate
+                            )
+                        }
                         deleteUriQuietly(docUri)
                         createdUri = null
                         break
@@ -130,7 +163,12 @@ class OutputTargets(private val context: Context) {
                 if (pendingUri != null) {
                     val fd = context.contentResolver.openFileDescriptor(pendingUri, "rw")
                         ?.detachFd() ?: -1
-                    if (fd >= 0) return Created(pendingUri.toString(), null, fd)
+                    if (fd >= 0) {
+                        return Created(
+                            pendingUri.toString(), null, fd,
+                            queryDisplayName(pendingUri) ?: fileName
+                        )
+                    }
                     deleteUriQuietly(pendingUri)
                 }
             } catch (_: Exception) {
@@ -141,7 +179,7 @@ class OutputTargets(private val context: Context) {
 
         // 3) Arquivo comum (nome já reservado por uniqueFile).
         val file = uniqueFile(appDir(), sanitizeFileName(fileName))
-        return Created(null, file.absolutePath, -1)
+        return Created(null, file.absolutePath, -1, file.name)
     }
 
     /** Reabre o fd de um download existente (retomada). -1 = caminho comum. */

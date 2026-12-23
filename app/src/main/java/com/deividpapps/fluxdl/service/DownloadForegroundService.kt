@@ -53,9 +53,10 @@ class DownloadForegroundService : Service() {
             this, DownloadRuntime.snapshots.value,
             DownloadRuntime.settingsStore?.current?.notifications ?: true,
             TorrentRuntime.notificationSummary(),
-            HlsRuntime.notificationSummary(),
-            HlsRuntime.notificationActionId(),
-            HlsRuntime.notificationQueuedCount()
+            SegmentRuntime.notificationSummary(),
+            SegmentRuntime.notificationActionId(),
+            SegmentRuntime.notificationQueuedCount(),
+            SegmentRuntime.notificationKind()
         )
         if (!startForegroundCompat(initial)) {
             Log.w(TAG, "startForeground falhou nas duas tentativas; parando serviço")
@@ -69,7 +70,7 @@ class DownloadForegroundService : Service() {
                 combine(
                     DownloadRuntime.snapshots,
                     TorrentRuntime.snapshots,
-                    HlsRuntime.downloads
+                    SegmentRuntime.downloads
                 ) { http, torrents, hls -> Triple(http, torrents, hls) }
                     .distinctUntilChangedBy { (list, torrents, hls) ->
                         // Status + percentual: progresso atualiza a
@@ -105,9 +106,10 @@ class DownloadForegroundService : Service() {
                                 DownloadRuntime.settingsStore?.current
                                     ?.notifications ?: true,
                                 TorrentRuntime.notificationSummary(torrents),
-                                HlsRuntime.notificationSummary(),
-                                HlsRuntime.notificationActionId(),
-                                HlsRuntime.notificationQueuedCount()
+                                SegmentRuntime.notificationSummary(),
+                                SegmentRuntime.notificationActionId(),
+                                SegmentRuntime.notificationQueuedCount(),
+                                SegmentRuntime.notificationKind()
                             )
                         }
                     }

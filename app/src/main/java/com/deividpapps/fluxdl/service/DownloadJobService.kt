@@ -85,7 +85,7 @@ class DownloadJobService : JobService() {
         run.scope = jobScope
         jobScope.launch {
             try {
-                HlsRuntime.startIfPersisted(applicationContext).join()
+                SegmentRuntime.startIfPersisted(applicationContext).join()
                 val engine = DownloadRuntime.init(applicationContext)
                 if (engine == null) {
                     // Motor não subiu: pedir reagendamento com backoff em vez
@@ -97,7 +97,7 @@ class DownloadJobService : JobService() {
                     val list = DownloadRuntime.snapshots.value
                     if (list.none { isPendingStatus(it.status) } &&
                             !TorrentRuntime.hasActive.value &&
-                            !HlsRuntime.hasActive.value) {
+                            !SegmentRuntime.hasActive.value) {
                         finish(run, wantsReschedule = false)
                         return@launch
                     }
@@ -173,7 +173,7 @@ class DownloadJobService : JobService() {
                 "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
                     "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
             } + "#" + (TorrentRuntime.notificationSummary() ?: "") +
-                "#" + (HlsRuntime.notificationSummary() ?: "")
+                "#" + (SegmentRuntime.notificationSummary() ?: "")
         }
         if (signature == run.lastNotificationSignature) return true
         val notification = try {
@@ -181,9 +181,10 @@ class DownloadJobService : JobService() {
                 this, list,
                 showProgress,
                 TorrentRuntime.notificationSummary(),
-                HlsRuntime.notificationSummary(),
-                HlsRuntime.notificationActionId(),
-                HlsRuntime.notificationQueuedCount()
+                SegmentRuntime.notificationSummary(),
+                SegmentRuntime.notificationActionId(),
+                SegmentRuntime.notificationQueuedCount(),
+                SegmentRuntime.notificationKind()
             )
         } catch (e: Exception) {
             Log.w(TAG, "build da notificação falhou; usando mínima", e)

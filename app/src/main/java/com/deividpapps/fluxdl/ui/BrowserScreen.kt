@@ -196,7 +196,6 @@ import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.sanitizeHttpAuthRealm
 import com.deividpapps.fluxdl.data.shouldExcludeSniffCandidate
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
-import com.deividpapps.fluxdl.data.rawSchemeFromUrl
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 
@@ -247,7 +246,7 @@ fun BrowserScreen(
     val addressFieldLabel = stringResource(R.string.browser_address_label)
     val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
     val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
-    val hlsAddedMsg = stringResource(R.string.hls_added)
+    val segmentAddedMsg = stringResource(R.string.hls_added)
     val dataClearedMsg = stringResource(R.string.settings_history_cleared)
     val permissionDeniedFmt =
         stringResource(R.string.browser_permission_denied)
@@ -3467,9 +3466,9 @@ fun BrowserScreen(
                     showMessage(pendingLimitMsg)
                 }
             },
-            onHlsAdded = {
+            onSegmentAdded = {
                 showVideos = false
-                showMessage(hlsAddedMsg)
+                showMessage(segmentAddedMsg)
             }
         )
     }

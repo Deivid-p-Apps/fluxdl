@@ -36,7 +36,7 @@ class BootReceiver : BroadcastReceiver() {
                 DownloadRuntime.resumeIncomplete(appContext, includePaused = true)
                 DownloadRuntime.ensureBackground(appContext, force = true)
                 TorrentRuntime.startIfPersisted(appContext).join()
-                HlsRuntime.startIfPersisted(appContext).join()
+                SegmentRuntime.startIfPersisted(appContext).join()
             } catch (e: Exception) {
                 Log.w(TAG, "retomada no boot falhou", e)
             } finally {
@@ -62,14 +62,17 @@ class NotificationActionReceiver : BroadcastReceiver() {
             try {
                 DownloadRuntime.init(appContext)
                 val repo = DownloadRuntime.repository(appContext)
-                val isHls = com.deividpapps.fluxdl.data.isHlsDownloadId(id)
-                if (isHls) HlsRuntime.startIfPersisted(appContext).join()
+                val isSegment =
+                    com.deividpapps.fluxdl.data.isSegmentDownloadId(id)
+                if (isSegment) {
+                    SegmentRuntime.startIfPersisted(appContext).join()
+                }
                 val result = when {
-                    isHls && action == ACTION_PAUSE ->
-                        runCatching { HlsRuntime.pause(id) }
-                    isHls && action == ACTION_RESUME ->
-                        runCatching { HlsRuntime.resume(id) }
-                    isHls -> runCatching { HlsRuntime.cancel(id) }
+                    isSegment && action == ACTION_PAUSE ->
+                        runCatching { SegmentRuntime.pause(id) }
+                    isSegment && action == ACTION_RESUME ->
+                        runCatching { SegmentRuntime.resume(id) }
+                    isSegment -> runCatching { SegmentRuntime.cancel(id) }
                     action == ACTION_PAUSE -> runCatching { repo.pause(id) }
                     action == ACTION_RESUME -> runCatching { repo.resume(id) }
                     else -> runCatching { repo.cancel(id) }

@@ -14,6 +14,23 @@ import com.deividpapps.fluxdl.data.HlsMediaPlaylist
 import com.deividpapps.fluxdl.data.HlsParsedPlaylist
 import com.deividpapps.fluxdl.data.HlsSegment
 import com.deividpapps.fluxdl.data.HlsVariant
+import com.deividpapps.fluxdl.data.DashDelivery
+import com.deividpapps.fluxdl.data.DashErrorKind
+import com.deividpapps.fluxdl.data.DashException
+import com.deividpapps.fluxdl.data.DashManifest
+import com.deividpapps.fluxdl.data.DashQuality
+import com.deividpapps.fluxdl.data.DashTrack
+import com.deividpapps.fluxdl.data.DashTrackKind
+import com.deividpapps.fluxdl.data.DashDiskCheck
+import com.deividpapps.fluxdl.data.dashAssemblyNeededFreeBytes
+import com.deividpapps.fluxdl.data.dashDeliveryFor
+import com.deividpapps.fluxdl.data.dashDiskCheck
+import com.deividpapps.fluxdl.data.dashQualityLabel
+import com.deividpapps.fluxdl.data.segmentNotificationKind
+import com.deividpapps.fluxdl.data.segmentRedirectDowngrade
+import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.hlsKnownBytes
+import com.deividpapps.fluxdl.data.parseDashManifest
 import com.deividpapps.fluxdl.data.AndroidCookieProvider
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.UiDownload
@@ -92,7 +109,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Motor HLS em Kotlin, frente separada como o torrent: o motor Rust
+ * Motor de segmentos (HLS e DASH) em Kotlin, frente separada como o torrent: o motor Rust
  * HTTP e o torrent não são tocados (nenhuma mudança de UniFFI), e o
  * HLS reusa a política de destino/headers do navegador
  * ([hlsHeadersForTarget]), o background compartilhado
@@ -119,26 +136,41 @@ import kotlinx.coroutines.withContext
  * até 2 vídeos ao mesmo tempo), sem limite de velocidade do motor
  * HTTP, proxy das Configurações não é aplicado (com proxy ligado o
  * HLS recusa em vez de vazar direto), legendas separadas não são
- * baixadas, DASH é o próximo ciclo.
+ * baixadas.
+ *
+ * DASH (.mpd) usa ESTE mesmo motor de segmentos: as trilhas de
+ * vídeo/áudio viram a mesma lista de pedaços (init+segmentos fMP4),
+ * com a mesma política de destino/headers/cookie/retomada. Na
+ * montagem, vídeo+áudio são juntados num MP4 via MediaMuxer
+ * ([DashMuxer], não provado em aparelho neste ciclo); se o mux não
+ * for possível (codec fora do suportado ou falha no aparelho), a
+ * entrega é em dois arquivos declarados no item — nunca vídeo mudo
+ * fingindo estar completo. Só vídeo ou só áudio entrega esse
+ * arquivo (MP4 fragmentado/M4A). Live, DRM e multi-Period são
+ * recusados pelo parser com explicação.
  */
-object HlsRuntime {
+object SegmentRuntime {
 
     private const val TAG = "FluxDL"
-    private const val MAX_CONCURRENT_HLS = 2
+    private const val MAX_CONCURRENT_SEGMENTS = 2
     private const val MAX_REDIRECTS = 5
     private const val SEGMENT_ATTEMPTS = 5
     private const val PLAYLIST_MAX_BYTES = 4_000_000
     private const val KEY_MAX_BYTES = 4_096
 
-    // Teto por pedaço (segmento/init) sem tamanho declarado: playlist
-    // hostil não enche o disco com um "segmento" infinito. Byte-range
-    // já tem tamanho exato conferido; 1 GiB é folga larga p/ segmento
-    // real (segundos de vídeo) e p/ init fMP4.
+    // Teto por pedaço (segmento/init/arquivo único DASH): playlist
+    // ou manifesto hostil não enche o disco com um "segmento"
+    // infinito. Byte-range já tem tamanho exato conferido; 1 GiB é
+    // folga larga p/ segmento real (segundos de vídeo) e p/ init
+    // fMP4. Limite DECLARADO (README + erro humano): SegmentBase/
+    // arquivo único acima de 1 GiB é recusado com explicação, não
+    // morre em retry genérico — quem tem arquivo único maior usa
+    // o download comum do link direto.
     private const val MAX_PIECE_BYTES = 1_073_741_824L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
-    private val jobs = linkedMapOf<String, HlsJob>()
+    private val jobs = linkedMapOf<String, SegmentJob>()
 
     /**
      * Exclusões pedidas antes da carga persistida terminar: o job
@@ -168,7 +200,7 @@ object HlsRuntime {
 
     private val _hasActive = MutableStateFlow(false)
 
-    /** HLS pendente: FGS/job de background não podem encerrar. */
+    /** Vídeo em partes pendente: FGS/job de background não podem encerrar. */
     val hasActive: StateFlow<Boolean> = _hasActive.asStateFlow()
 
     /** Resultado da inspeção da playlist para a folha de qualidade. */
@@ -192,6 +224,16 @@ object HlsRuntime {
         val cookieDroppedInInspect: Boolean
     )
 
+    /** Resultado da inspeção do manifesto DASH p/ folha de qualidade. */
+    data class DashInspectResult(
+        val sourceUrl: String,
+        val finalUrl: String,
+        val manifest: DashManifest,
+        /** Headers que de fato funcionaram (idem [InspectResult]). */
+        val effectiveHeaders: Map<String, String>,
+        val cookieDroppedInInspect: Boolean
+    )
+
     private class HttpStatusException(
         val code: Int,
         /** 401/403 invalidou cookie de origem cacheado: 1 retry. */
@@ -199,6 +241,15 @@ object HlsRuntime {
     ) : IOException("http $code")
 
     private class BlockedTargetException : IOException("destino bloqueado")
+
+    /**
+     * Redirect https->http recusado (manifesto, init, chave ou
+     * pedaço, HLS e DASH): seguir desceria o conteúdo p/ texto
+     * claro — só cortar o cookie não basta p/ "sem downgrade".
+     * Não retentável: repetir bate no mesmo salto.
+     */
+    private class DowngradeRedirectException :
+        IOException("redirect com downgrade")
 
     /** DNS falhou agora (transitório): retry, sem cachear como privado. */
     private class DnsResolutionException : IOException("dns")
@@ -359,7 +410,7 @@ object HlsRuntime {
         }
 
         val id = "hls-" + UUID.randomUUID().toString()
-        val job = HlsJob(
+        val job = SegmentJob(
             id = id,
             dir = File(hlsRoot(app), id.removePrefix("hls-")),
             sourceUrl = inspect.sourceUrl,
@@ -392,21 +443,148 @@ object HlsRuntime {
         id
     }
 
-    private val proxyPausedMessage =
+    /**
+     * Busca e parseia o manifesto DASH para a UI oferecer qualidade.
+     * Mesma política da inspeção HLS (proxy recusa, SSRF barra,
+     * cookie recusado descartado e retentado uma vez).
+     */
+    suspend fun inspectDash(
+        context: Context,
+        url: String,
+        headers: Map<String, String>,
+        pageUrl: String,
+        cookieProvider: ((String) -> String?)? = null
+    ): DashInspectResult = withContext(Dispatchers.IO) {
+        rememberContext(context)
+        refuseIfProxyConfigured("DASH")
+        if (!hlsSourceAllowed(url, pageUrl)) {
+            throw BlockedTargetException()
+        }
+        val result = fetchBytesWithCookieRetry(
+            url = url,
+            anchorUrl = url,
+            pageUrl = pageUrl,
+            headers = headers,
+            cookieProvider = cookieProviderOrDefault(cookieProvider)
+        )
+        val cookieDropped = hlsInspectDroppedCookie(
+            headers, result.headers
+        )
+        DashInspectResult(
+            sourceUrl = url,
+            finalUrl = result.fetched.finalUrl,
+            manifest = parseDashManifest(
+                String(result.fetched.bytes, Charsets.UTF_8),
+                result.fetched.finalUrl
+            ),
+            effectiveHeaders = result.headers,
+            cookieDroppedInInspect = cookieDropped
+        )
+    }
+
+    /**
+     * Cria o download DASH na qualidade escolhida: vídeo e áudio
+     * viram uma lista só de pedaços (vídeo primeiro, áudio depois;
+     * [SegmentJob.dashVideoSegmentCount] marca a fronteira p/ a
+     * montagem separar as trilhas). Devolve o id "dash-...".
+     */
+    suspend fun addDash(
+        context: Context,
+        inspect: DashInspectResult,
+        quality: DashQuality,
+        headers: Map<String, String>,
+        pageUrl: String,
+        fileNameBase: String,
+        cookieProvider: ((String) -> String?)? = null
+    ): String = withContext(Dispatchers.IO) {
+        val app = rememberContext(context)
+        val settings = DownloadRuntime.settingsStore?.current
+        refuseIfProxyConfigured("DASH")
+        val effectiveHeaders = hlsHeadersForAdd(
+            inspectEffectiveHeaders = inspect.effectiveHeaders,
+            freshHeaders = headers,
+            cookieDroppedInInspect = inspect.cookieDroppedInInspect
+        )
+        val inits = mutableListOf<HlsInitSegment>()
+        val segments = mutableListOf<HlsSegment>()
+        fun appendTrack(track: DashTrack?) {
+            if (track == null) return
+            val initIndex = track.init?.let { init ->
+                inits += init
+                inits.lastIndex
+            } ?: -1
+            for (segment in track.segments) {
+                segments += HlsSegment(
+                    url = segment.url,
+                    durationSeconds = segment.durationSeconds,
+                    mediaSequence = segments.size.toLong(),
+                    byteRange = segment.byteRange,
+                    keyIndex = -1,
+                    ivHex = null,
+                    initIndex = initIndex
+                )
+            }
+        }
+        appendTrack(quality.video)
+        val videoSegmentCount = segments.size
+        appendTrack(quality.audio)
+        if (segments.isEmpty()) {
+            throw DashException(
+                DashErrorKind.INVALID,
+                "Escolha uma qualidade para baixar o vídeo DASH."
+            )
+        }
+        val id = "dash-" + UUID.randomUUID().toString()
+        val job = SegmentJob(
+            id = id,
+            dir = File(dashRoot(app), id.removePrefix("dash-")),
+            sourceUrl = inspect.sourceUrl,
+            mediaUrl = inspect.finalUrl,
+            pageUrl = pageUrl,
+            headers = effectiveHeaders,
+            fileNameBase = fileNameBase,
+            variantLabel = dashQualityLabel(quality),
+            bandwidthBps = quality.bandwidthBps,
+            container = HlsContainer.MP4_FRAGMENTED,
+            segments = segments,
+            keys = emptyList(),
+            inits = inits,
+            totalDurationSeconds = inspect.manifest.durationSeconds,
+            knownBytes = hlsKnownBytes(inits, segments),
+            safTreeUri = settings?.safTreeUri.orEmpty(),
+            createdAtMs = System.currentTimeMillis(),
+            status = "QUEUED",
+            kind = "DASH",
+            dashVideoSegmentCount = videoSegmentCount,
+            fileExtension = if (quality.video != null) "mp4" else "m4a",
+            dashVideoCodecs = quality.video?.codecs,
+            dashAudioCodecs = quality.audio?.codecs
+        )
+        job.cookieProvider = cookieProviderOrDefault(cookieProvider)
+        job.dir.mkdirs()
+        persist(job)
+        synchronized(lock) { jobs[id] = job }
+        publish()
+        startWorker(app, job)
+        DownloadRuntime.ensureBackground(app, force = true)
+        id
+    }
+
+    private fun proxyPausedMessage(kind: String): String =
         "Pausado porque o proxy foi ligado nas Configurações e o " +
-            "vídeo HLS ainda não baixa pelo proxy, para não vazar " +
+            "vídeo $kind ainda não baixa pelo proxy, para não vazar " +
             "fora dele. Desligue o proxy e retome."
 
     private fun proxyConfigured(): Boolean =
         !DownloadRuntime.settingsStore?.current?.proxy.isNullOrBlank()
 
-    private fun refuseIfProxyConfigured() {
+    private fun refuseIfProxyConfigured(kind: String = "HLS") {
         if (proxyConfigured()) {
             throw HlsException(
                 com.deividpapps.fluxdl.data.HlsErrorKind.INVALID,
-                "Com proxy ligado nas Configurações o vídeo HLS ainda " +
-                    "não baixa, para não vazar fora do proxy. Desligue " +
-                    "o proxy ou baixe um arquivo direto."
+                "Com proxy ligado nas Configurações o vídeo $kind " +
+                    "ainda não baixa, para não vazar fora do proxy. " +
+                    "Desligue o proxy ou baixe um arquivo direto."
             )
         }
     }
@@ -441,7 +619,7 @@ object HlsRuntime {
      * e cookies em memória somem (o estado persistido já é limpo pelo
      * scrub). Segmentos ficam até a exclusão do item.
      */
-    private fun cleanupJobSecrets(job: HlsJob) {
+    private fun cleanupJobSecrets(job: SegmentJob) {
         // Caches são tocados pelo worker e pela UI (pausar/cancelar):
         // toda operação composta roda sob o monitor do próprio mapa.
         synchronized(job.cookieCache) { job.cookieCache.clear() }
@@ -454,7 +632,7 @@ object HlsRuntime {
     }
 
     /** Aplica CANCELLED (lock do job já segurado pelo chamador). */
-    private fun applyCancelledLocked(job: HlsJob) {
+    private fun applyCancelledLocked(job: SegmentJob) {
         job.status = "CANCELLED"
         job.cancelRequested = false
         job.pauseRequested = false
@@ -509,7 +687,7 @@ object HlsRuntime {
                 job.segmentsDone < job.segments.size
             ) {
                 job.status = "PAUSED"
-                job.error = proxyPausedMessage
+                job.error = proxyPausedMessage(job.kind)
                 persist(job)
                 publish()
                 return
@@ -567,7 +745,7 @@ object HlsRuntime {
                         .onFailure {
                             Log.w(
                                 TAG,
-                                "exclusão HLS deferida falhou " +
+                                "exclusão de vídeo em partes deferida falhou " +
                                     "(${it.javaClass.simpleName})"
                             )
                         }
@@ -600,11 +778,19 @@ object HlsRuntime {
         }
         job.dir.deleteRecursively()
         if (deleteFile && app != null &&
-            (job.outputUri != null || job.outputPath != null)
+            (job.outputUri != null || job.outputPath != null ||
+                job.secondaryOutputUri != null ||
+                job.secondaryOutputPath != null)
         ) {
-            val removed = OutputTargets(app)
+            val targets = OutputTargets(app)
+            // DASH em dois arquivos: excluir apaga os dois, senão o
+            // áudio ficava órfão na pasta sem item para excluí-lo.
+            val removedMain = targets
                 .deleteOutput(job.outputUri, job.outputPath)
-            if (!removed) {
+            val removedSecondary = targets.deleteOutput(
+                job.secondaryOutputUri, job.secondaryOutputPath
+            )
+            if (!removedMain || !removedSecondary) {
                 throw IllegalStateException(
                     "O download foi excluído, mas o arquivo não pôde " +
                         "ser apagado. Apague-o manualmente na pasta."
@@ -614,16 +800,25 @@ object HlsRuntime {
         app?.let { DownloadRuntime.ensureBackground(it, force = true) }
     }
 
-    /** Id do HLS baixando p/ botões pausar/cancelar da notificação. */
+    /** Id do vídeo em partes baixando p/ botões da notificação. */
     fun notificationActionId(): String? =
         _downloads.value.firstOrNull { it.isActive }?.id
 
-    /** HLS só na fila: entra na contagem de fila, não finge baixar. */
+    /**
+     * Tipo do vídeo em partes ativo p/ o título da notificação:
+     * HLS e DASH ativos juntos viram título genérico ("MIXED"),
+     * nunca o tipo do primeiro da lista.
+     */
+    fun notificationKind(): String? = segmentNotificationKind(
+        _downloads.value.filter { it.isActive }.map { it.id }
+    )
+
+    /** Vídeo em partes só na fila: entra na contagem, não finge baixar. */
     fun notificationQueuedCount(): Int =
         _downloads.value.count { it.status == "QUEUED" }
 
     /**
-     * Resumo do HLS BAIXANDO (DOWNLOADING/VERIFYING) para a
+     * Resumo do vídeo em partes BAIXANDO (DOWNLOADING/VERIFYING) p/ a
      * notificação; QUEUED sozinho não vira título de download ativo.
      */
     fun notificationSummary(): String? {
@@ -634,7 +829,7 @@ object HlsRuntime {
             "${first.fileName} • ${formatSpeed(first.speedBps)} • " +
                 "segmento ${first.segmentsDone} de ${first.segmentsTotal}"
         } else {
-            "${active.size} vídeos HLS • " +
+            "${active.size} vídeos em partes • " +
                 formatSpeed(active.sumOf { it.speedBps })
         }
     }
@@ -646,6 +841,9 @@ object HlsRuntime {
     private fun hlsRoot(context: Context): File =
         File(context.filesDir, "hls")
 
+    private fun dashRoot(context: Context): File =
+        File(context.filesDir, "dash")
+
     private fun rememberContext(context: Context): Context {
         val app = context.applicationContext
         appContext = app
@@ -656,7 +854,7 @@ object HlsRuntime {
     /**
      * Carrega o estado persistido (morte do processo/boot) e retoma o
      * que estava pendente se o usuário permitiu a retomada automática.
-     * Quem nunca baixou HLS não paga nada além de listar a pasta.
+     * Quem nunca baixou vídeo em partes não paga nada além de listar a pasta.
      */
     fun startIfPersisted(context: Context): Job {
         val app = rememberContext(context)
@@ -670,7 +868,7 @@ object HlsRuntime {
                     // retorna e ações valem p/ o que carregou.
                     Log.w(
                         TAG,
-                        "carga HLS falhou (${e.javaClass.simpleName})"
+                        "carga de vídeos em partes falhou (${e.javaClass.simpleName})"
                     )
                     synchronized(lock) { loaded = true }
                 }
@@ -687,9 +885,9 @@ object HlsRuntime {
         synchronized(lock) {
             if (loaded) return
         }
-        val root = hlsRoot(app)
-        val dirs = root.listFiles()?.filter { it.isDirectory }
-            ?: emptyList()
+        val dirs = listOf(hlsRoot(app), dashRoot(app)).flatMap { root ->
+            root.listFiles()?.filter { it.isDirectory } ?: emptyList()
+        }
         val autoResume =
             DownloadRuntime.settingsStore?.current?.autoResume ?: true
         for (dir in dirs) {
@@ -706,7 +904,7 @@ object HlsRuntime {
                 definitivelyInvalid = true
                 Log.w(
                     TAG,
-                    "estado HLS corrompido dir=${dir.name} " +
+                    "estado de vídeo em partes corrompido dir=${dir.name} " +
                         "(${e.javaClass.simpleName})"
                 )
                 null
@@ -715,7 +913,7 @@ object HlsRuntime {
                 // no próximo boot, sem apagar download recuperável.
                 Log.w(
                     TAG,
-                    "estado HLS ilegível mantido dir=${dir.name} " +
+                    "estado de vídeo em partes ilegível mantido dir=${dir.name} " +
                         "(${e.javaClass.simpleName})"
                 )
                 null
@@ -747,7 +945,7 @@ object HlsRuntime {
                 job.segmentsDone < job.segments.size
             ) {
                 job.status = "PAUSED"
-                job.error = proxyPausedMessage
+                job.error = proxyPausedMessage(job.kind)
                 persist(job)
             } else if (shouldRun && autoResume) {
                 job.status = "QUEUED"
@@ -794,10 +992,10 @@ object HlsRuntime {
             val removed = dir.deleteRecursively()
             Log.w(
                 TAG,
-                "estado HLS inválido removido dir=${dir.name} ok=$removed"
+                "estado de vídeo em partes inválido removido dir=${dir.name} ok=$removed"
             )
         } else {
-            Log.w(TAG, "estado HLS inválido mantido dir=${dir.name}")
+            Log.w(TAG, "estado de vídeo em partes inválido mantido dir=${dir.name}")
         }
     }
 
@@ -821,12 +1019,12 @@ object HlsRuntime {
         )
 
     /**
-     * Persiste o estado sob o lock do job: delete marca [HlsJob.deleted]
+     * Persiste o estado sob o lock do job: delete marca [SegmentJob.deleted]
      * sob o mesmo lock, então persist nunca recria state.txt depois da
      * exclusão (tombstone). Ao concluir/cancelar, URLs com token e
      * headers/Cookie são limpos do estado (só resta o exibível).
      */
-    private fun persist(job: HlsJob) {
+    private fun persist(job: SegmentJob) {
         synchronized(job.lock) {
             if (job.deleted) return
             persistLocked(job)
@@ -841,7 +1039,7 @@ object HlsRuntime {
      * novo que o estado ([hlsProgressOverlaysState]). Chamador
      * segura job.lock (reentrante).
      */
-    private fun nextPersistGeneration(job: HlsJob): Long =
+    private fun nextPersistGeneration(job: SegmentJob): Long =
         synchronized(job.lock) {
             job.persistGeneration = hlsNextPersistGeneration(
                 job.persistGeneration,
@@ -857,7 +1055,7 @@ object HlsRuntime {
      * vez no state.txt (adição/transição); a leitura sobrepõe o
      * progresso ao estado.
      */
-    private fun persistThrottled(job: HlsJob) {
+    private fun persistThrottled(job: SegmentJob) {
         val now = System.currentTimeMillis()
         if (now - job.lastPersistMs < 5_000 &&
             job.segmentsDone % 10 != 0
@@ -868,7 +1066,7 @@ object HlsRuntime {
         persistProgress(job)
     }
 
-    private fun persistProgress(job: HlsJob) {
+    private fun persistProgress(job: SegmentJob) {
         synchronized(job.lock) {
             if (job.deleted) return
             // Concluído/cancelado passa pelo persist completo (scrub).
@@ -887,6 +1085,17 @@ object HlsRuntime {
                 line("error", job.error.orEmpty())
                 line("outputUri", job.outputUri.orEmpty())
                 line("outputPath", job.outputPath.orEmpty())
+                line("secondaryOutputUri", job.secondaryOutputUri.orEmpty())
+                line(
+                    "secondaryOutputPath",
+                    job.secondaryOutputPath.orEmpty()
+                )
+                line("outputFileName", job.outputFileName.orEmpty())
+                line(
+                    "secondaryOutputFileName",
+                    job.secondaryOutputFileName.orEmpty()
+                )
+                line("deliveryNote", job.deliveryNote.orEmpty())
                 sb.append("finalBytes=").append(job.finalBytes)
                     .append('\n')
                 sb.append("segmentsDone=").append(job.segmentsDone)
@@ -903,14 +1112,14 @@ object HlsRuntime {
             } catch (e: Exception) {
                 Log.w(
                     TAG,
-                    "persistir progresso HLS falhou " +
+                    "persistir progresso de vídeo em partes falhou " +
                         "(${e.javaClass.simpleName})"
                 )
             }
         }
     }
 
-    private fun persistLocked(job: HlsJob) {
+    private fun persistLocked(job: SegmentJob) {
         val scrub = job.status == "COMPLETED" ||
             job.status == "CANCELLED"
         if (scrub) job.secretsScrubbed = true
@@ -941,7 +1150,21 @@ object HlsRuntime {
             line("safTreeUri", job.safTreeUri)
             line("outputUri", job.outputUri.orEmpty())
             line("outputPath", job.outputPath.orEmpty())
+            line("secondaryOutputUri", job.secondaryOutputUri.orEmpty())
+            line("secondaryOutputPath", job.secondaryOutputPath.orEmpty())
+            line("outputFileName", job.outputFileName.orEmpty())
+            line(
+                "secondaryOutputFileName",
+                job.secondaryOutputFileName.orEmpty()
+            )
+            line("deliveryNote", job.deliveryNote.orEmpty())
             line("error", job.error.orEmpty())
+            line("kind", job.kind)
+            line("fileExtension", job.fileExtension.orEmpty())
+            line("dashVideoCodecs", job.dashVideoCodecs.orEmpty())
+            line("dashAudioCodecs", job.dashAudioCodecs.orEmpty())
+            sb.append("dashVideoSegmentCount=")
+                .append(job.dashVideoSegmentCount).append('\n')
             sb.append("bandwidthBps=").append(job.bandwidthBps).append('\n')
             sb.append("createdAtMs=").append(job.createdAtMs).append('\n')
             sb.append("totalDuration=")
@@ -993,11 +1216,11 @@ object HlsRuntime {
             // Estado não persistido = retomada após morte do processo
             // pode perder o item; loga sem dado sensível e segue (o
             // download em memória continua).
-            Log.w(TAG, "persistir estado HLS falhou (${e.javaClass.simpleName})")
+            Log.w(TAG, "persistir estado de vídeo em partes falhou (${e.javaClass.simpleName})")
         }
     }
 
-    private fun readJob(dir: File): HlsJob? {
+    private fun readJob(dir: File): SegmentJob? {
         val stateFile = File(dir, "state.txt")
         if (!stateFile.isFile) return null
         val fields = mutableMapOf<String, String>()
@@ -1064,7 +1287,12 @@ object HlsRuntime {
             fields[name]?.let { runCatching { decode(it) }.getOrDefault("") }
                 .orEmpty()
         val id = text("id")
-        if (!id.startsWith("hls-") || segments.isEmpty()) return null
+        val kind = when {
+            id.startsWith("dash-") -> "DASH"
+            id.startsWith("hls-") -> "HLS"
+            else -> return null
+        }
+        if (segments.isEmpty()) return null
         // Tetos também no estado persistido: byte-range/media
         // sequence absurdos (estado adulterado) não são retomados.
         val rangesSane = inits.all {
@@ -1087,13 +1315,39 @@ object HlsRuntime {
         val persistedContainer = runCatching {
             HlsContainer.valueOf(text("container"))
         }.getOrDefault(HlsContainer.UNKNOWN)
-        val pruned = hlsPruneUnusedPieces(
-            segments = segments,
-            keys = keys,
-            inits = inits,
-            persistedContainer = persistedContainer
-        ) ?: return null
-        val job = HlsJob(
+        // DASH não passa pela poda HLS: vídeo com init + áudio
+        // progressivo (sem init) é legítimo nas duas trilhas, e a
+        // poda recusaria o job. Índices insanos continuam recusados.
+        val dashVideoSegmentCount =
+            fields["dashVideoSegmentCount"]?.toIntOrNull() ?: 0
+        if (kind == "DASH" && (dashVideoSegmentCount !in
+                0..segments.size ||
+                segments.any {
+                    it.initIndex !in -1 until inits.size ||
+                        it.keyIndex != -1
+                } || inits.size > 2)
+        ) {
+            return null
+        }
+        val pruned = if (kind == "DASH") {
+            com.deividpapps.fluxdl.data.HlsPrunedPieces(
+                segments = segments,
+                keys = keys,
+                inits = inits,
+                container = HlsContainer.MP4_FRAGMENTED,
+                knownBytes = hlsKnownBytes(inits, segments),
+                keyRemap = keys.indices.associateWith { it },
+                initRemap = inits.indices.associateWith { it }
+            )
+        } else {
+            hlsPruneUnusedPieces(
+                segments = segments,
+                keys = keys,
+                inits = inits,
+                persistedContainer = persistedContainer
+            ) ?: return null
+        }
+        val job = SegmentJob(
             id = id,
             dir = dir,
             sourceUrl = text("sourceUrl"),
@@ -1114,10 +1368,24 @@ object HlsRuntime {
             knownBytes = pruned.knownBytes,
             safTreeUri = text("safTreeUri"),
             createdAtMs = fields["createdAtMs"]?.toLongOrNull() ?: 0L,
-            status = text("status").ifBlank { "PAUSED" }
+            status = text("status").ifBlank { "PAUSED" },
+            kind = kind,
+            dashVideoSegmentCount = dashVideoSegmentCount,
+            fileExtension = text("fileExtension")
+                .takeIf { it == "mp4" || it == "m4a" },
+            dashVideoCodecs = text("dashVideoCodecs").ifBlank { null },
+            dashAudioCodecs = text("dashAudioCodecs").ifBlank { null }
         )
         job.outputUri = text("outputUri").ifBlank { null }
         job.outputPath = text("outputPath").ifBlank { null }
+        job.secondaryOutputUri =
+            text("secondaryOutputUri").ifBlank { null }
+        job.secondaryOutputPath =
+            text("secondaryOutputPath").ifBlank { null }
+        job.outputFileName = text("outputFileName").ifBlank { null }
+        job.secondaryOutputFileName =
+            text("secondaryOutputFileName").ifBlank { null }
+        job.deliveryNote = text("deliveryNote").ifBlank { null }
         job.error = text("error").ifBlank { null }
         job.finalBytes = fields["finalBytes"]?.toLongOrNull() ?: 0L
         job.secretsScrubbed = fields["scrubbed"] == "1" ||
@@ -1179,6 +1447,21 @@ object HlsRuntime {
             }
             pText("outputPath")?.let {
                 job.outputPath = it.ifBlank { null }
+            }
+            pText("secondaryOutputUri")?.let {
+                job.secondaryOutputUri = it.ifBlank { null }
+            }
+            pText("secondaryOutputPath")?.let {
+                job.secondaryOutputPath = it.ifBlank { null }
+            }
+            pText("outputFileName")?.let {
+                job.outputFileName = it.ifBlank { null }
+            }
+            pText("secondaryOutputFileName")?.let {
+                job.secondaryOutputFileName = it.ifBlank { null }
+            }
+            pText("deliveryNote")?.let {
+                job.deliveryNote = it.ifBlank { null }
             }
             progress["finalBytes"]?.toLongOrNull()?.let {
                 job.finalBytes = it
@@ -1245,7 +1528,7 @@ object HlsRuntime {
                         file.delete()
                         Log.w(
                             TAG,
-                            "remapear pedaço HLS falhou prefixo=$prefix"
+                            "remapear pedaço falhou prefixo=$prefix"
                         )
                     }
                 }
@@ -1255,7 +1538,7 @@ object HlsRuntime {
             target.delete()
             if (!tmp.renameTo(target)) {
                 tmp.delete()
-                Log.w(TAG, "remapear pedaço HLS falhou prefixo=$prefix")
+                Log.w(TAG, "remapear pedaço falhou prefixo=$prefix")
             }
         }
     }
@@ -1264,7 +1547,7 @@ object HlsRuntime {
     // Worker
     // -----------------------------------------------------------------
 
-    private class HlsJob(
+    private class SegmentJob(
         val id: String,
         val dir: File,
         val sourceUrl: String,
@@ -1282,7 +1565,15 @@ object HlsRuntime {
         val knownBytes: Long?,
         val safTreeUri: String,
         val createdAtMs: Long,
-        @Volatile var status: String
+        @Volatile var status: String,
+        /** "HLS" ou "DASH": mesmo motor, montagem/entrega distintas. */
+        val kind: String = "HLS",
+        /** DASH: quantos segmentos iniciais são da trilha de vídeo. */
+        val dashVideoSegmentCount: Int = 0,
+        /** Extensão do arquivo final DASH (mp4/m4a); null no HLS. */
+        val fileExtension: String? = null,
+        val dashVideoCodecs: String? = null,
+        val dashAudioCodecs: String? = null
     ) {
         val lock = Any()
 
@@ -1298,6 +1589,18 @@ object HlsRuntime {
         var error: String? = null
         var outputUri: String? = null
         var outputPath: String? = null
+        /** DASH em dois arquivos: o áudio entregue ao lado do vídeo. */
+        var secondaryOutputUri: String? = null
+        var secondaryOutputPath: String? = null
+        /**
+         * Nomes REAIS entregues no destino (após colisão " (1)"):
+         * a nota de entrega e o diálogo de exclusão nomeiam estes,
+         * nunca o nome pretendido antes da colisão.
+         */
+        var outputFileName: String? = null
+        var secondaryOutputFileName: String? = null
+        /** Como o arquivo foi entregue (mux/dois arquivos), p/ a UI. */
+        var deliveryNote: String? = null
         var finalBytes: Long = 0L
         var segmentsDone: Int = 0
         var doneBytes: Long = 0L
@@ -1384,7 +1687,7 @@ object HlsRuntime {
 
         val fileName: String
             get() = sanitizeFileName(
-                "$fileNameBase.${container.extension}"
+                "$fileNameBase.${fileExtension ?: container.extension}"
             )
 
         fun totalEstimateBytes(): Long {
@@ -1393,6 +1696,13 @@ object HlsRuntime {
             val estimate = hlsEstimatedBytes(
                 bandwidthBps, totalDurationSeconds
             )
+            // DASH baixa vídeo inteiro antes do áudio: projetar pelo
+            // tamanho médio dos pedaços de vídeo inflaria o total e
+            // o percentual travaria no meio. Bitrate declarado das
+            // duas trilhas × duração é a estimativa honesta aqui.
+            if (kind == "DASH" && estimate > 0) {
+                return maxOf(estimate, doneBytes + currentSegmentBytes)
+            }
             // Com alguns segmentos baixados, a projeção pelo tamanho
             // real médio é mais honesta que o bitrate declarado.
             if (segmentsDone >= 3 && doneBytes > 0) {
@@ -1423,17 +1733,24 @@ object HlsRuntime {
                 status == "FAILED" -> null
                 status == "PAUSED" && !error.isNullOrBlank() -> error
                 waitingWifi ->
-                    "Aguardando Wi-Fi para continuar o vídeo HLS."
+                    "Aguardando Wi-Fi para continuar o vídeo $kind."
                 status == "COMPLETED" && markCompleteFailed ->
-                    "Vídeo HLS pronto, mas ele pode não aparecer na " +
-                        "pasta de downloads. Abra o arquivo pelos " +
+                    "Vídeo $kind pronto, mas ele pode não aparecer " +
+                        "na pasta de downloads. Abra o arquivo pelos " +
                         "detalhes deste item."
+                status == "COMPLETED" && kind == "DASH" ->
+                    deliveryNote ?: "Vídeo DASH pronto."
                 status == "COMPLETED" -> completedMessage(container)
+                status == "VERIFYING" && kind == "DASH" ->
+                    // Nem sempre é um arquivo só: codec não
+                    // juntável entrega dois arquivos declarados.
+                    "Montando o vídeo DASH (juntando vídeo e " +
+                        "áudio quando o aparelho permite)."
                 status == "VERIFYING" ->
                     "Juntando os pedaços do vídeo HLS."
                 status in setOf("DOWNLOADING", "QUEUED", "PAUSED") ->
-                    "Vídeo HLS em partes: segmento $segmentsDone de " +
-                        "${segments.size} • $variantLabel"
+                    "Vídeo $kind em partes: segmento $segmentsDone " +
+                        "de ${segments.size} • $variantLabel"
                 else -> null
             }
             return UiDownload(
@@ -1457,6 +1774,7 @@ object HlsRuntime {
                 message = message,
                 outputUri = outputUri,
                 outputPath = outputPath,
+                secondaryFileName = secondaryOutputFileName,
                 expectedSha256 = null,
                 actualSha256 = null,
                 headersJson = "{}",
@@ -1477,11 +1795,18 @@ object HlsRuntime {
                     }
                 },
                 logText = buildString {
-                    append("Vídeo HLS • ").append(variantLabel).append('\n')
+                    append("Vídeo ").append(kind).append(" • ")
+                        .append(variantLabel).append('\n')
                     append("Segmentos: ").append(segmentsDone)
                         .append(" de ").append(segments.size).append('\n')
-                    append("Formato final: ")
-                        .append(containerLabel(container))
+                    append("Formato final: ").append(
+                        if (kind == "DASH") {
+                            deliveryNote ?: "MP4 (vídeo+áudio juntos " +
+                                "quando o aparelho permite o mux)"
+                        } else {
+                            containerLabel(container)
+                        }
+                    )
                     if (totalDurationSeconds > 0) {
                         append('\n').append("Duração declarada: ")
                             .append(totalDurationSeconds.toLong())
@@ -1524,18 +1849,18 @@ object HlsRuntime {
         _hasActive.value = list.any { isPendingStatus(it.status) }
     }
 
-    private fun startWorker(app: Context, job: HlsJob) {
+    private fun startWorker(app: Context, job: SegmentJob) {
         synchronized(job.lock) {
             if (job.worker?.isActive == true) return
             job.worker = scope.launch { runJob(app, job) }
         }
     }
 
-    /** Reivindica vaga de concorrência (até 2 vídeos HLS por vez). */
-    private fun claimSlot(job: HlsJob): Boolean = synchronized(lock) {
+    /** Reivindica vaga de concorrência (até 2 vídeos em partes por vez). */
+    private fun claimSlot(job: SegmentJob): Boolean = synchronized(lock) {
         if (job.slotClaimed) return@synchronized true
         val active = jobs.values.count { it.slotClaimed && it !== job }
-        if (active >= MAX_CONCURRENT_HLS) {
+        if (active >= MAX_CONCURRENT_SEGMENTS) {
             false
         } else {
             job.slotClaimed = true
@@ -1543,11 +1868,11 @@ object HlsRuntime {
         }
     }
 
-    private fun releaseSlot(job: HlsJob) {
+    private fun releaseSlot(job: SegmentJob) {
         synchronized(lock) { job.slotClaimed = false }
     }
 
-    private suspend fun runJob(app: Context, job: HlsJob) {
+    private suspend fun runJob(app: Context, job: SegmentJob) {
         // Identidade deste worker: o finally só relança/limpa se o
         // worker registrado ainda for ESTE (outro já lançado manda).
         val myJob = currentCoroutineContext()[Job]
@@ -1640,17 +1965,17 @@ object HlsRuntime {
                         job.status = "PAUSED"
                         job.pauseRequested = false
                         if (e is ProxyPausedException) {
-                            job.error = proxyPausedMessage
+                            job.error = proxyPausedMessage(job.kind)
                         }
                     }
                     // Persiste com scrub dentro do apply.
                     HlsRunOutcome.CANCELLED -> applyCancelledLocked(job)
                     HlsRunOutcome.FAILED -> {
                         job.status = "FAILED"
-                        job.error = humanHlsError(e)
+                        job.error = humanHlsError(e, isDash = job.kind == "DASH")
                         Log.w(
                             TAG,
-                            "HLS falhou id=${job.id} " +
+                            "vídeo em partes falhou id=${job.id} " +
                                 "(${e.javaClass.simpleName})"
                         )
                     }
@@ -1703,12 +2028,12 @@ object HlsRuntime {
      * quem só lê as flags não enxerga a pausa que o checkStop já
      * consumiu e continuava baixando/montando por cima dela.
      */
-    private fun stopRequested(job: HlsJob): Boolean =
+    private fun stopRequested(job: SegmentJob): Boolean =
         job.deleted || job.pauseRequested || job.cancelRequested ||
             job.status == "PAUSED" || job.status == "CANCELLED"
 
     /** True se pausa/cancelamento/exclusão foi pedido (e já aplicado). */
-    private fun checkStop(job: HlsJob): Boolean {
+    private fun checkStop(job: SegmentJob): Boolean {
         synchronized(job.lock) {
             when {
                 job.deleted -> return true
@@ -1737,12 +2062,12 @@ object HlsRuntime {
     }
 
     /** Proxy ligado no meio: pausa com mensagem, sem vazar direto. */
-    private fun pauseForProxyIfNeeded(job: HlsJob): Boolean {
+    private fun pauseForProxyIfNeeded(job: SegmentJob): Boolean {
         if (!proxyConfigured()) return false
         if (job.segmentsDone >= job.segments.size) return false
         synchronized(job.lock) {
             job.status = "PAUSED"
-            job.error = proxyPausedMessage
+            job.error = proxyPausedMessage(job.kind)
             job.speedBps = 0L
             job.waitingWifi = false
         }
@@ -1757,7 +2082,7 @@ object HlsRuntime {
      * em vez de virar arquivo "pronto" no fim. Pedaço inválido é
      * apagado para o retry rebaixar, nunca fica contando como pronto.
      */
-    private suspend fun validateFirstSegment(job: HlsJob) {
+    private suspend fun validateFirstSegment(job: SegmentJob) {
         if (!validateSegmentPieceWithKeyRefresh(job, 0)) {
             job.segmentFile(0).delete()
             throw HlsException(
@@ -1787,7 +2112,7 @@ object HlsRuntime {
      * perdida é erro próprio (apaga a chave p/ buscar de novo, sem
      * condenar o segmento).
      */
-    private fun validateSegmentPiece(job: HlsJob, index: Int): Boolean {
+    private fun validateSegmentPiece(job: SegmentJob, index: Int): Boolean {
         val segment = job.segments[index]
         val file = job.segmentFile(index)
         if (!file.isFile || file.length() <= 0) return false
@@ -1802,7 +2127,17 @@ object HlsRuntime {
             head = decrypted.first
             total = decrypted.second
         }
-        return if (index == 0) {
+        return if (index == 0 && job.kind == "DASH") {
+            // DASH: o init é conferido à parte; o 1º pedaço pode
+            // abrir com moof/styp/free/prft (assinatura de segmento
+            // fMP4). Sem init (arquivo único), precisa abrir como
+            // MP4 de verdade (ftyp/styp/moov).
+            if (segment.initIndex >= 0) {
+                hlsSegmentSignatureOk(job.container, head, total)
+            } else {
+                hlsInitSignatureOk(head)
+            }
+        } else if (index == 0) {
             hlsFirstSegmentSignatureOk(job.container, head) &&
                 hlsSegmentSignatureOk(job.container, head, total)
         } else {
@@ -1822,7 +2157,7 @@ object HlsRuntime {
      * segmentos bons, pode rebuscar de novo.
      */
     private suspend fun validateSegmentPieceWithKeyRefresh(
-        job: HlsJob,
+        job: SegmentJob,
         index: Int
     ): Boolean {
         val segment = job.segments[index]
@@ -1880,7 +2215,7 @@ object HlsRuntime {
     }
 
     /** Init fMP4 em disco abre com ftyp/styp/moov de verdade? */
-    private fun validateInitPiece(job: HlsJob, index: Int): Boolean {
+    private fun validateInitPiece(job: SegmentJob, index: Int): Boolean {
         val file = job.initFile(index)
         if (!file.isFile || file.length() <= 0) return false
         return hlsInitSignatureOk(readPieceHead(file))
@@ -1906,7 +2241,7 @@ object HlsRuntime {
      * corrompido só falhava na montagem, para sempre.
      */
     private fun decryptSegmentHeadAndTotal(
-        job: HlsJob,
+        job: SegmentJob,
         index: Int
     ): Pair<ByteArray, Long>? {
         val segment = job.segments[index]
@@ -1963,7 +2298,7 @@ object HlsRuntime {
     }
 
     /** Início do segmento já descriptografado (para farejar). */
-    private fun readSegmentHead(job: HlsJob, index: Int): ByteArray {
+    private fun readSegmentHead(job: SegmentJob, index: Int): ByteArray {
         val segment = job.segments[index]
         if (segment.keyIndex < 0) {
             return readPieceHead(job.segmentFile(index))
@@ -1972,7 +2307,7 @@ object HlsRuntime {
             ?: ByteArray(0)
     }
 
-    private suspend fun waitForWifiIfNeeded(app: Context, job: HlsJob) {
+    private suspend fun waitForWifiIfNeeded(app: Context, job: SegmentJob) {
         val settings = DownloadRuntime.settingsStore?.current ?: return
         if (!settings.wifiOnly) return
         var announced = false
@@ -2007,7 +2342,7 @@ object HlsRuntime {
         false
     }
 
-    private suspend fun fetchKeys(job: HlsJob) {
+    private suspend fun fetchKeys(job: SegmentJob) {
         // Só chave referenciada por algum segmento: declaração solta
         // (ex.: KEY final) com URL expirada não derruba o job. O
         // parser já poda; isto protege estado de versão anterior.
@@ -2056,7 +2391,7 @@ object HlsRuntime {
         }
     }
 
-    private suspend fun fetchInits(job: HlsJob) {
+    private suspend fun fetchInits(job: SegmentJob) {
         // Só init referenciado por algum segmento (idem fetchKeys).
         for (index in hlsReferencedInitIndices(job.segments).sorted()) {
             if (checkStop(job)) throw AssemblyStoppedException()
@@ -2103,7 +2438,7 @@ object HlsRuntime {
         }
     }
 
-    private suspend fun downloadSegmentWithRetry(job: HlsJob, index: Int) {
+    private suspend fun downloadSegmentWithRetry(job: SegmentJob, index: Int) {
         val segment = job.segments[index]
         var lastProgressPublishMs = 0L
         var speedWindowStartMs = System.currentTimeMillis()
@@ -2164,7 +2499,7 @@ object HlsRuntime {
      * a cada tentativa). Segunda recusa falha na hora, sem loop.
      */
     private suspend fun <T> fetchWithRetry(
-        job: HlsJob,
+        job: SegmentJob,
         block: suspend () -> T
     ): T {
         var attempt = 0
@@ -2192,6 +2527,7 @@ object HlsRuntime {
                     is HttpStatusException ->
                         e.code == 408 || e.code == 429 || e.code in 500..599
                     is BlockedTargetException -> false
+                    is DowngradeRedirectException -> false
                     is HlsException -> false
                     is IOException -> true
                     else -> false
@@ -2200,7 +2536,7 @@ object HlsRuntime {
                 val backoffMs = minOf(1_000L shl (attempt - 1), 16_000L)
                 Log.w(
                     TAG,
-                    "HLS retentando id=${job.id} tentativa=$attempt " +
+                    "vídeo em partes retentando id=${job.id} tentativa=$attempt " +
                         "(${e.javaClass.simpleName})"
                 )
                 // Backoff em fatias: pausar/cancelar não espera o
@@ -2221,11 +2557,11 @@ object HlsRuntime {
     // -----------------------------------------------------------------
 
     /** Pausa/cancelamento/exclusão pedidos ou aplicados: para já. */
-    private fun throwIfAssemblyStopped(job: HlsJob) {
+    private fun throwIfAssemblyStopped(job: SegmentJob) {
         if (stopRequested(job)) throw AssemblyStoppedException()
     }
 
-    private suspend fun assemble(app: Context, job: HlsJob) {
+    private suspend fun assemble(app: Context, job: SegmentJob) {
         synchronized(job.lock) {
             job.status = "VERIFYING"
             job.speedBps = 0L
@@ -2237,7 +2573,8 @@ object HlsRuntime {
         // Defesa contra MAP tardio (parser já recusa; estado antigo
         // também): segmento sem init havendo init USADO nunca monta.
         // Init declarado e não usado não bloqueia a montagem.
-        if (hlsReferencedInitIndices(job.segments).isNotEmpty() &&
+        if (job.kind == "HLS" &&
+            hlsReferencedInitIndices(job.segments).isNotEmpty() &&
             job.segments.any { it.initIndex < 0 }
         ) {
             throw HlsException(
@@ -2249,6 +2586,10 @@ object HlsRuntime {
             )
         }
         throwIfAssemblyStopped(job)
+        if (job.kind == "DASH") {
+            assembleDash(app, job)
+            return
+        }
         // Fareja/valida pelo início DESCRIPTOGRAFADO do 1º segmento:
         // segmento cifrado não tem assinatura visível no arquivo cru.
         validateFirstSegment(job)
@@ -2381,10 +2722,450 @@ object HlsRuntime {
         )
     }
 
+    /**
+     * Montagem DASH: separa as trilhas (init+segmentos de cada uma
+     * concatenados em arquivo temporário do job), junta vídeo+áudio
+     * num MP4 via [DashMuxer] quando os codecs permitem e entrega.
+     * Fallback honesto: mux impossível/falho entrega DOIS arquivos
+     * (vídeo .mp4 + áudio .m4a ao lado) com aviso explícito no
+     * item — nunca vídeo mudo fingindo estar completo. Só vídeo ou
+     * só áudio entrega esse arquivo.
+     *
+     * Disco e crash, sem teatro:
+     * - pré-checagem de espaço livre ANTES de montar (erro humano
+     *   com o quanto falta; pedaços preservados p/ retry);
+     * - temporário apagado assim que consumido (trilhas após o
+     *   mux, muxado após a entrega, trilha após entregar) — pico
+     *   de ~2× os pedaços além deles, não ~3×;
+     * - cada arquivo entregue é persistido (state+progress) assim
+     *   que entregue, ANTES do próximo: crash entre o áudio e o
+     *   vídeo não deixa órfão sem dono na pasta.
+     */
+    private fun assembleDash(app: Context, job: SegmentJob) {
+        // Nenhum pedaço inválido entra no arquivo final (idem HLS):
+        // o ruim é apagado para o retry rebaixar só ele.
+        for (index in hlsReferencedInitIndices(job.segments).sorted()) {
+            throwIfAssemblyStopped(job)
+            if (!job.isInitFileValid(index) ||
+                !validateInitPiece(job, index)
+            ) {
+                job.initFile(index).delete()
+                throw DashException(
+                    DashErrorKind.INVALID,
+                    "A inicialização deste vídeo veio inválida e foi " +
+                        "descartada. Toque em tentar de novo para " +
+                        "baixá-la de novo."
+                )
+            }
+        }
+        for (index in job.segments.indices) {
+            throwIfAssemblyStopped(job)
+            if (!job.isSegmentFileValid(index) ||
+                !validateSegmentPiece(job, index)
+            ) {
+                job.segmentFile(index).delete()
+                throw DashException(
+                    DashErrorKind.INVALID,
+                    "Um pedaço deste vídeo veio inválido e foi " +
+                        "descartado. Toque em tentar de novo para " +
+                        "baixá-lo de novo."
+                )
+            }
+        }
+        val targets = OutputTargets(app)
+        // Retry de montagem não deixa parcial anterior para trás
+        // (principal nem o áudio do fallback).
+        if (job.outputUri != null || job.outputPath != null ||
+            job.secondaryOutputUri != null ||
+            job.secondaryOutputPath != null
+        ) {
+            targets.deleteOutput(job.outputUri, job.outputPath)
+            targets.deleteOutput(
+                job.secondaryOutputUri, job.secondaryOutputPath
+            )
+            job.outputUri = null
+            job.outputPath = null
+            job.secondaryOutputUri = null
+            job.secondaryOutputPath = null
+            job.outputFileName = null
+            job.secondaryOutputFileName = null
+            persist(job)
+            persistProgress(job)
+        }
+        val videoCount = job.dashVideoSegmentCount
+        val hasVideo = videoCount > 0
+        val hasAudio = job.segments.size > videoCount
+        val delivery = when {
+            hasVideo && hasAudio -> dashDeliveryFor(
+                DashQuality(
+                    video = dashTrackStub(
+                        DashTrackKind.VIDEO,
+                        job.dashVideoCodecs
+                    ),
+                    audio = dashTrackStub(
+                        DashTrackKind.AUDIO,
+                        job.dashAudioCodecs
+                    )
+                )
+            )
+            else -> DashDelivery.SINGLE_FILE
+        }
+        // Pré-checagem de espaço: o pico além dos pedaços já em
+        // disco é ~2× em TODA entrega (trilhas + arquivo juntado
+        // no mux; temporário + cópia no destino — mesmo volume no
+        // caso típico — em SINGLE_FILE/TWO_FILES; ver
+        // dashAssemblyNeededFreeBytes). Sem espaço, erro humano
+        // ANTES de escrever — não disco cheio no meio com parcial.
+        // usableSpace == 0 NÃO pula a checagem: é disco cheio ou
+        // volume que não sabe informar, e montar no escuro
+        // encheria o disco no meio; recusa honesta com retry.
+        val piecesBytes = job.segments.indices.sumOf {
+            job.segmentFile(it).length()
+        } + hlsReferencedInitIndices(job.segments).sumOf {
+            job.initFile(it).length()
+        }
+        val neededFree = dashAssemblyNeededFreeBytes(piecesBytes)
+        val usableFree = job.dir.usableSpace
+        when (dashDiskCheck(neededFree, usableFree)) {
+            DashDiskCheck.OK -> Unit
+            DashDiskCheck.INSUFFICIENT -> throw DashException(
+                DashErrorKind.TOO_LARGE,
+                "Sem espaço livre para montar este vídeo DASH: a " +
+                    "montagem precisa de cerca de " +
+                    "${formatBytes(neededFree)} livres e há " +
+                    "${formatBytes(usableFree)}. Libere espaço e " +
+                    "toque em tentar de novo; os pedaços já " +
+                    "baixados não rebaixam."
+            )
+            DashDiskCheck.UNKNOWN_FREE_SPACE -> throw DashException(
+                DashErrorKind.TOO_LARGE,
+                "Não foi possível confirmar o espaço livre para " +
+                    "montar este vídeo DASH (o sistema informou " +
+                    "0 livre; a montagem precisa de cerca de " +
+                    "${formatBytes(neededFree)}). Libere espaço e " +
+                    "toque em tentar de novo; os pedaços já " +
+                    "baixados não rebaixam."
+            )
+        }
+        val videoTrackFile = if (hasVideo) {
+            writeDashTrackFile(job, 0 until videoCount, "track-video.bin")
+        } else {
+            null
+        }
+        val audioTrackFile = if (hasAudio) {
+            writeDashTrackFile(
+                job, videoCount until job.segments.size, "track-audio.bin"
+            )
+        } else {
+            null
+        }
+        throwIfAssemblyStopped(job)
+        var muxedFile: File? = null
+        var muxFailed = false
+        if (delivery == DashDelivery.MUX_MP4 &&
+            videoTrackFile != null && audioTrackFile != null
+        ) {
+            val candidate = File(job.dir, "muxed.mp4")
+            try {
+                DashMuxer.remux(
+                    videoTrackFile, audioTrackFile, candidate
+                ) { stopRequested(job) }
+                muxedFile = candidate
+                // Trilhas consumidas pelo mux: apaga já, antes da
+                // cópia p/ o destino (pico de disco).
+                videoTrackFile.delete()
+                audioTrackFile.delete()
+            } catch (e: DashMuxer.MuxStoppedException) {
+                candidate.delete()
+                throw AssemblyStoppedException()
+            } catch (e: Exception) {
+                // Mux não provado em aparelho: falhar aqui cai para
+                // dois arquivos declarados, nunca para arquivo mudo
+                // nem para FAILED com os pedaços já baixados.
+                candidate.delete()
+                muxFailed = true
+                Log.w(
+                    TAG,
+                    "mux DASH falhou id=${job.id} " +
+                        "(${e.javaClass.simpleName}); entregando " +
+                        "dois arquivos"
+                )
+            } catch (e: OutOfMemoryError) {
+                // Amostra gigante/heap curto no mux também é falha
+                // do mux, não morte do processo: dois arquivos.
+                candidate.delete()
+                muxFailed = true
+                Log.w(
+                    TAG,
+                    "mux DASH sem memória id=${job.id}; " +
+                        "entregando dois arquivos"
+                )
+            }
+        }
+        throwIfAssemblyStopped(job)
+        val audioFileName = sanitizeFileName(
+            "${job.fileNameBase}-audio.m4a"
+        )
+        when {
+            muxedFile != null -> {
+                val delivered = deliverDashFile(
+                    targets, job, muxedFile, job.fileName
+                )
+                recordDashOutput(job, delivered, secondary = false)
+                muxedFile.delete()
+                finishDashDelivery(
+                    job, targets,
+                    main = delivered, secondary = null,
+                    note = "Vídeo DASH pronto em MP4, com vídeo e " +
+                        "áudio juntos (${delivered.displayName})."
+                )
+            }
+            hasVideo && hasAudio -> {
+                // Dois arquivos: principal é o vídeo; o áudio vai
+                // ao lado. Cada um é persistido assim que entregue
+                // (crash entre eles não deixa órfão) e a nota nomeia
+                // os nomes REAIS após colisão no destino.
+                val secondary = deliverDashFile(
+                    targets, job, audioTrackFile!!, audioFileName
+                )
+                recordDashOutput(job, secondary, secondary = true)
+                audioTrackFile.delete()
+                val main = deliverDashFile(
+                    targets, job, videoTrackFile!!, job.fileName
+                )
+                recordDashOutput(job, main, secondary = false)
+                videoTrackFile.delete()
+                val reason = if (muxFailed) {
+                    "não foi possível juntar vídeo e áudio neste " +
+                        "aparelho"
+                } else {
+                    "os codecs deste vídeo não são juntados pelo " +
+                        "Android"
+                }
+                finishDashDelivery(
+                    job, targets,
+                    main = main, secondary = secondary,
+                    note = "Vídeo DASH pronto em dois arquivos " +
+                        "($reason): o vídeo está em " +
+                        "${main.displayName} e o áudio em " +
+                        "${secondary.displayName}, na mesma pasta."
+                )
+            }
+            hasVideo -> {
+                val delivered = deliverDashFile(
+                    targets, job, videoTrackFile!!, job.fileName
+                )
+                recordDashOutput(job, delivered, secondary = false)
+                videoTrackFile.delete()
+                finishDashDelivery(
+                    job, targets,
+                    main = delivered, secondary = null,
+                    note = "Vídeo DASH pronto em MP4 fragmentado " +
+                        "(o manifesto não declara áudio separado)."
+                )
+            }
+            else -> {
+                val delivered = deliverDashFile(
+                    targets, job, audioTrackFile!!, job.fileName
+                )
+                recordDashOutput(job, delivered, secondary = false)
+                audioTrackFile.delete()
+                finishDashDelivery(
+                    job, targets,
+                    main = delivered, secondary = null,
+                    note = "Áudio DASH pronto em M4A."
+                )
+            }
+        }
+    }
+
+    /**
+     * Persiste um arquivo recém-entregue ANTES de entregar o
+     * próximo: crash/morte entre entregas deixa o arquivo com
+     * dono no estado (excluir/retry acham e apagam), nunca órfão
+     * invisível na pasta do usuário.
+     */
+    private fun recordDashOutput(
+        job: SegmentJob,
+        delivered: DeliveredDashFile,
+        secondary: Boolean
+    ) {
+        synchronized(job.lock) {
+            if (secondary) {
+                job.secondaryOutputUri = delivered.uri
+                job.secondaryOutputPath = delivered.path
+                job.secondaryOutputFileName = delivered.displayName
+            } else {
+                job.outputUri = delivered.uri
+                job.outputPath = delivered.path
+                job.outputFileName = delivered.displayName
+            }
+        }
+        persist(job)
+        persistProgress(job)
+        publish()
+    }
+
+    /** Trilha mínima só p/ a decisão pura de entrega ([dashDeliveryFor]). */
+    private fun dashTrackStub(
+        kind: DashTrackKind,
+        codecs: String?
+    ): DashTrack =
+        DashTrack(
+            kind = kind,
+            representationId = null,
+            codecs = codecs,
+            mimeType = null,
+            bandwidthBps = 0L,
+            segments = emptyList(),
+            totalDurationSeconds = 0.0
+        )
+
+    /** Concatena init+segmentos de uma trilha num temporário do job. */
+    private fun writeDashTrackFile(
+        job: SegmentJob,
+        indices: IntRange,
+        name: String
+    ): File {
+        val out = File(job.dir, name)
+        out.outputStream().buffered(64 * 1024).use { stream ->
+            var lastInitIndex = -2
+            for (index in indices) {
+                throwIfAssemblyStopped(job)
+                val segment = job.segments[index]
+                if (segment.initIndex >= 0 &&
+                    segment.initIndex != lastInitIndex
+                ) {
+                    copyFile(job.initFile(segment.initIndex), stream, job)
+                    lastInitIndex = segment.initIndex
+                }
+                copyFile(job.segmentFile(index), stream, job)
+            }
+            stream.flush()
+        }
+        if (out.length() <= 0L) {
+            out.delete()
+            throw DashException(
+                DashErrorKind.INVALID,
+                "Os pedaços deste vídeo vieram vazios e o arquivo " +
+                    "não pôde ser montado. Tente baixar de novo."
+            )
+        }
+        return out
+    }
+
+    private class DeliveredDashFile(
+        val uri: String?,
+        val path: String?,
+        val bytes: Long,
+        val markedComplete: Boolean,
+        /** Nome real no destino, após colisão. */
+        val displayName: String
+    )
+
+    /** Copia um temporário do job para o destino do usuário. */
+    private fun deliverDashFile(
+        targets: OutputTargets,
+        job: SegmentJob,
+        source: File,
+        fileName: String
+    ): DeliveredDashFile {
+        val created = targets.create(fileName, job.safTreeUri)
+        var written = 0L
+        var pfdToClose: ParcelFileDescriptor? = null
+        try {
+            val output: OutputStream = if (created.fd >= 0) {
+                val pfd = ParcelFileDescriptor.adoptFd(created.fd)
+                pfdToClose = pfd
+                FileOutputStream(pfd.fileDescriptor)
+            } else {
+                FileOutputStream(File(created.path!!))
+            }
+            output.buffered(64 * 1024).use { out ->
+                written = copyFile(source, out, job)
+                out.flush()
+            }
+            pfdToClose?.close()
+            pfdToClose = null
+        } catch (e: Exception) {
+            runCatching { pfdToClose?.close() }
+            targets.deleteOutput(created.uri, created.path)
+            throw e
+        }
+        if (written <= 0L) {
+            targets.deleteOutput(created.uri, created.path)
+            throw DashException(
+                DashErrorKind.INVALID,
+                "Os pedaços deste vídeo vieram vazios e o arquivo " +
+                    "não pôde ser montado. Tente baixar de novo."
+            )
+        }
+        var marked = false
+        for (attempt in 0 until 3) {
+            if (targets.markComplete(created.uri)) {
+                marked = true
+                break
+            }
+            Thread.sleep(300)
+        }
+        if (!marked) {
+            Log.w(TAG, "markComplete DASH falhou id=${job.id}")
+        }
+        return DeliveredDashFile(
+            created.uri, created.path, written, marked,
+            created.displayName ?: fileName
+        )
+    }
+
+    /** Fecha a entrega DASH: estado, scrub, limpeza dos pedaços. */
+    private fun finishDashDelivery(
+        job: SegmentJob,
+        targets: OutputTargets,
+        main: DeliveredDashFile,
+        secondary: DeliveredDashFile?,
+        note: String
+    ) {
+        if (job.deleted) {
+            targets.deleteOutput(main.uri, main.path)
+            if (secondary != null) {
+                targets.deleteOutput(secondary.uri, secondary.path)
+            }
+            return
+        }
+        val totalBytes = main.bytes + (secondary?.bytes ?: 0L)
+        job.markCompleteFailed = !main.markedComplete ||
+            (secondary != null && !secondary.markedComplete)
+        synchronized(job.lock) {
+            job.outputUri = main.uri
+            job.outputPath = main.path
+            job.outputFileName = main.displayName
+            job.secondaryOutputUri = secondary?.uri
+            job.secondaryOutputPath = secondary?.path
+            job.secondaryOutputFileName = secondary?.displayName
+            job.deliveryNote = note
+            job.finalBytes = totalBytes
+            job.status = "COMPLETED"
+            job.error = null
+            job.segmentsDone = job.segments.size
+            job.doneBytes = totalBytes
+        }
+        persist(job)
+        cleanupJobSecrets(job)
+        publish()
+        job.dir.listFiles()?.forEach { file ->
+            if (file.name != "state.txt") file.delete()
+        }
+        Log.i(
+            TAG,
+            "DASH concluído id=${job.id} bytes=$totalBytes " +
+                "arquivos=${if (secondary == null) 1 else 2}"
+        )
+    }
+
     private fun copyFile(
         file: File,
         out: OutputStream,
-        job: HlsJob? = null
+        job: SegmentJob? = null
     ): Long {
         var total = 0L
         file.inputStream().buffered().use { input ->
@@ -2403,7 +3184,7 @@ object HlsRuntime {
     }
 
     private fun copySegment(
-        job: HlsJob,
+        job: SegmentJob,
         index: Int,
         out: OutputStream
     ): Long {
@@ -2529,7 +3310,7 @@ object HlsRuntime {
         maxBytes: Int,
         byteRange: HlsByteRange?,
         dnsCache: MutableMap<String, HlsDnsCacheEntry>,
-        job: HlsJob? = null,
+        job: SegmentJob? = null,
         cookieProvider: ((String) -> String?)? = null
     ): Fetched {
         val sink = java.io.ByteArrayOutputStream()
@@ -2569,7 +3350,7 @@ object HlsRuntime {
         byteRange: HlsByteRange?,
         dest: File,
         dnsCache: MutableMap<String, HlsDnsCacheEntry>,
-        job: HlsJob,
+        job: SegmentJob,
         onProgress: (Long) -> Unit
     ): Long {
         val part = File(dest.parentFile, dest.name + ".part")
@@ -2581,6 +3362,21 @@ object HlsRuntime {
                     url, anchorUrl, pageUrl, baseHeaders, byteRange,
                     dnsCache, job, job.cookieProvider
                 ) { input, expected ->
+                    // Limite declarado de 1 GiB por pedaço/arquivo
+                    // único: com tamanho conhecido recusa ANTES de
+                    // baixar 1 GiB p/ descobrir; sem tamanho, o
+                    // teto durante a leitura é a mesma recusa.
+                    if (expected != null && expected > MAX_PIECE_BYTES) {
+                        throw HlsException(
+                            com.deividpapps.fluxdl.data
+                                .HlsErrorKind.TOO_LARGE,
+                            "Um pedaço (ou arquivo único) deste vídeo " +
+                                "passa do limite de 1 GiB por pedaço " +
+                                "do FluxDL e não foi baixado. Tente " +
+                                "outra qualidade ou o link direto do " +
+                                "arquivo."
+                        )
+                    }
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
                     while (true) {
@@ -2591,9 +3387,11 @@ object HlsRuntime {
                             throw HlsException(
                                 com.deividpapps.fluxdl.data
                                     .HlsErrorKind.TOO_LARGE,
-                                "Um pedaço deste vídeo é grande demais " +
-                                    "para baixar com segurança. Tente " +
-                                    "outra qualidade."
+                                "Um pedaço (ou arquivo único) deste " +
+                                    "vídeo passa do limite de 1 GiB " +
+                                    "por pedaço do FluxDL e não foi " +
+                                    "baixado. Tente outra qualidade " +
+                                    "ou o link direto do arquivo."
                             )
                         }
                         out.write(buffer, 0, read)
@@ -2642,7 +3440,7 @@ object HlsRuntime {
      * state.txt em toda retomada. Cancelado/excluído já limpou os
      * headers: nada é regravado por cima do scrub.
      */
-    private fun discardCapturedCookie(job: HlsJob, targetUrl: String) {
+    private fun discardCapturedCookie(job: SegmentJob, targetUrl: String) {
         synchronized(job.lock) {
             if (job.headers.keys.any { it.equals("Cookie", true) }) {
                 job.headers = hlsHeadersWithoutCookie(job.headers)
@@ -2659,10 +3457,12 @@ object HlsRuntime {
     /**
      * GET com redirect MANUAL (teto [MAX_REDIRECTS]): cada salto
      * reaplica [hlsHeadersForTarget] a partir dos headers originais
-     * (cookie só mesmo-host sem downgrade), barra salto público→local
-     * e confere DNS (nome público resolvendo para IP privado não é
-     * buscado a partir de página pública; TOCTOU residual igual ao da
-     * prévia/poster, declarado lá).
+     * (cookie só mesmo-host sem downgrade), barra salto público→local,
+     * RECUSA salto https->http (downgrade de conteúdo, manifesto e
+     * pedaço, HLS e DASH — não é só cortar o cookie e seguir em
+     * texto claro) e confere DNS (nome público resolvendo para IP
+     * privado não é buscado a partir de página pública; TOCTOU
+     * residual igual ao da prévia/poster, declarado lá).
      *
      * [consume] recebe o corpo e o tamanho esperado quando conhecido
      * (Content-Length ou comprimento do byte-range) e devolve o total
@@ -2675,7 +3475,7 @@ object HlsRuntime {
         baseHeaders: Map<String, String>,
         byteRange: HlsByteRange?,
         dnsCache: MutableMap<String, HlsDnsCacheEntry>,
-        job: HlsJob?,
+        job: SegmentJob?,
         cookieProvider: ((String) -> String?)?,
         consume: (InputStream, Long?) -> Long
     ): String {
@@ -2839,6 +3639,12 @@ object HlsRuntime {
                     } catch (_: Exception) {
                         throw IOException("redirect inválido")
                     }
+                    // Downgrade de conteúdo recusado ANTES de
+                    // buscar o destino http (manifesto/pedaço HLS
+                    // e DASH pelo mesmo caminho).
+                    if (segmentRedirectDowngrade(current, next)) {
+                        throw DowngradeRedirectException()
+                    }
                     previousUrl = current
                     current = next
                     hops++
@@ -2881,7 +3687,8 @@ object HlsRuntime {
                 // anti-SSRF). Status HTTP/corpo incompleto não são
                 // problema de DNS e não invalidam.
                 if (e !is HttpStatusException &&
-                    e !is IncompleteException
+                    e !is IncompleteException &&
+                    e !is DowngradeRedirectException
                 ) {
                     hostFromUrl(current)?.let { host ->
                         synchronized(dnsCache) { dnsCache.remove(host) }
@@ -2961,15 +3768,26 @@ object HlsRuntime {
      */
     fun humanHlsError(
         e: Throwable,
-        itemExists: Boolean = true
+        itemExists: Boolean = true,
+        isDash: Boolean = false
     ): String = when (e) {
-        is ProxyPausedException -> proxyPausedMessage
+        is ProxyPausedException ->
+            proxyPausedMessage(if (isDash) "DASH" else "HLS")
+        is DashException -> e.message
+            ?: "Não foi possível baixar este vídeo DASH. Tente de novo."
         is HlsException -> e.message
-            ?: "Não foi possível baixar este vídeo HLS. Tente de novo."
+            ?: "Não foi possível baixar este vídeo " +
+                "${if (isDash) "DASH" else "HLS"}. Tente de novo."
         is BlockedTargetException ->
             "Um pedaço deste vídeo aponta para a sua rede local a " +
                 "partir de uma página pública e foi barrado por " +
                 "segurança. Baixe pela página original do vídeo."
+        is DowngradeRedirectException ->
+            "O servidor tentou rebaixar este vídeo " +
+                "${if (isDash) "DASH" else "HLS"} de um endereço " +
+                "seguro (https) para um sem segurança (http), e o " +
+                "FluxDL não baixa o conteúdo rebaixado. Tente outro " +
+                "link do mesmo vídeo."
         is HttpStatusException ->
             hlsHttpErrorMessage(e.code, itemExists)
         is IllegalStateException ->
@@ -2982,8 +3800,10 @@ object HlsRuntime {
                     msg.startsWith("O download foi excluído") ||
                     msg.startsWith("Atualizar o link não vale") ||
                     msg.startsWith("Link DASH") ||
-                    msg.startsWith("Neste vídeo HLS")
-            } ?: "Não foi possível baixar este vídeo HLS. Toque em " +
+                    msg.startsWith("Neste vídeo HLS") ||
+                    msg.startsWith("Neste vídeo DASH")
+            } ?: "Não foi possível baixar este vídeo " +
+                "${if (isDash) "DASH" else "HLS"}. Toque em " +
                 "tentar de novo."
         is IncompleteException ->
             "Um pedaço do vídeo veio incompleto e o download parou. " +
@@ -3002,7 +3822,8 @@ object HlsRuntime {
                 "já baixados não rebaixam."
         }
         else ->
-            "Não foi possível baixar este vídeo HLS. Toque em tentar " +
+            "Não foi possível baixar este vídeo " +
+                "${if (isDash) "DASH" else "HLS"}. Toque em tentar " +
                 "de novo."
     }
 }

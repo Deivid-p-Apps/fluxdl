@@ -6,7 +6,7 @@ package com.deividpapps.fluxdl.data
  * de cookie/DNS, invalidação do cookie capturado, desfecho de uma
  * falha do worker (pausa/cancelar nunca viram FAILED), limpeza de
  * estado órfão e quando vale rebuscar a chave AES-128 uma vez.
- * O runtime (service/HlsRuntime.kt) só aplica; a regra mora aqui.
+ * O runtime (service/SegmentRuntime.kt) só aplica; a regra mora aqui.
  */
 
 // -----------------------------------------------------------------

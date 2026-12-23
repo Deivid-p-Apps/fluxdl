@@ -19,14 +19,15 @@ Gerenciador de downloads Android sem anúncios: Kotlin + Compose
 
 ## Produto (não negociável)
 
-- **Lista única**: downloads HTTP e torrents na mesma lista, mesmo
+- **Lista única**: downloads HTTP, torrents, HLS e DASH na mesma lista, mesmo
   card, mesmo detalhe (seções condicionais por tipo), mesmo fluxo
   de adicionar. Tipo é detalhe do item (chip/filtro), nunca uma
   tela separada. Navegação principal é o drawer (Downloads,
   Navegador, Importar/Exportar, Configurações, categorias).
 - **Motores separados por dentro**: HTTP (Rust tokio/reqwest,
-  SQLite) e torrent (librqbit) não se misturam; unificação é só
-  UI/Kotlin. Quem só usa download comum não sobe sessão/DHT torrent.
+  SQLite), torrent (librqbit) e segmentos HLS/DASH (Kotlin,
+  `SegmentRuntime`) não se misturam; unificação é só UI/Kotlin.
+  Quem só usa download comum não sobe sessão/DHT torrent.
 - **Nunca baixar sozinho**: clipboard, intent, importação e
   navegador só oferecem/abrem o fluxo com confirmação. Prévia de
   torrent busca metadados (expõe IP) só após toque explícito, e o

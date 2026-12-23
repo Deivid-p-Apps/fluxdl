@@ -22,6 +22,7 @@ import com.deividpapps.fluxdl.data.hlsByteRangeSane
 import com.deividpapps.fluxdl.data.hlsCookieAllowedForHop
 import com.deividpapps.fluxdl.data.hlsDisplayUrl
 import com.deividpapps.fluxdl.data.hlsHeadersAfterRedirectHop
+import com.deividpapps.fluxdl.data.segmentRedirectDowngrade
 import com.deividpapps.fluxdl.data.hlsInitSignatureOk
 import com.deividpapps.fluxdl.data.hlsOriginKey
 import com.deividpapps.fluxdl.data.hlsSegmentSignatureOk
@@ -755,6 +756,39 @@ class HlsPlaylistTest {
                 currentUrl = "https://cdn.exemplo.com/b.ts"
             )
         )
+        // Redirect https->http é downgrade recusado pelo motor
+        // (manifesto/pedaço, HLS e DASH); os outros saltos seguem.
+        assertTrue(
+            segmentRedirectDowngrade(
+                "https://cdn.exemplo.com/a.ts",
+                "http://cdn.exemplo.com/a.ts"
+            )
+        )
+        assertTrue(
+            segmentRedirectDowngrade(
+                "HTTPS://cdn.exemplo.com/a.ts",
+                "http://outro.exemplo.com/a.ts"
+            )
+        )
+        assertFalse(
+            segmentRedirectDowngrade(
+                "http://cdn.exemplo.com/a.ts",
+                "https://cdn.exemplo.com/a.ts"
+            )
+        )
+        assertFalse(
+            segmentRedirectDowngrade(
+                "https://cdn.exemplo.com/a.ts",
+                "https://outro.exemplo.com/a.ts"
+            )
+        )
+        assertFalse(
+            segmentRedirectDowngrade(
+                "http://cdn.exemplo.com/a.ts",
+                "http://outro.exemplo.com/a.ts"
+            )
+        )
+        assertFalse(segmentRedirectDowngrade("lixo", "http://x/a.ts"))
         // Cookie herdado sai dos headers no downgrade de salto.
         val headers = mapOf(
             "Cookie" to "sessao=segredo", "User-Agent" to "UA"

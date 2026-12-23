@@ -223,7 +223,7 @@ fun FluxAppRoute(
         // não muda sob o usuário com downloads atualizando.
         var exportSnapshot by remember { mutableStateOf<String?>(null) }
         var exportExcludedTorrents by remember { mutableIntStateOf(0) }
-        var exportExcludedHls by remember { mutableIntStateOf(0) }
+        var exportExcludedSegments by remember { mutableIntStateOf(0) }
         // Magnet vindo da importação: mesma fila do pendingTorrent,
         // abre o fluxo único de novo download sem buscar metadados
         // até o usuário tocar em Ver arquivos.
@@ -598,7 +598,7 @@ fun FluxAppRoute(
                                 feedback(
                                     when {
                                         state.torrents.isNotEmpty() &&
-                                            state.hlsDownloads
+                                            state.segmentDownloads
                                                 .isNotEmpty() ->
                                             resources.getString(
                                                 R.string
@@ -609,7 +609,7 @@ fun FluxAppRoute(
                                                 R.string
                                                     .export_only_torrents
                                             )
-                                        state.hlsDownloads.isNotEmpty() ->
+                                        state.segmentDownloads.isNotEmpty() ->
                                             resources.getString(
                                                 R.string.export_only_hls
                                             )
@@ -619,8 +619,8 @@ fun FluxAppRoute(
                             } else {
                                 exportExcludedTorrents =
                                     state.torrents.size
-                                exportExcludedHls =
-                                    state.hlsDownloads.size
+                                exportExcludedSegments =
+                                    state.segmentDownloads.size
                                 exportSnapshot = text
                             }
                         }
@@ -962,7 +962,7 @@ fun FluxAppRoute(
                 linkCount = exportText.count { it == '\n' } + 1,
                 exportText = exportText,
                 excludedTorrentCount = exportExcludedTorrents,
-                excludedHlsCount = exportExcludedHls,
+                excludedSegmentCount = exportExcludedSegments,
                 onDismiss = { exportSnapshot = null },
                 onFeedback = feedback
             )

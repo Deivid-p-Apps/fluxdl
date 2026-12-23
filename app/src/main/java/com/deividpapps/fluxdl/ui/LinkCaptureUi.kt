@@ -625,7 +625,7 @@ fun ExportLinksDialog(
     // magnet/trackers e a fonte HLS guardada é só exibível, sem
     // token): quem fica fora é dito na tela, nunca omitido.
     excludedTorrentCount: Int = 0,
-    excludedHlsCount: Int = 0,
+    excludedSegmentCount: Int = 0,
     onDismiss: () -> Unit,
     onFeedback: (String) -> Unit
 ) {
@@ -650,12 +650,12 @@ fun ExportLinksDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (excludedHlsCount > 0) {
+                if (excludedSegmentCount > 0) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         stringResource(
                             R.string.export_hls_excluded,
-                            excludedHlsCount
+                            excludedSegmentCount
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

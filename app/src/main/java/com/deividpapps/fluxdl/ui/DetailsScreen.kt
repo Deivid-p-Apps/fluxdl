@@ -62,6 +62,8 @@ import com.deividpapps.fluxdl.data.ratio
 import com.deividpapps.fluxdl.data.toUnified
 import com.deividpapps.fluxdl.data.hlsItemKey
 import com.deividpapps.fluxdl.data.toUnifiedHls
+import com.deividpapps.fluxdl.data.dashItemKey
+import com.deividpapps.fluxdl.data.toUnifiedDash
 import com.deividpapps.fluxdl.data.torrentItemKey
 import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
@@ -74,11 +76,11 @@ import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import org.json.JSONObject
 
 /**
- * Detalhe único da lista: mesma tela para HTTP, torrent e HLS, com
- * seções condicionais por tipo (segmentos/SHA/headers/URL no HTTP;
- * peers/seed/arquivos/ratio no torrent; segmentos/formato no HLS,
- * sem atualizar link). [itemKey] é a chave da lista única
- * (http:<id> / torrent:<id> / hls:<id>).
+ * Detalhe único da lista: mesma tela para HTTP, torrent, HLS e
+ * DASH, com seções condicionais por tipo (segmentos/SHA/headers/URL
+ * no HTTP; peers/seed/arquivos/ratio no torrent; segmentos/formato
+ * no HLS/DASH, sem atualizar link). [itemKey] é a chave da lista
+ * única (http:<id> / torrent:<id> / hls:<id> / dash:<id>).
  */
 @Composable
 fun DetailsScreen(
@@ -91,16 +93,18 @@ fun DetailsScreen(
 ) {
     // Sem prefixo = id HTTP cru gravado por versão anterior.
     val httpItem = if (!itemKey.startsWith("torrent:") &&
-        !itemKey.startsWith("hls:")
+        !itemKey.startsWith("hls:") && !itemKey.startsWith("dash:")
     ) {
         val id = itemKey.removePrefix("http:")
         state.downloads.firstOrNull { it.id == id }
     } else {
         null
     }
-    val hlsItem = if (itemKey.startsWith("hls:")) {
-        val id = itemKey.removePrefix("hls:")
-        state.hlsDownloads.firstOrNull { it.id == id }
+    val segmentItem = if (itemKey.startsWith("hls:") ||
+        itemKey.startsWith("dash:")
+    ) {
+        val id = itemKey.substringAfter(':')
+        state.segmentDownloads.firstOrNull { it.id == id }
     } else {
         null
     }
@@ -112,8 +116,10 @@ fun DetailsScreen(
     }
     when {
         httpItem != null -> HttpDetails(state, vm, httpItem, onOpenFile, onBack)
-        hlsItem != null -> HttpDetails(
-            state, vm, hlsItem, onOpenFile, onBack, isHls = true
+        segmentItem != null -> HttpDetails(
+            state, vm, segmentItem, onOpenFile, onBack,
+            isHls = itemKey.startsWith("hls:"),
+            isDash = itemKey.startsWith("dash:")
         )
         torrentItem != null -> TorrentDetails(
             state, vm, torrentItem, onBack, onFeedback
@@ -154,13 +160,15 @@ private fun HttpDetails(
     item: UiDownload,
     onOpenFile: (UiDownload) -> Unit,
     onBack: () -> Unit,
-    isHls: Boolean = false
+    isHls: Boolean = false,
+    isDash: Boolean = false
 ) {
+    val isSegment = isHls || isDash
     // Mapa de segmentos vivo enquanto baixa: carregar uma vez só
     // congelava o mapa no instante em que a tela abriu. HLS não tem
     // mapa de chunks: o resumo de segmentos abaixo é a verdade dele.
     LaunchedEffect(item.id, item.status) {
-        if (isHls) return@LaunchedEffect
+        if (isSegment) return@LaunchedEffect
         vm.loadChunkMap(item.id)
         while (item.isActive) {
             kotlinx.coroutines.delay(1_000)
@@ -173,14 +181,18 @@ private fun HttpDetails(
     var deleteFile by remember { mutableStateOf(false) }
 
     UnifiedDetailLayout(
-        item = if (isHls) item.toUnifiedHls() else item.toUnified(),
+        item = when {
+            isDash -> item.toUnifiedDash()
+            isHls -> item.toUnifiedHls()
+            else -> item.toUnified()
+        },
         segments = item.segmentsTotal,
         errorText = item.error?.let { humanizeEngineText(it) },
         infoText = item.message?.let { humanizeEngineText(it) },
         headerExtra = {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = if (isHls) {
+                text = if (isSegment) {
                     stringResource(
                         R.string.segments_summary,
                         item.segmentsDone, item.segmentsTotal
@@ -199,8 +211,11 @@ private fun HttpDetails(
             SectionCard(title = stringResource(R.string.connection_map)) {
                 SpeedLineGraph(
                     state.histories[
-                        if (isHls) hlsItemKey(item.id)
-                        else httpItemKey(item.id)
+                        when {
+                            isDash -> dashItemKey(item.id)
+                            isHls -> hlsItemKey(item.id)
+                            else -> httpItemKey(item.id)
+                        }
                     ].orEmpty(),
                     Modifier.padding(bottom = 8.dp)
                 )
@@ -292,7 +307,7 @@ private fun HttpDetails(
                     stringResource(R.string.folder),
                     folderDisplayName(item.outputUri, item.outputPath)
                 )
-                if (isHls) {
+                if (isSegment) {
                     // Formato/qualidade/duração vão no log abaixo;
                     // ETag/SHA/prioridade são do motor HTTP e não
                     // fingimos que existem aqui.
@@ -320,7 +335,7 @@ private fun HttpDetails(
                         }
                     )
                 }
-                if (!isHls && item.scheduledAtMs > 0) {
+                if (!isSegment && item.scheduledAtMs > 0) {
                     InfoRow(
                         stringResource(R.string.schedule),
                         java.text.DateFormat.getDateTimeInstance().format(item.scheduledAtMs)
@@ -396,9 +411,9 @@ private fun HttpDetails(
                 else -> Unit
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // HLS sem atualizar link: qualidade/segmentos nascem
-                // da playlist; baixar de novo é pela página.
-                if (!isHls) FilledTonalButton(
+                // HLS/DASH sem atualizar link: qualidade/segmentos
+                // nascem do manifesto; baixar de novo é pela página.
+                if (!isSegment) FilledTonalButton(
                     onClick = { showUpdate = true },
                     // Concluído: atualizar o link reenfileirava e baixava
                     // de novo por cima do arquivo pronto.
@@ -461,7 +476,7 @@ private fun HttpDetails(
         dialogs = {
         // Se concluiu com o diálogo aberto, não confirma por cima do
         // arquivo pronto (o botão já desabilita em COMPLETED).
-        if (showUpdate && !isHls && item.status != "COMPLETED") {
+        if (showUpdate && !isSegment && item.status != "COMPLETED") {
             UpdateLinkDialog(
                 initialUrl = item.url,
                 onDismiss = { showUpdate = false },
@@ -479,6 +494,19 @@ private fun HttpDetails(
                 text = {
                     Column {
                         Text(item.fileName, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        // DASH em dois arquivos: o áudio ao lado
+                        // também sai com "excluir arquivo" — nomeia.
+                        item.secondaryFileName?.let { secondary ->
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(
+                                    R.string.delete_secondary_file_note,
+                                    secondary
+                                ),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                         DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                     }
@@ -763,6 +791,10 @@ private fun UnifiedDetailLayout(
                             if (item.kind == ItemKind.HLS) {
                                 Spacer(Modifier.width(6.dp))
                                 HlsKindChip()
+                            }
+                            if (item.kind == ItemKind.DASH) {
+                                Spacer(Modifier.width(6.dp))
+                                DashKindChip()
                             }
                         }
                     }

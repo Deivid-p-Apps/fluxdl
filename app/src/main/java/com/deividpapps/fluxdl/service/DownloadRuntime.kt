@@ -323,7 +323,7 @@ object DownloadRuntime {
         if (!terminal) {
             if (engine == null) return
             val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
-                HlsRuntime.hasActive.value
+                SegmentRuntime.hasActive.value
             val backgroundDue = if (anyPending) {
                 System.currentTimeMillis() - lastBackgroundEnsureMs >= 5_000
             } else {
@@ -504,7 +504,7 @@ object DownloadRuntime {
         // FGS/job).
         val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
             TorrentRuntime.hasActive.value ||
-            HlsRuntime.hasActive.value
+            SegmentRuntime.hasActive.value
         if (!anyPending) {
             if (backgroundEnsured) {
                 backgroundEnsured = false

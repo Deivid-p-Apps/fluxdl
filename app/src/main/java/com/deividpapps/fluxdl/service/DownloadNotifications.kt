@@ -54,20 +54,21 @@ object DownloadNotifications {
         list: List<DownloadSnapshot>,
         showProgress: Boolean = true,
         torrentSummary: String? = null,
-        hlsSummary: String? = null,
-        hlsActionId: String? = null,
-        hlsQueuedCount: Int = 0
+        segmentSummary: String? = null,
+        segmentActionId: String? = null,
+        segmentQueuedCount: Int = 0,
+        segmentKind: String? = null
     ): Notification {
         val actives = list.filter { it.status == "DOWNLOADING" || it.status == "VERIFYING" }
         val current = actives.maxByOrNull { it.speedBps } ?: actives.firstOrNull()
         val paused = list.filter { it.status == "PAUSED" }
-        // Fila conta HTTP + HLS: HLS QUEUED não some nem finge ativo.
+        // Fila conta HTTP + segmentos: QUEUED não some nem finge ativo.
         val queued = list.count {
             it.status == "QUEUED" || it.status == "SCHEDULED"
-        } + hlsQueuedCount
-        val hlsQueuedSuffix = if (hlsQueuedCount > 0) {
+        } + segmentQueuedCount
+        val segmentQueuedSuffix = if (segmentQueuedCount > 0) {
             " • " + context.getString(
-                R.string.notif_hls_queued, hlsQueuedCount
+                R.string.notif_hls_queued, segmentQueuedCount
             )
         } else {
             ""
@@ -108,7 +109,7 @@ object DownloadNotifications {
                 builder.setContentText(
                     "${formatBytes(current.downloadedBytes)} / ${formatBytes(current.totalBytes)}" +
                         " • ${formatSpeed(current.speedBps)} • ${formatDuration(current.etaSeconds)}" +
-                        hlsQueuedSuffix
+                        segmentQueuedSuffix
                 )
                 if (current.totalBytes > 0) {
                     builder.setProgress(100, pct, false)
@@ -121,7 +122,7 @@ object DownloadNotifications {
                 val totalSpeed = actives.sumOf { it.speedBps }
                 builder.setContentText(
                     "${formatSpeed(totalSpeed)} • $queued ${context.getString(R.string.queued)}" +
-                        hlsQueuedSuffix
+                        segmentQueuedSuffix
                 )
                 builder.setProgress(0, 0, true)
             }
@@ -130,11 +131,20 @@ object DownloadNotifications {
                 builder.setContentText(torrentSummary)
                 builder.setProgress(0, 0, true)
             }
-            hlsSummary != null && actives.isEmpty() -> {
+            segmentSummary != null && actives.isEmpty() -> {
+                // Título pelo tipo real: DASH não é "Vídeo HLS", e
+                // HLS+DASH juntos ("MIXED") ganham título genérico
+                // — nunca o tipo do primeiro ativo da lista.
                 builder.setContentTitle(
-                    context.getString(R.string.hls_video_title)
+                    context.getString(
+                        when (segmentKind) {
+                            "DASH" -> R.string.dash_video_title
+                            "MIXED" -> R.string.segment_video_title
+                            else -> R.string.hls_video_title
+                        }
+                    )
                 )
-                builder.setContentText(hlsSummary + hlsQueuedSuffix)
+                builder.setContentText(segmentSummary + segmentQueuedSuffix)
                 builder.setProgress(0, 0, true)
             }
             queued > 0 -> {
@@ -165,15 +175,15 @@ object DownloadNotifications {
                 actionPi(context, NotificationActionReceiver.ACTION_CANCEL, current.id)
             )
         }
-        // Só HLS ativo: pausar/cancelar também pela notificação.
-        if (showProgress && current == null && hlsActionId != null) {
+        // Só vídeo em partes ativo: pausar/cancelar pela notificação.
+        if (showProgress && current == null && segmentActionId != null) {
             builder.addAction(
                 0, context.getString(R.string.notif_action_pause),
-                actionPi(context, NotificationActionReceiver.ACTION_PAUSE, hlsActionId)
+                actionPi(context, NotificationActionReceiver.ACTION_PAUSE, segmentActionId)
             )
             builder.addAction(
                 0, context.getString(R.string.notif_action_cancel),
-                actionPi(context, NotificationActionReceiver.ACTION_CANCEL, hlsActionId)
+                actionPi(context, NotificationActionReceiver.ACTION_CANCEL, segmentActionId)
             )
         }
         if (showProgress) paused.firstOrNull()?.let { firstPaused ->
@@ -190,9 +200,10 @@ object DownloadNotifications {
         list: List<DownloadSnapshot>,
         showProgress: Boolean = true,
         torrentSummary: String? = null,
-        hlsSummary: String? = null,
-        hlsActionId: String? = null,
-        hlsQueuedCount: Int = 0
+        segmentSummary: String? = null,
+        segmentActionId: String? = null,
+        segmentQueuedCount: Int = 0,
+        segmentKind: String? = null
     ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
@@ -200,7 +211,8 @@ object DownloadNotifications {
                 DownloadForegroundService.NOTIF_ID,
                 build(
                     context, list, showProgress, torrentSummary,
-                    hlsSummary, hlsActionId, hlsQueuedCount
+                    segmentSummary, segmentActionId,
+                    segmentQueuedCount, segmentKind
                 )
             )
         } catch (e: Exception) {

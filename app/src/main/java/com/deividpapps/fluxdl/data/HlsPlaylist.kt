@@ -7,7 +7,7 @@ import java.util.Locale
  * Parser HLS puro (JVM, sem android.*): master playlist (variantes e
  * renditions de áudio) e media playlist (segmentos, chave AES-128,
  * init fMP4, byte-range). É a base testável do ciclo "HLS tocável":
- * o download em si mora em service/HlsRuntime.kt.
+ * o download em si mora em service/SegmentRuntime.kt.
  *
  * Recusas honestas, nunca fingimento:
  * - live (sem EXT-X-ENDLIST): não é arquivo fechado, recusado;
@@ -20,7 +20,7 @@ import java.util.Locale
  * Tetos sãos contra playlist hostil/gigante: texto, linhas, variantes,
  * segmentos, chaves e inits têm limite; estourar é erro humano, não OOM.
  *
- * Mensagens PT-BR aqui (e no HlsRuntime) fora do strings.xml, como as
+ * Mensagens PT-BR aqui (e no SegmentRuntime) fora do strings.xml, como as
  * do ErrorText/store de filtros: o parser é puro/JVM sem Context e o
  * erro do motor é persistido no estado do download — strings.xml
  * exigiria Context no parser e re-localizar erro já gravado. A UI
@@ -373,7 +373,7 @@ fun hlsVariantLabel(variant: HlsVariant): String {
     return parts.joinToString(" • ").ifBlank { "Qualidade única" }
 }
 
-private fun friendlyCodecs(codecs: String?): String? {
+internal fun friendlyCodecs(codecs: String?): String? {
     if (codecs.isNullOrBlank()) return null
     val names = codecs.split(',').map { raw ->
         val codec = raw.trim().lowercase(Locale.ROOT)
@@ -740,9 +740,21 @@ fun hlsCookieAllowedForHop(
 }
 
 /**
+ * Salto de redirect é downgrade de conteúdo (https->http)? O
+ * motor de segmentos RECUSA esse salto (manifesto, init, chave e
+ * pedaço, HLS e DASH): seguir desceria o vídeo p/ texto claro.
+ * http->https, https->https e http->http seguem normais — quem
+ * começou http não é rebaixado por continuar http.
+ */
+fun segmentRedirectDowngrade(fromUrl: String, toUrl: String): Boolean =
+    schemeFromUrl(fromUrl) == "https" && schemeFromUrl(toUrl) == "http"
+
+/**
  * Headers sem Cookie quando o salto é downgrade https->http: o Cookie
  * herdado dos headers capturados também não desce para texto puro,
  * mesmo com âncora http (a comparação com a âncora não vê o salto).
+ * Defesa em profundidade: o fetch recusa o salto antes, mas a
+ * regra continua valendo p/ qualquer outro chamador.
  */
 fun hlsHeadersAfterRedirectHop(
     headers: Map<String, String>,
@@ -750,8 +762,7 @@ fun hlsHeadersAfterRedirectHop(
     currentUrl: String
 ): Map<String, String> {
     val downgrade = previousUrl != null &&
-        schemeFromUrl(previousUrl) == "https" &&
-        schemeFromUrl(currentUrl) == "http"
+        segmentRedirectDowngrade(previousUrl, currentUrl)
     if (!downgrade) return headers
     return headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
 }

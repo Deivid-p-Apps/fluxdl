@@ -197,11 +197,18 @@ fun TorrentKindChip() {
 }
 
 /**
- * Marca discreta do vídeo HLS no card/detalhe únicos (mesma anatomia
- * do chip Torrent): o formato real (TS/MP4) vai na mensagem do item.
+ * Marca discreta do vídeo em partes (HLS/DASH) no card/detalhe
+ * únicos (mesma anatomia do chip Torrent): o formato real vai na
+ * mensagem do item.
  */
 @Composable
-fun HlsKindChip() {
+fun HlsKindChip() = SegmentKindChip(R.string.hls_kind)
+
+@Composable
+fun DashKindChip() = SegmentKindChip(R.string.dash_kind)
+
+@Composable
+private fun SegmentKindChip(labelRes: Int) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -218,7 +225,7 @@ fun HlsKindChip() {
             )
             Spacer(Modifier.width(4.dp))
             Text(
-                text = stringResource(R.string.hls_kind),
+                text = stringResource(labelRes),
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1

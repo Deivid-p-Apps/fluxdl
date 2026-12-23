@@ -11,7 +11,7 @@ enum class DetectedMediaKind { VIDEO, HLS, DASH }
  * Vídeo detectado na página (estilo 1DM). [sizeBytes]/[durationSeconds] só
  * quando conhecidos de verdade — null é exibido como desconhecido, nunca
  * estimado. HLS abre escolha de qualidade e baixa os segmentos
- * (HlsRuntime); DASH ainda é só o manifesto (declarado na folha).
+ * e DASH abrem escolha de qualidade (SegmentRuntime).
  */
 data class DetectedVideo(
     val url: String,

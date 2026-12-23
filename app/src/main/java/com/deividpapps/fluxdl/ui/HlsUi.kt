@@ -40,7 +40,7 @@ import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatVideoDuration
 import com.deividpapps.fluxdl.data.hlsEstimatedBytes
 import com.deividpapps.fluxdl.data.hlsVariantLabel
-import com.deividpapps.fluxdl.service.HlsRuntime
+import com.deividpapps.fluxdl.service.SegmentRuntime
 import kotlinx.coroutines.launch
 
 /**
@@ -68,7 +68,7 @@ internal fun HlsQualityPicker(
     val scope = rememberCoroutineScope()
     var loading by remember(url) { mutableStateOf(true) }
     var inspect by remember(url) {
-        mutableStateOf<HlsRuntime.InspectResult?>(null)
+        mutableStateOf<SegmentRuntime.InspectResult?>(null)
     }
     var error by remember(url) { mutableStateOf<String?>(null) }
     // Erro ao adicionar não apaga a seleção nem a lista de qualidades.
