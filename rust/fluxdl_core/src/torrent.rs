@@ -22,10 +22,9 @@ use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
-use librqbit::torrent_state::stats::TorrentStatsState;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig,
+    SessionPersistenceConfig, TorrentStatsState,
 };
 
 use crate::model::redact_secrets;
@@ -281,8 +280,14 @@ impl TorrentEngine {
         if torrent_bytes.is_none() {
             if let Some(hash) = magnet_info_hash_hex(&source) {
                 let existing = session.with_torrents(|it| {
-                    it.find(|(_, h)| h.info_hash().as_string() == hash)
-                        .map(|(_, h)| h.clone())
+                    let mut found = None;
+                    for (_, h) in it {
+                        if h.info_hash().as_string() == hash {
+                            found = Some(h.clone());
+                            break;
+                        }
+                    }
+                    found
                 });
                 if let Some(handle) = existing {
                     let snap = snapshot_of(&handle);
@@ -331,7 +336,7 @@ impl TorrentEngine {
                     .info
                     .name
                     .as_ref()
-                    .map(|n| String::from_utf8_lossy(n.as_slice()).into_owned())
+                    .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "Torrent sem nome".to_string());
                 Ok(TorrentPreview {
