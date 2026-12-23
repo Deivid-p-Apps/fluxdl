@@ -126,7 +126,7 @@ jobs:
           tool: cargo-ndk
 
       - name: Conferir cargo-ndk
-        run: cargo-ndk --version
+        run: cargo ndk --version
 
       - name: Publicar log instalacao cargo-ndk
         if: always()
