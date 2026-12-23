@@ -37,12 +37,14 @@ import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.HourglassEmpty
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -89,6 +91,12 @@ fun statusResId(status: String): Int = when (status) {
     "COMPLETED" -> R.string.status_completed
     "FAILED" -> R.string.status_failed
     "CANCELLED" -> R.string.status_cancelled
+    // Status do torrent na mesma lista/detalhe (chip único).
+    "LIVE" -> R.string.torrent_status_live
+    "INITIALIZING" -> R.string.torrent_status_initializing
+    "SEEDING" -> R.string.torrent_status_seeding
+    "FINISHED" -> R.string.torrent_status_finished
+    "ERROR" -> R.string.torrent_status_error
     else -> R.string.status_queued
 }
 
@@ -101,6 +109,10 @@ fun statusIcon(status: String): ImageVector = when (status) {
     "COMPLETED" -> Icons.Filled.CheckCircle
     "FAILED" -> Icons.Filled.Error
     "CANCELLED" -> Icons.Filled.WarningAmber
+    "LIVE", "INITIALIZING" -> Icons.Filled.Sync
+    "SEEDING" -> Icons.Filled.Upload
+    "FINISHED" -> Icons.Filled.CheckCircle
+    "ERROR" -> Icons.Filled.Error
     else -> Icons.Filled.HourglassEmpty
 }
 
@@ -109,9 +121,10 @@ fun statusIcon(status: String): ImageVector = when (status) {
 fun StatusChip(status: String) {
     val scheme = MaterialTheme.colorScheme
     val (bgTarget, fgTarget) = when (status) {
-        "DOWNLOADING", "VERIFYING" -> scheme.primaryContainer to scheme.onPrimaryContainer
-        "COMPLETED" -> scheme.secondaryContainer to scheme.onSecondaryContainer
-        "FAILED" -> scheme.errorContainer to scheme.onErrorContainer
+        "DOWNLOADING", "VERIFYING", "LIVE", "INITIALIZING", "SEEDING" ->
+            scheme.primaryContainer to scheme.onPrimaryContainer
+        "COMPLETED", "FINISHED" -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        "FAILED", "ERROR" -> scheme.errorContainer to scheme.onErrorContainer
         "PAUSED" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
         else -> scheme.surfaceVariant to scheme.onSurfaceVariant
     }
@@ -144,6 +157,37 @@ fun StatusChip(status: String) {
             Text(
                 text = stringResource(statusResId(status)),
                 color = fg,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
+ * Tipo como detalhe discreto do card único: só o torrent ganha
+ * marca (download comum é o padrão e não precisa de rótulo).
+ */
+@Composable
+fun TorrentKindChip() {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        shape = RoundedCornerShape(50)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Hub,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = stringResource(R.string.torrent_kind),
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1
@@ -227,27 +271,57 @@ fun CategoryBadge(category: DownloadCategory, modifier: Modifier = Modifier, siz
  */
 @Composable
 fun SegmentedProgress(download: UiDownload, modifier: Modifier = Modifier, height: Dp = 8.dp) {
+    SegmentedProgress(
+        status = download.status,
+        downloadedBytes = download.downloadedBytes,
+        totalBytes = download.totalBytes,
+        segments = download.segmentsTotal,
+        isActive = download.isActive,
+        modifier = modifier,
+        height = height
+    )
+}
+
+/**
+ * Mesma barra para o item da lista única (torrent sem marcas de
+ * segmento: [segments] 0/1 não desenha ticks). Visual idêntico ao
+ * do download HTTP — tipo é detalhe, não outra anatomia.
+ */
+@Composable
+fun SegmentedProgress(
+    status: String,
+    downloadedBytes: Long,
+    totalBytes: Long,
+    segments: Int,
+    isActive: Boolean,
+    modifier: Modifier = Modifier,
+    height: Dp = 8.dp
+) {
     val scheme = MaterialTheme.colorScheme
     val track = scheme.surfaceVariant
-    val fillTarget = when (download.status) {
-        "COMPLETED" -> scheme.secondary
-        "FAILED" -> scheme.error
+    val fillTarget = when (status) {
+        "COMPLETED", "FINISHED", "SEEDING" -> scheme.secondary
+        "FAILED", "ERROR" -> scheme.error
         "PAUSED" -> scheme.tertiary
         "CANCELLED" -> scheme.outline
         else -> scheme.primary
     }
     val fillState = animateColorAsState(fillTarget, tween(300), label = "progressColor")
     val tick = scheme.background.copy(alpha = 0.55f)
-    val fraction = progressFraction(download.downloadedBytes, download.totalBytes, download.status)
+    val fraction = progressFraction(
+        downloadedBytes, totalBytes,
+        // progressFraction conhece COMPLETED; concluído torrent idem.
+        if (status == "FINISHED" || status == "SEEDING") "COMPLETED" else status
+    )
     val animatedFractionState = animateFloatAsState(
         targetValue = fraction ?: 0f,
         animationSpec = tween(450),
         label = "progressFraction"
     )
-    if (fraction == null && download.isActive) {
+    if (fraction == null && isActive) {
         IndeterminateProgress(
             track = track, fillState = fillState, tick = tick,
-            segments = download.segmentsTotal, modifier = modifier, height = height
+            segments = segments, modifier = modifier, height = height
         )
         return
     }
@@ -274,7 +348,7 @@ fun SegmentedProgress(download: UiDownload, modifier: Modifier = Modifier, heigh
                 size = Size((w * animatedFraction).coerceAtLeast(h), h)
             )
         }
-        drawSegmentTicks(tick, download.segmentsTotal)
+        drawSegmentTicks(tick, segments)
     }
 }
 

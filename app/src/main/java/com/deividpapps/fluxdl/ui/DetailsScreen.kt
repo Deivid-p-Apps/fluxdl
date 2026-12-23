@@ -2,6 +2,7 @@ package com.deividpapps.fluxdl.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,7 +52,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.core.TorrentSnapshot
+import com.deividpapps.fluxdl.data.ItemKind
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.UnifiedItem
+import com.deividpapps.fluxdl.data.httpItemKey
+import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
+import com.deividpapps.fluxdl.data.ratio
+import com.deividpapps.fluxdl.data.toUnified
+import com.deividpapps.fluxdl.data.torrentItemKey
 import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatLogText
@@ -61,27 +71,39 @@ import com.deividpapps.fluxdl.data.formatSpeed
 import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import org.json.JSONObject
 
+/**
+ * Detalhe único da lista: mesma tela para HTTP e torrent, com
+ * seções condicionais por tipo (segmentos/SHA/headers/URL no HTTP;
+ * peers/seed/arquivos/ratio no torrent). [itemKey] é a chave da
+ * lista única (http:<id> / torrent:<id>).
+ */
 @Composable
 fun DetailsScreen(
     state: FluxUiState,
     vm: FluxViewModel,
-    downloadId: String,
+    itemKey: String,
     onOpenFile: (UiDownload) -> Unit,
-    onBack: () -> Unit = {}
+    onBack: () -> Unit = {},
+    onFeedback: (String) -> Unit = {}
 ) {
-    val item = state.downloads.firstOrNull { it.id == downloadId }
-    // Mapa de segmentos vivo enquanto baixa: carregar uma vez só
-    // congelava o mapa no instante em que a tela abriu.
-    LaunchedEffect(downloadId, item?.status) {
-        vm.loadChunkMap(downloadId)
-        while (item?.isActive == true) {
-            kotlinx.coroutines.delay(1_000)
-            vm.loadChunkMap(downloadId)
-        }
+    val httpItem = if (itemKey.startsWith("torrent:")) {
+        null
+    } else {
+        val id = itemKey.removePrefix("http:")
+        state.downloads.firstOrNull { it.id == id }
     }
-
-    if (item == null) {
-        if (state.loading) {
+    val torrentItem = if (itemKey.startsWith("torrent:")) {
+        val id = itemKey.removePrefix("torrent:").toLongOrNull()
+        state.torrents.firstOrNull { it.id == id }
+    } else {
+        null
+    }
+    when {
+        httpItem != null -> HttpDetails(state, vm, httpItem, onOpenFile, onBack)
+        torrentItem != null -> TorrentDetails(
+            state, vm, torrentItem, onBack, onFeedback
+        )
+        state.loading || state.torrentLoading -> {
             Column(
                 Modifier.fillMaxSize().padding(24.dp),
                 verticalArrangement = Arrangement.Center,
@@ -94,9 +116,10 @@ fun DetailsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-        } else {
-            // Item excluído com a tela aberta: estado claro com saída,
-            // nunca spinner eterno.
+        }
+        else -> {
+            // Item excluído com a tela aberta: estado claro com
+            // saída, nunca spinner eterno.
             EmptyState(
                 icon = Icons.Filled.Download,
                 title = stringResource(R.string.download_not_found),
@@ -106,15 +129,560 @@ fun DetailsScreen(
                 modifier = Modifier.fillMaxSize()
             )
         }
-        return
+    }
+}
+
+@Composable
+private fun HttpDetails(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    item: UiDownload,
+    onOpenFile: (UiDownload) -> Unit,
+    onBack: () -> Unit
+) {
+    // Mapa de segmentos vivo enquanto baixa: carregar uma vez só
+    // congelava o mapa no instante em que a tela abriu.
+    LaunchedEffect(item.id, item.status) {
+        vm.loadChunkMap(item.id)
+        while (item.isActive) {
+            kotlinx.coroutines.delay(1_000)
+            vm.loadChunkMap(item.id)
+        }
     }
 
     var showUpdate by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
     var deleteFile by remember { mutableStateOf(false) }
 
+    UnifiedDetailLayout(
+        item = item.toUnified(),
+        segments = item.segmentsTotal,
+        errorText = item.error?.let { humanizeEngineText(it) },
+        infoText = item.message?.let { humanizeEngineText(it) },
+        headerExtra = {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = stringResource(
+                    R.string.current_connections,
+                    item.connectionsActive, item.connections
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        },
+        sections = {
+            SectionCard(title = stringResource(R.string.connection_map)) {
+                SpeedLineGraph(state.histories[httpItemKey(item.id)].orEmpty(), Modifier.padding(bottom = 8.dp))
+                // Só o mapa DESTE download (troca de tela não mostra o anterior).
+                val chunks = if (state.chunksOwnerId == item.id) {
+                    state.chunks
+                } else {
+                    emptyList()
+                }
+                if (chunks.isEmpty()) {
+                    Text(
+                        text = if (item.segmentsTotal > 0) {
+                            stringResource(
+                                R.string.segments_summary,
+                                item.segmentsDone, item.segmentsTotal
+                            )
+                        } else {
+                            "—"
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = stringResource(
+                            R.string.segments_summary,
+                            item.segmentsDone, item.segmentsTotal
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    var showAllChunks by remember(item.id) { mutableStateOf(false) }
+                    val visibleChunks = if (showAllChunks) chunks else chunks.take(12)
+                    for (chunk in visibleChunks) {
+                        val len = (chunk.endBytes - chunk.startBytes + 1).coerceAtLeast(1)
+                        val pct = (chunk.doneBytes * 100 / len).toInt().coerceIn(0, 100)
+                        Column(Modifier.padding(vertical = 4.dp)) {
+                            Row(Modifier.fillMaxWidth()) {
+                                Text(
+                                    stringResource(R.string.segment_label, chunk.idx + 1),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "${formatBytes(chunk.doneBytes)} / ${formatBytes(len)} • $pct%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            // Reusa a barra segmentada com um download fictício de 1 segmento.
+                            SegmentedProgress(
+                                download = item.copy(
+                                    downloadedBytes = chunk.doneBytes,
+                                    totalBytes = len,
+                                    segmentsTotal = 1
+                                ),
+                                height = 6.dp
+                            )
+                        }
+                    }
+                    if (chunks.size > 12) {
+                        TextButton(onClick = { showAllChunks = !showAllChunks }) {
+                            Icon(
+                                if (showAllChunks) {
+                                    Icons.Filled.ExpandLess
+                                } else {
+                                    Icons.Filled.ExpandMore
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (showAllChunks) {
+                                    stringResource(R.string.show_fewer_segments)
+                                } else {
+                                    stringResource(R.string.show_all_segments, chunks.size)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            SectionCard(title = stringResource(R.string.details)) {
+                InfoRow(stringResource(R.string.url), item.url)
+                InfoRow(
+                    stringResource(R.string.folder),
+                    folderDisplayName(item.outputUri, item.outputPath)
+                )
+                InfoRow(
+                    stringResource(R.string.connections),
+                    "${item.connections} (${if (item.supportsRanges) stringResource(R.string.ranges_yes) else stringResource(R.string.ranges_no)})"
+                )
+                InfoRow("ETag", item.etag ?: "—")
+                InfoRow("Last-Modified", item.lastModified ?: "—")
+                InfoRow("SHA-256", item.actualSha256 ?: item.expectedSha256 ?: "—")
+                InfoRow(
+                    stringResource(R.string.priority),
+                    when (item.priority) {
+                        1 -> stringResource(R.string.priority_high)
+                        -1 -> stringResource(R.string.priority_low)
+                        else -> stringResource(R.string.priority_normal)
+                    }
+                )
+                if (item.scheduledAtMs > 0) {
+                    InfoRow(
+                        stringResource(R.string.schedule),
+                        java.text.DateFormat.getDateTimeInstance().format(item.scheduledAtMs)
+                    )
+                }
+            }
+
+            val headers = remember(item.headersJson) {
+                parseHeaders(item.headersJson).map { (name, value) ->
+                    val masked = maskSensitiveHeaders(mapOf(name to value))[name] ?: value
+                    name to masked
+                }
+            }
+            if (headers.isNotEmpty()) {
+                SectionCard(title = stringResource(R.string.headers)) {
+                    headers.forEach { (name, value) ->
+                        InfoRow(name, value)
+                    }
+                }
+            }
+
+            SectionCard(title = stringResource(R.string.error_log)) {
+                androidx.compose.material3.Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            text = if (item.logText.isBlank()) {
+                                stringResource(R.string.no_log)
+                            } else {
+                                formatLogText(item.logText)
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        )
+                    }
+                }
+            }
+        },
+        actions = {
+            // Ações com hierarquia: uma primária, secundárias tonais, excluir
+            // em cor de erro (nada de sopa de botões com o mesmo peso).
+            when (item.status) {
+                "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
+                    Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                        Icon(Icons.Filled.Pause, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.pause))
+                    }
+                }
+                "PAUSED", "FAILED", "CANCELLED" -> {
+                    Button(onClick = { vm.resume(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.resume))
+                    }
+                }
+                "COMPLETED" -> {
+                    Button(onClick = { onOpenFile(item) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+                        Icon(Icons.Filled.OpenInNew, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.open_file))
+                    }
+                }
+                else -> Unit
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = { showUpdate = true },
+                    // Concluído: atualizar o link reenfileirava e baixava
+                    // de novo por cima do arquivo pronto.
+                    enabled = item.status != "COMPLETED",
+                    modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.update_link), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = { vm.retry(item.id) },
+                    // Retry só onde faz sentido: em DOWNLOADING era no-op e
+                    // em COMPLETED rebaixava o arquivo inteiro.
+                    enabled = item.status in setOf("PAUSED", "FAILED", "CANCELLED"),
+                    modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.retry), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (item.status != "COMPLETED" && item.status != "CANCELLED") {
+                    OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                        Icon(
+                            Icons.Filled.Cancel,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OutlinedButton(
+                    onClick = { showDelete = true },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        },
+        dialogs = {
+        // Se concluiu com o diálogo aberto, não confirma por cima do
+        // arquivo pronto (o botão já desabilita em COMPLETED).
+        if (showUpdate && item.status != "COMPLETED") {
+            UpdateLinkDialog(
+                initialUrl = item.url,
+                onDismiss = { showUpdate = false },
+                onConfirm = { newUrl ->
+                    vm.updateUrl(item.id, newUrl)
+                    showUpdate = false
+                }
+            )
+        }
+
+        if (showDelete) {
+            AlertDialog(
+                onDismissRequest = { showDelete = false },
+                title = { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                text = {
+                    Column {
+                        Text(item.fileName, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(8.dp))
+                        DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            vm.delete(item.id, deleteFile)
+                            showDelete = false
+                            // Item some da lista ao excluir: volta pra Home
+                            // em vez de cair na tela vazia de não encontrado.
+                            onBack()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDelete = false }) {
+                        Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            )
+        }
+        }
+    )
+}
+
+@Composable
+private fun TorrentDetails(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    torrent: TorrentSnapshot,
+    onBack: () -> Unit,
+    onFeedback: (String) -> Unit
+) {
+    var showDelete by remember(torrent.id) { mutableStateOf(false) }
+    var deleteFiles by remember(torrent.id) { mutableStateOf(false) }
+    val seedEnabledMsg = stringResource(R.string.torrent_seed_enabled_feedback)
+    val deletedMsg = stringResource(R.string.torrent_deleted)
+    // Mesma projeção do card: selecionados com fallback para o
+    // total quando nenhum selecionado, % 100 em FINISHED/SEEDING.
+    val unified = torrent.toUnified(firstSeenMs = 0L)
+
+    UnifiedDetailLayout(
+        item = unified,
+        segments = 0,
+        errorText = torrent.error?.let { humanizeTorrentErrorText(it) },
+        sections = {
+            SectionCard(title = stringResource(R.string.torrent_peers_section)) {
+                SpeedLineGraph(
+                    state.histories[torrentItemKey(torrent.id)].orEmpty(),
+                    Modifier.padding(bottom = 8.dp)
+                )
+                if (torrent.status == "SEEDING") {
+                    // Semeando, o gráfico plota o upload — declarado.
+                    Text(
+                        stringResource(R.string.torrent_graph_upload_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
+                InfoRow(
+                    stringResource(R.string.torrent_peers_label),
+                    stringResource(
+                        R.string.torrent_peers_detail,
+                        torrent.peersLive, torrent.peersConnecting
+                    )
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_upload_label),
+                    formatSpeed(torrent.uploadBps) + " • " +
+                        formatBytes(torrent.uploadedBytes)
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_ratio_label),
+                    torrent.ratio()?.let { ratio ->
+                        String.format(
+                            androidx.compose.ui.platform.LocalConfiguration
+                                .current.locales[0],
+                            "%.2f", ratio
+                        )
+                    } ?: "—"
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_seed_setting),
+                    stringResource(
+                        if (state.settings.torrentSeed) {
+                            R.string.torrent_seed_value_on
+                        } else {
+                            R.string.torrent_seed_value_off
+                        }
+                    )
+                )
+            }
+
+            SectionCard(
+                title = stringResource(R.string.torrent_files) +
+                    " (${torrent.files.size})"
+            ) {
+                TorrentFilesSection(torrent, vm, onFeedback)
+            }
+
+            SectionCard(title = stringResource(R.string.details)) {
+                InfoRow(
+                    stringResource(R.string.torrent_infohash_label),
+                    torrent.infoHash
+                )
+                InfoRow(
+                    stringResource(R.string.folder),
+                    torrent.outputFolder
+                )
+            }
+
+            TorrentIpWarning()
+        },
+        actions = {
+            // Mesma hierarquia de ações do detalhe HTTP.
+            when (torrent.status) {
+                "LIVE", "INITIALIZING", "SEEDING" -> {
+                    Button(
+                        onClick = { vm.pauseTorrent(torrent.id) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    ) {
+                        Icon(Icons.Filled.Pause, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(
+                                if (torrent.status == "SEEDING") {
+                                    R.string.torrent_seed_stop
+                                } else {
+                                    R.string.pause
+                                }
+                            )
+                        )
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = { vm.resumeTorrent(torrent.id, seedEnabledMsg) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    ) {
+                        Icon(
+                            when (torrent.status) {
+                                "FINISHED" -> Icons.Filled.Upload
+                                // Mesmo rótulo do card em ERROR.
+                                "ERROR" -> Icons.Filled.Refresh
+                                else -> Icons.Filled.PlayArrow
+                            },
+                            contentDescription = null
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(
+                                when (torrent.status) {
+                                    "FINISHED" -> R.string.torrent_seed_start
+                                    "ERROR" -> R.string.retry
+                                    else -> R.string.resume
+                                }
+                            )
+                        )
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = { showDelete = true },
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.delete))
+            }
+        },
+        dialogs = {
+        if (showDelete) {
+            AlertDialog(
+                onDismissRequest = { showDelete = false },
+                title = { Text(stringResource(R.string.torrent_delete_title)) },
+                text = {
+                    Column {
+                        Text(
+                            torrent.name,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            stringResource(R.string.torrent_delete_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        DeleteFileCheckboxRow(deleteFiles) { deleteFiles = it }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            vm.deleteTorrent(torrent.id, deleteFiles, deletedMsg)
+                            showDelete = false
+                            onBack()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) { Text(stringResource(R.string.delete)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDelete = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            )
+        }
+        }
+    )
+}
+
+/**
+ * Anatomia única do detalhe (HTTP e torrent): mesmo cabeçalho,
+ * mesmas regras de %/erro/stats do card; só as seções e ações
+ * condicionais por tipo mudam. [item] é a projeção UnifiedItem —
+ * total/baixado do torrent já caem para o total quando nenhum
+ * arquivo está selecionado, igual ao card (nada de 0/0).
+ */
+@Composable
+private fun UnifiedDetailLayout(
+    item: UnifiedItem,
+    segments: Int,
+    errorText: String?,
+    infoText: String? = null,
+    headerExtra: (@Composable () -> Unit)? = null,
+    sections: @Composable ColumnScope.() -> Unit,
+    actions: @Composable ColumnScope.() -> Unit,
+    dialogs: @Composable () -> Unit = {}
+) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Card(
@@ -133,51 +701,75 @@ fun DetailsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = item.fileName,
+                            text = item.name,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(Modifier.height(6.dp))
-                        StatusChip(item.status)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatusChip(item.status)
+                            if (item.kind == ItemKind.TORRENT) {
+                                Spacer(Modifier.width(6.dp))
+                                TorrentKindChip()
+                            }
+                        }
                     }
-                    if (item.totalBytes > 0 || item.status == "COMPLETED") {
+                    // Mesma visibilidade do card: % só com total
+                    // conhecido ou concluído (100% em
+                    // COMPLETED/FINISHED/SEEDING via UnifiedItem).
+                    if (item.totalBytes > 0 || item.isCompleted) {
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = formatPercent(item.percent),
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
-                            color = when (item.status) {
-                                "FAILED" -> MaterialTheme.colorScheme.error
-                                "COMPLETED" -> MaterialTheme.colorScheme.secondary
+                            color = when {
+                                item.isFailed ->
+                                    MaterialTheme.colorScheme.error
+                                item.isCompleted ->
+                                    MaterialTheme.colorScheme.secondary
                                 else -> MaterialTheme.colorScheme.primary
                             }
                         )
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                SegmentedProgress(item, height = 12.dp)
+                SegmentedProgress(
+                    status = item.status,
+                    downloadedBytes = item.doneBytes,
+                    totalBytes = item.totalBytes,
+                    segments = segments,
+                    isActive = item.isActive,
+                    height = 12.dp
+                )
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth()) {
                     DetailStat(
                         label = stringResource(R.string.downloaded_label),
                         value = if (item.totalBytes > 0) {
-                            "${formatBytes(item.downloadedBytes)} / " +
+                            "${formatBytes(item.doneBytes)} / " +
                                 formatBytes(item.totalBytes)
                         } else {
-                            formatBytes(item.downloadedBytes)
+                            formatBytes(item.doneBytes)
                         },
                         modifier = Modifier.weight(1.3f)
                     )
                     DetailStat(
-                        label = stringResource(R.string.speed_total),
-                        value = if (item.isActive) formatSpeed(item.speedBps) else "—",
+                        label = stringResource(R.string.download_speed_item),
+                        value = if (item.downloadBps > 0) {
+                            formatSpeed(item.downloadBps)
+                        } else {
+                            "—"
+                        },
                         modifier = Modifier.weight(1f)
                     )
                     DetailStat(
                         label = stringResource(R.string.eta_label),
-                        value = if (item.isActive && item.etaSeconds >= 0) {
+                        value = if (item.isActive && !item.isCompleted &&
+                            item.etaSeconds >= 0
+                        ) {
                             formatDuration(item.etaSeconds)
                         } else {
                             "—"
@@ -185,314 +777,22 @@ fun DetailsScreen(
                         modifier = Modifier.weight(0.8f)
                     )
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = stringResource(
-                        R.string.current_connections,
-                        item.connectionsActive, item.connections
-                    ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                item.error?.let { err ->
+                headerExtra?.invoke()
+                errorText?.let { err ->
                     Spacer(Modifier.height(10.dp))
-                    NoticeBanner(humanizeEngineText(err), NoticeKind.ERROR)
+                    NoticeBanner(err, NoticeKind.ERROR)
                 }
-                item.message?.let { msg ->
+                infoText?.let { msg ->
                     Spacer(Modifier.height(8.dp))
-                    NoticeBanner(humanizeEngineText(msg), NoticeKind.INFO)
+                    NoticeBanner(msg, NoticeKind.INFO)
                 }
             }
         }
-
-        SectionCard(title = stringResource(R.string.connection_map)) {
-            SpeedLineGraph(state.histories[item.id].orEmpty(), Modifier.padding(bottom = 8.dp))
-            // Só o mapa DESTE download (troca de tela não mostra o anterior).
-            val chunks = if (state.chunksOwnerId == item.id) {
-                state.chunks
-            } else {
-                emptyList()
-            }
-            if (chunks.isEmpty()) {
-                Text(
-                    text = if (item.segmentsTotal > 0) {
-                        stringResource(
-                            R.string.segments_summary,
-                            item.segmentsDone, item.segmentsTotal
-                        )
-                    } else {
-                        "—"
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                Text(
-                    text = stringResource(
-                        R.string.segments_summary,
-                        item.segmentsDone, item.segmentsTotal
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(4.dp))
-                var showAllChunks by remember(item.id) { mutableStateOf(false) }
-                val visibleChunks = if (showAllChunks) chunks else chunks.take(12)
-                for (chunk in visibleChunks) {
-                    val len = (chunk.endBytes - chunk.startBytes + 1).coerceAtLeast(1)
-                    val pct = (chunk.doneBytes * 100 / len).toInt().coerceIn(0, 100)
-                    Column(Modifier.padding(vertical = 4.dp)) {
-                        Row(Modifier.fillMaxWidth()) {
-                            Text(
-                                stringResource(R.string.segment_label, chunk.idx + 1),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                "${formatBytes(chunk.doneBytes)} / ${formatBytes(len)} • $pct%",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        // Reusa a barra segmentada com um download fictício de 1 segmento.
-                        SegmentedProgress(
-                            download = item.copy(
-                                downloadedBytes = chunk.doneBytes,
-                                totalBytes = len,
-                                segmentsTotal = 1
-                            ),
-                            height = 6.dp
-                        )
-                    }
-                }
-                if (chunks.size > 12) {
-                    TextButton(onClick = { showAllChunks = !showAllChunks }) {
-                        Icon(
-                            if (showAllChunks) {
-                                Icons.Filled.ExpandLess
-                            } else {
-                                Icons.Filled.ExpandMore
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (showAllChunks) {
-                                stringResource(R.string.show_fewer_segments)
-                            } else {
-                                stringResource(R.string.show_all_segments, chunks.size)
-                            }
-                        )
-                    }
-                }
-            }
-        }
-
-        SectionCard(title = stringResource(R.string.details)) {
-            InfoRow(stringResource(R.string.url), item.url)
-            InfoRow(
-                stringResource(R.string.folder),
-                folderDisplayName(item.outputUri, item.outputPath)
-            )
-            InfoRow(
-                stringResource(R.string.connections),
-                "${item.connections} (${if (item.supportsRanges) stringResource(R.string.ranges_yes) else stringResource(R.string.ranges_no)})"
-            )
-            InfoRow("ETag", item.etag ?: "—")
-            InfoRow("Last-Modified", item.lastModified ?: "—")
-            InfoRow("SHA-256", item.actualSha256 ?: item.expectedSha256 ?: "—")
-            InfoRow(
-                stringResource(R.string.priority),
-                when (item.priority) {
-                    1 -> stringResource(R.string.priority_high)
-                    -1 -> stringResource(R.string.priority_low)
-                    else -> stringResource(R.string.priority_normal)
-                }
-            )
-            if (item.scheduledAtMs > 0) {
-                InfoRow(
-                    stringResource(R.string.schedule),
-                    java.text.DateFormat.getDateTimeInstance().format(item.scheduledAtMs)
-                )
-            }
-        }
-
-        val headers = remember(item.headersJson) {
-            parseHeaders(item.headersJson).map { (name, value) ->
-                val masked = maskSensitiveHeaders(mapOf(name to value))[name] ?: value
-                name to masked
-            }
-        }
-        if (headers.isNotEmpty()) {
-            SectionCard(title = stringResource(R.string.headers)) {
-                headers.forEach { (name, value) ->
-                    InfoRow(name, value)
-                }
-            }
-        }
-
-        SectionCard(title = stringResource(R.string.error_log)) {
-            androidx.compose.material3.Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                androidx.compose.foundation.text.selection.SelectionContainer {
-                    Text(
-                        text = if (item.logText.isBlank()) {
-                            stringResource(R.string.no_log)
-                        } else {
-                            formatLogText(item.logText)
-                        },
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState())
-                            .padding(12.dp)
-                    )
-                }
-            }
-        }
-
-        // Ações com hierarquia: uma primária, secundárias tonais, excluir
-        // em cor de erro (nada de sopa de botões com o mesmo peso).
-        when (item.status) {
-            "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
-                Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                    Icon(Icons.Filled.Pause, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.pause))
-                }
-            }
-            "PAUSED", "FAILED", "CANCELLED" -> {
-                Button(onClick = { vm.resume(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.resume))
-                }
-            }
-            "COMPLETED" -> {
-                Button(onClick = { onOpenFile(item) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                    Icon(Icons.Filled.OpenInNew, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.open_file))
-                }
-            }
-            else -> Unit
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(
-                onClick = { showUpdate = true },
-                // Concluído: atualizar o link reenfileirava e baixava
-                // de novo por cima do arquivo pronto.
-                enabled = item.status != "COMPLETED",
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
-            ) {
-                Icon(
-                    Icons.Filled.Link,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.update_link), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            FilledTonalButton(
-                onClick = { vm.retry(item.id) },
-                // Retry só onde faz sentido: em DOWNLOADING era no-op e
-                // em COMPLETED rebaixava o arquivo inteiro.
-                enabled = item.status in setOf("PAUSED", "FAILED", "CANCELLED"),
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
-            ) {
-                Icon(
-                    Icons.Filled.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.retry), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (item.status != "COMPLETED" && item.status != "CANCELLED") {
-                OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
-                    Icon(
-                        Icons.Filled.Cancel,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            OutlinedButton(
-                onClick = { showDelete = true },
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.error
-                ),
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp)
-            ) {
-                Icon(
-                    Icons.Filled.Delete,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
+        sections()
+        actions()
         Spacer(Modifier.height(24.dp))
     }
-
-    // Se concluiu com o diálogo aberto, não confirma por cima do
-    // arquivo pronto (o botão já desabilita em COMPLETED).
-    if (showUpdate && item.status != "COMPLETED") {
-        UpdateLinkDialog(
-            initialUrl = item.url,
-            onDismiss = { showUpdate = false },
-            onConfirm = { newUrl ->
-                vm.updateUrl(item.id, newUrl)
-                showUpdate = false
-            }
-        )
-    }
-
-    if (showDelete) {
-        AlertDialog(
-            onDismissRequest = { showDelete = false },
-            title = { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = {
-                Column {
-                    Text(item.fileName, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(8.dp))
-                    DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        vm.delete(item.id, deleteFile)
-                        showDelete = false
-                        // Item some da lista ao excluir: volta pra Home
-                        // em vez de cair na tela vazia de não encontrado.
-                        onBack()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                ) { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDelete = false }) {
-                    Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        )
-    }
+    dialogs()
 }
 
 @Composable

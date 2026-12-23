@@ -2,6 +2,7 @@ package com.deividpapps.fluxdl.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -30,13 +32,13 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Badge
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,11 +60,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -77,8 +82,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
@@ -88,15 +96,25 @@ import com.deividpapps.fluxdl.data.exportLinksText
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.outputUriUnderTree
 import com.deividpapps.fluxdl.data.SettingsStore
+import com.deividpapps.fluxdl.data.UnifiedItem
+import com.deividpapps.fluxdl.data.MissingFilesPollState
+import com.deividpapps.fluxdl.data.isTorrentActive
+import com.deividpapps.fluxdl.data.missingFilesKey
+import com.deividpapps.fluxdl.data.missingFilesPollDecision
+import com.deividpapps.fluxdl.data.torrentPollLifecycleAction
+import com.deividpapps.fluxdl.data.torrentPollNeedsFiles
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.service.DownloadRuntime
+import com.deividpapps.fluxdl.service.TorrentRuntime
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 sealed interface Screen {
+    /** Downloads: lista única (HTTP + torrent). */
     data object Home : Screen
     data object Browser : Screen
-    data object Torrent : Screen
     data object Settings : Screen
+    /** Detalhe único; [id] é a chave da lista (http:/torrent:). */
     data class Details(val id: String) : Screen
 }
 
@@ -106,7 +124,6 @@ private val ScreenSaver = Saver<Screen, String>(
         when (screen) {
             Screen.Home -> "home"
             Screen.Browser -> "browser"
-            Screen.Torrent -> "torrent"
             Screen.Settings -> "settings"
             is Screen.Details -> "details:" + screen.id
         }
@@ -114,7 +131,8 @@ private val ScreenSaver = Saver<Screen, String>(
     restore = { raw ->
         when {
             raw == "browser" -> Screen.Browser
-            raw == "torrent" -> Screen.Torrent
+            // Versão anterior tinha tela de Torrents: cai na lista única.
+            raw == "torrent" -> Screen.Home
             raw == "settings" -> Screen.Settings
             raw.startsWith("details:") -> Screen.Details(raw.removePrefix("details:"))
             else -> Screen.Home
@@ -150,7 +168,7 @@ fun FluxAppRoute(
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return FluxViewModel(repo, store, DownloadRuntime.engineState) as T
+                return FluxViewModel(repo, store, context.applicationContext, DownloadRuntime.engineState) as T
             }
         }
     )
@@ -203,14 +221,163 @@ fun FluxAppRoute(
         // Snapshot congelado ao abrir exportar: contagem confirmada
         // não muda sob o usuário com downloads atualizando.
         var exportSnapshot by remember { mutableStateOf<String?>(null) }
+        var exportExcludedTorrents by remember { mutableIntStateOf(0) }
         // Magnet vindo da importação: mesma fila do pendingTorrent,
-        // sem buscar metadados até o usuário tocar na tela Torrents.
+        // abre o fluxo único de novo download sem buscar metadados
+        // até o usuário tocar em Ver arquivos.
         var magnetRequest by remember { mutableStateOf<String?>(null) }
         // Navegador aberto uma vez fica vivo (oculto e pausado) atrás das
         // outras telas: voltar pra Home do app não perde guias/WebViews.
         var browserOpened by rememberSaveable { mutableStateOf(false) }
-        LaunchedEffect(screen) {
+        val homeListState = rememberSaveable(saver = LazyListState.Saver) {
+            LazyListState()
+        }
+        // Restauração da sessão já começou uma vez: depois disso,
+        // Home com tudo pausado/concluído não precisa do poll
+        // completo de 1 s com arquivos (ele para; retomar/adicionar
+        // publica torrent ativo e religa pelo mesmo estado).
+        var torrentRestoreStarted by remember { mutableStateOf(false) }
+        // Latch: restauração observada (loading) ou snapshot já com
+        // arquivos (primeiro torrent adicionado pausado não passa
+        // pelo loading). Sem latch, Home ociosa ficaria em poll
+        // completo para sempre; com latch cedo demais, o refresh
+        // da restauração sairia leve e os arquivos nunca viriam.
+        val torrentFilesKnown = state.torrents.any { it.files.isNotEmpty() }
+        LaunchedEffect(state.torrentLoading, torrentFilesKnown) {
+            if (state.torrentLoading || torrentFilesKnown) {
+                torrentRestoreStarted = true
+            }
+        }
+        // Gate de lifecycle do poll: em background a recomposição
+        // pode não rodar, então quem desliga é o observer abaixo
+        // (ação fora da composição), não o timer da janela.
+        // appForeground/foregroundEpoch também entram na decisão
+        // composta: o timer não avança o episódio fora da tela e
+        // o epoch relança o timer na volta (as outras chaves do
+        // efeito voltam iguais às de antes de sair).
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var appForeground by remember {
+            mutableStateOf(
+                lifecycleOwner.lifecycle.currentState
+                    .isAtLeast(Lifecycle.State.STARTED)
+            )
+        }
+        var foregroundEpoch by remember { mutableIntStateOf(0) }
+        // Metadado conhecido sem arquivos (restauração fora da
+        // Home fechou o latch antes do snapshot completo): força
+        // o poll completo só em tela relevante (Home/Detalhe/
+        // folha, em primeiro plano) e com teto de janelas +
+        // backoff — nunca ilimitado em qualquer tela se os
+        // arquivos não vierem. Sair da tela relevante, ir pra
+        // background ou outro motivo já forçar o completo reseta
+        // o episódio: voltar abre janela nova e a restauração
+        // completa.
+        val missingKey = remember(state.torrents) {
+            missingFilesKey(state.torrents)
+        }
+        var missingPollState by remember {
+            mutableStateOf(MissingFilesPollState())
+        }
+        val missingRelevantScreen = appForeground &&
+            (screen is Screen.Home || screen is Screen.Details || showNew)
+        val anyTorrentActive =
+            state.torrents.any { isTorrentActive(it.status) }
+        val missingAlreadyForced = screen is Screen.Details || showNew ||
+            (screen is Screen.Home && (anyTorrentActive ||
+                !torrentRestoreStarted || state.torrentLoading))
+        // Timer do episódio: grava cada transição e acorda no fim
+        // da janela/backoff mesmo sem snapshot novo (poll parado
+        // na Home ociosa). Em background ele NÃO avança nem
+        // desliga nada: para na checagem de foreground e quem
+        // desliga o poll é o observer de lifecycle; na volta, o
+        // foregroundEpoch relança o timer sobre o episódio
+        // resetado. Trocar tela/conjunto também reinicia.
+        LaunchedEffect(
+            missingKey, missingRelevantScreen, missingAlreadyForced,
+            foregroundEpoch
+        ) {
+            while (true) {
+                if (!appForeground) break
+                val decision = missingFilesPollDecision(
+                    state = missingPollState,
+                    key = missingKey,
+                    relevantScreen = missingRelevantScreen,
+                    alreadyForced = missingAlreadyForced,
+                    nowMs = SystemClock.elapsedRealtime()
+                )
+                missingPollState = decision.state
+                val recheck = decision.recheckInMs ?: break
+                delay(recheck)
+            }
+        }
+        val missingFilesForce = missingFilesPollDecision(
+            state = missingPollState,
+            key = missingKey,
+            relevantScreen = missingRelevantScreen,
+            alreadyForced = missingAlreadyForced,
+            nowMs = SystemClock.elapsedRealtime()
+        ).forceFull
+        // Foreground entra na decisão composta só como trava:
+        // nenhum efeito religa o poll com o app parado. Desligar
+        // na hora do ON_STOP é do observer abaixo, porque esta
+        // recomposição pode não rodar em background.
+        val torrentPollFull = appForeground && torrentPollNeedsFiles(
+            onHome = screen is Screen.Home,
+            onDetails = screen is Screen.Details,
+            newSheetOpen = showNew,
+            anyActive = anyTorrentActive,
+            restoreStarted = torrentRestoreStarted,
+            loading = state.torrentLoading,
+            missingFilesForce = missingFilesForce
+        )
+        LaunchedEffect(screen, torrentPollFull) {
             if (screen is Screen.Browser) browserOpened = true
+            // Detalhe sempre com arquivos; Home só ativo/restaurando/
+            // folha aberta. Fora daqui (navegador/configurações) e
+            // Home ociosa: polling para se nada ativo.
+            TorrentRuntime.onScreenVisible(context, torrentPollFull)
+        }
+        // Gate de lifecycle, fora da recomposição: ON_STOP desliga
+        // o poll e reseta o episódio de arquivos faltando na
+        // hora; ON_START religa pela última decisão composta
+        // (a recomposição da volta, já com o episódio resetado,
+        // corrige pelo efeito acima se a decisão mudar).
+        val latestTorrentPollFull by rememberUpdatedState(torrentPollFull)
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_STOP -> if (appForeground) {
+                        val action = torrentPollLifecycleAction(
+                            started = false,
+                            pollFullDecision = latestTorrentPollFull
+                        )
+                        appForeground = false
+                        if (action.resetMissingFilesEpisode) {
+                            missingPollState = MissingFilesPollState()
+                        }
+                        TorrentRuntime.onScreenVisible(
+                            context, action.screenVisible
+                        )
+                    }
+                    Lifecycle.Event.ON_START -> if (!appForeground) {
+                        val action = torrentPollLifecycleAction(
+                            started = true,
+                            pollFullDecision = latestTorrentPollFull
+                        )
+                        appForeground = true
+                        foregroundEpoch++
+                        TorrentRuntime.onScreenVisible(
+                            context, action.screenVisible
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                TorrentRuntime.onScreenVisible(context, false)
+            }
         }
         val drawerState = rememberDrawerState(DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -317,7 +484,18 @@ fun FluxAppRoute(
             if (!pendingUrl.isNullOrBlank()) showNew = true
         }
         LaunchedEffect(pendingTorrent) {
-            if (!pendingTorrent.isNullOrBlank()) screen = Screen.Torrent
+            // Magnet/.torrent de outro app, clipboard ou importação:
+            // lista única + fluxo único de adicionar (prévia no toque).
+            if (!pendingTorrent.isNullOrBlank()) {
+                screen = Screen.Home
+                showNew = true
+            }
+        }
+        LaunchedEffect(magnetRequest) {
+            if (!magnetRequest.isNullOrBlank()) {
+                screen = Screen.Home
+                showNew = true
+            }
         }
         LaunchedEffect(state.message) {
             val msg = state.message
@@ -353,27 +531,31 @@ fun FluxAppRoute(
                     DrawerContent(
                         activeCount = state.activeCount,
                         categoryCounts = state.categoryCounts,
-                        pinned = state.pinnedDownloads,
-                        recent = state.recentDownloads,
+                        pinned = state.pinnedItems,
+                        recent = state.recentItems,
                         totalSpeedBps = state.totalSpeedBps,
                         selectedCategory = state.category,
                         currentScreen = screen,
                         onHome = {
                             vm.setCategory(null)
+                            vm.setPinnedOnly(false)
                             screen = Screen.Home
                             scope.launch { drawerState.close() }
                         },
                         onCategory = { category ->
                             vm.setCategory(category)
+                            vm.setPinnedOnly(false)
+                            screen = Screen.Home
+                            scope.launch { drawerState.close() }
+                        },
+                        onPinned = {
+                            vm.setCategory(null)
+                            vm.setPinnedOnly(true)
                             screen = Screen.Home
                             scope.launch { drawerState.close() }
                         },
                         onBrowser = {
                             screen = Screen.Browser
-                            scope.launch { drawerState.close() }
-                        },
-                        onTorrent = {
-                            screen = Screen.Torrent
                             scope.launch { drawerState.close() }
                         },
                         onOpenDetails = { id ->
@@ -407,8 +589,21 @@ fun FluxAppRoute(
                                 state.downloads.map { it.url }
                             )
                             if (text.isBlank()) {
-                                feedback(exportEmpty)
+                                // Só torrent na lista: dizer que a
+                                // exportação é só de link comum, não
+                                // fingir que não há download.
+                                feedback(
+                                    if (state.torrents.isNotEmpty()) {
+                                        resources.getString(
+                                            R.string.export_only_torrents
+                                        )
+                                    } else {
+                                        exportEmpty
+                                    }
+                                )
                             } else {
+                                exportExcludedTorrents =
+                                    state.torrents.size
                                 exportSnapshot = text
                             }
                         }
@@ -488,23 +683,6 @@ fun FluxAppRoute(
                         // Navegador tem chrome próprio (barra pill + inferior):
                         // sem TopAppBar aqui, nada de barra dupla.
                         is Screen.Browser -> Unit
-                        is Screen.Torrent -> TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.background
-                            ),
-                            title = {
-                                Text(
-                                    stringResource(R.string.torrent),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            navigationIcon = {
-                                IconButton(onClick = { screen = Screen.Home }) {
-                                    Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.home))
-                                }
-                            }
-                        )
                         is Screen.Settings -> TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
@@ -561,7 +739,9 @@ fun FluxAppRoute(
                 floatingActionButton = {
                     // Sem downloads, o estado vazio já tem o botão principal;
                     // FAB junto duplicava "Novo download" na mesma tela.
-                    if (screen is Screen.Home && state.downloads.isNotEmpty()) {
+                    if (screen is Screen.Home &&
+                        (state.downloads.isNotEmpty() || state.torrents.isNotEmpty())
+                    ) {
                         ExtendedFloatingActionButton(
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -615,25 +795,10 @@ fun FluxAppRoute(
                             vm = vm,
                             onOpenDetails = openDetails,
                             onNewDownload = openNew,
-                            onOpenFile = openFile
+                            onOpenFile = openFile,
+                            listState = homeListState
                         )
                         is Screen.Browser -> Unit
-                        is Screen.Torrent -> TorrentScreen(
-                            settings = state.settings,
-                            vm = vm,
-                            initialSource = pendingTorrent ?: magnetRequest,
-                            onConsumeInitialSource = {
-                                // Consome só a fonte entregue: magnet
-                                // compartilhado e de importação não se
-                                // apagam mutuamente.
-                                if (pendingTorrent != null) {
-                                    onConsumePendingTorrent()
-                                } else {
-                                    magnetRequest = null
-                                }
-                            },
-                            onFeedback = feedback
-                        )
                         is Screen.Settings -> SettingsScreen(
                             state = state,
                             vm = vm,
@@ -645,9 +810,10 @@ fun FluxAppRoute(
                         is Screen.Details -> DetailsScreen(
                             state = state,
                             vm = vm,
-                            downloadId = current.id,
+                            itemKey = current.id,
                             onOpenFile = openFile,
-                            onBack = goHome
+                            onBack = goHome,
+                            onFeedback = feedback
                         )
                     }
                 }
@@ -688,9 +854,7 @@ fun FluxAppRoute(
                     .padding(
                     start = 16.dp, end = 16.dp, top = 16.dp,
                     // Acima do FAB das telas que têm um.
-                    bottom = if (screen is Screen.Home ||
-                        screen is Screen.Torrent
-                    ) {
+                    bottom = if (screen is Screen.Home) {
                         96.dp
                     } else {
                         16.dp
@@ -770,7 +934,7 @@ fun FluxAppRoute(
                 onOpenMagnet = { magnet ->
                     showImport = false
                     magnetRequest = magnet
-                    screen = Screen.Torrent
+                    screen = Screen.Home
                 },
                 onFeedback = feedback
             )
@@ -780,6 +944,7 @@ fun FluxAppRoute(
             ExportLinksDialog(
                 linkCount = exportText.count { it == '\n' } + 1,
                 exportText = exportText,
+                excludedTorrentCount = exportExcludedTorrents,
                 onDismiss = { exportSnapshot = null },
                 onFeedback = feedback
             )
@@ -789,11 +954,15 @@ fun FluxAppRoute(
             NewDownloadSheet(
                 vm = vm,
                 settings = state.settings,
-                initialUrl = pendingUrl ?: "",
+                initialUrl = pendingTorrent ?: magnetRequest
+                    ?: pendingUrl ?: "",
                 onDismiss = {
                     showNew = false
                     onConsumePendingUrl()
+                    onConsumePendingTorrent()
+                    magnetRequest = null
                 },
+                onFeedback = feedback,
                 cookieProvider = { url ->
                     try {
                         CookieManager.getInstance().getCookie(url)
@@ -810,15 +979,15 @@ fun FluxAppRoute(
 private fun DrawerContent(
     activeCount: Int,
     categoryCounts: Map<DownloadCategory, Int>,
-    pinned: List<UiDownload>,
-    recent: List<UiDownload>,
+    pinned: List<UnifiedItem>,
+    recent: List<UnifiedItem>,
     totalSpeedBps: Long,
     selectedCategory: DownloadCategory?,
     currentScreen: Screen,
     onHome: () -> Unit,
     onBrowser: () -> Unit,
-    onTorrent: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
+    onPinned: () -> Unit = {},
     onOpenDetails: (String) -> Unit,
     onSettings: () -> Unit,
     onImportLinks: () -> Unit = {},
@@ -841,7 +1010,7 @@ private fun DrawerContent(
                     maxLines = 1
                 )
                 Text(
-                    stringResource(R.string.speed_total) + ": " +
+                    stringResource(R.string.download_speed_total) + ": " +
                         com.deividpapps.fluxdl.data.formatSpeed(totalSpeedBps),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
@@ -853,7 +1022,7 @@ private fun DrawerContent(
         Spacer(Modifier.height(16.dp))
 
         NavigationDrawerItem(
-            label = { Text(stringResource(R.string.home)) },
+            label = { Text(stringResource(R.string.downloads_section)) },
             icon = { Icon(Icons.Filled.Home, null) },
             badge = if (activeCount > 0) {
                 {
@@ -874,12 +1043,6 @@ private fun DrawerContent(
             onClick = onBrowser
         )
         NavigationDrawerItem(
-            label = { Text(stringResource(R.string.torrent)) },
-            icon = { Icon(Icons.Filled.Hub, null) },
-            selected = currentScreen is Screen.Torrent,
-            onClick = onTorrent
-        )
-        NavigationDrawerItem(
             label = { Text(stringResource(R.string.import_links)) },
             icon = { Icon(Icons.Filled.PlaylistAdd, null) },
             selected = false,
@@ -897,6 +1060,26 @@ private fun DrawerContent(
             selected = currentScreen is Screen.Settings,
             onClick = onSettings
         )
+
+        if (pinned.isNotEmpty()) {
+            NavigationDrawerItem(
+                label = { Text(stringResource(R.string.pinned)) },
+                icon = {
+                    Icon(
+                        Icons.Filled.Star,
+                        null
+                    )
+                },
+                badge = {
+                    Text(
+                        pinned.size.toString(),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                },
+                selected = false,
+                onClick = onPinned
+            )
+        }
 
         Spacer(Modifier.height(16.dp))
         HorizontalDivider()
@@ -941,7 +1124,7 @@ private fun DrawerContent(
                 NavigationDrawerItem(
                     label = {
                         Text(
-                            download.fileName,
+                            download.name,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -961,8 +1144,8 @@ private fun DrawerContent(
                         )
                     },
                     selected = currentScreen is Screen.Details &&
-                        currentScreen.id == download.id,
-                    onClick = { onOpenDetails(download.id) }
+                        currentScreen.id == download.key,
+                    onClick = { onOpenDetails(download.key) }
                 )
             }
         }
@@ -981,7 +1164,7 @@ private fun DrawerContent(
                 NavigationDrawerItem(
                     label = {
                         Text(
-                            download.fileName,
+                            download.name,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1001,8 +1184,8 @@ private fun DrawerContent(
                         )
                     },
                     selected = currentScreen is Screen.Details &&
-                        currentScreen.id == download.id,
-                    onClick = { onOpenDetails(download.id) }
+                        currentScreen.id == download.key,
+                    onClick = { onOpenDetails(download.key) }
                 )
             }
         }

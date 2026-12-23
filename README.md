@@ -30,12 +30,18 @@ exibe fotografias de progresso (no máximo 4 atualizações/s por item).
 - Links recebidos pelo **menu Compartilhar**, por **links abertos no
   navegador** e pela **área de transferência** (com o app aberto).
 - Opções: somente no Wi-Fi, agendamento e retomada após reiniciar.
-- Telas: Início (gráfico de velocidade em matriz de pontos, busca,
-  filtros, ordenação, seleção múltipla), Detalhes (mapa das conexões,
-  gráfico, URL, pasta, cabeçalhos, hash, log de erros), Novo download
-  (folha inferior), menu lateral (categorias, fixados, recentes) e
-  Configurações (Aparência, Downloads, Conexões, Armazenamento,
-  Notificações, Avançado). Tema escuro padrão (`#151515`/`#2A2A2A`),
+- Telas: Downloads em **lista única** (HTTP e torrent lado a lado,
+  mesmo card/detalhe; gráfico de velocidade em matriz de pontos,
+  busca, filtros por chip — Todos/Ativos/Na fila/Concluídos/Com
+  erro/Torrent —, ordenação e seleção múltipla mista), Detalhes
+  únicos com seções por tipo (segmentos/URL/cabeçalhos/hash no HTTP;
+  peers/seed/arquivos/ratio no torrent), Novo download em fluxo
+  único (link, magnet, infohash ou arquivo .torrent detectados no
+  mesmo campo, prévia de arquivos antes de baixar), menu lateral
+  (Downloads, Navegador, importar/exportar, fixados, categorias,
+  recentes) e Configurações (Aparência, Downloads, Torrents,
+  Navegador, Bloqueador, Conexões, Armazenamento, Notificações,
+  Sobre). Tema escuro padrão (`#151515`/`#2A2A2A`),
   modos Sistema/Claro/Escuro, cor de destaque, pt-BR em `strings.xml`,
   estados vazio/carregando/erro e acessibilidade (descrições e alvos
   grandes).
@@ -89,7 +95,8 @@ Desenvolvido por Deivid-p-Apps.
 
 ## Torrent
 
-Frente separada do motor HTTP, com **librqbit 8.0.0** (Apache-2.0,
+Motor separado do HTTP por dentro (a interface é a lista única),
+com **librqbit 8.0.0** (Apache-2.0,
 https://github.com/ikatson/rqbit) embutida no crate Rust: magnet,
 infohash ou arquivo `.torrent`, prévia com seleção de arquivos,
 progresso/peers/velocidades, pausar/retomar/excluir, seed ao concluir

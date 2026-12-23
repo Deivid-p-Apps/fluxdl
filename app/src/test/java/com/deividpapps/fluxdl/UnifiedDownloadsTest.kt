@@ -1,0 +1,221 @@
+package com.deividpapps.fluxdl
+
+import com.deividpapps.fluxdl.data.DownloadCategory
+import com.deividpapps.fluxdl.data.DownloadFilter
+import com.deividpapps.fluxdl.data.ItemKind
+import com.deividpapps.fluxdl.data.NewDownloadKind
+import com.deividpapps.fluxdl.data.PrimaryAction
+import com.deividpapps.fluxdl.data.SortMode
+import com.deividpapps.fluxdl.data.UnifiedItem
+import com.deividpapps.fluxdl.data.applyUnifiedFilters
+import com.deividpapps.fluxdl.data.batchPlan
+import com.deividpapps.fluxdl.data.classifyNewDownloadInput
+import com.deividpapps.fluxdl.data.httpItemKey
+import com.deividpapps.fluxdl.data.isPinnedKey
+import com.deividpapps.fluxdl.data.primaryActionFor
+import com.deividpapps.fluxdl.data.torrentItemKey
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UnifiedDownloadsTest {
+
+    private fun http(
+        id: String,
+        name: String,
+        status: String,
+        total: Long = 1000,
+        createdAtMs: Long = 0
+    ) = UnifiedItem(
+        key = httpItemKey(id), kind = ItemKind.HTTP, name = name,
+        status = status, totalBytes = total, doneBytes = total / 2,
+        downloadBps = 0, uploadBps = 0, etaSeconds = -1,
+        createdAtMs = createdAtMs, category = DownloadCategory.OTHER,
+        searchText = "$name https://example.com/$name", error = null
+    )
+
+    private fun torrent(
+        id: Long,
+        name: String,
+        status: String,
+        total: Long = 2000,
+        createdAtMs: Long = 0
+    ) = UnifiedItem(
+        key = torrentItemKey(id), kind = ItemKind.TORRENT, name = name,
+        status = status, totalBytes = total, doneBytes = total / 2,
+        downloadBps = 0, uploadBps = 0, etaSeconds = -1,
+        createdAtMs = createdAtMs, category = DownloadCategory.OTHER,
+        searchText = "$name " + "a".repeat(40), error = null
+    )
+
+    private val mixed = listOf(
+        http("1", "filme.mp4", "DOWNLOADING", createdAtMs = 30),
+        torrent(7, "ubuntu.iso", "LIVE", createdAtMs = 40),
+        http("2", "musica.mp3", "COMPLETED", createdAtMs = 10),
+        torrent(8, "debian.iso", "SEEDING", createdAtMs = 20),
+        torrent(9, "arquivo.zip", "PAUSED", createdAtMs = 50),
+        http("3", "doc.pdf", "FAILED", createdAtMs = 60),
+        torrent(10, "quebrado.iso", "ERROR", createdAtMs = 5)
+    )
+
+    @Test
+    fun filtersCoverBothKinds() {
+        fun keys(filter: DownloadFilter) = applyUnifiedFilters(
+            mixed, filter, null, "", SortMode.RECENT
+        ).map { it.key }.toSet()
+        assertEquals(mixed.size, keys(DownloadFilter.ALL).size)
+        // Ativos: baixando HTTP + live + semeando.
+        assertEquals(
+            setOf("http:1", "torrent:7", "torrent:8"),
+            keys(DownloadFilter.DOWNLOADING)
+        )
+        // Concluídos: HTTP concluído + semeando (já baixou).
+        assertEquals(
+            setOf("http:2", "torrent:8"),
+            keys(DownloadFilter.COMPLETED)
+        )
+        assertEquals(setOf("torrent:9"), keys(DownloadFilter.QUEUED))
+        assertEquals(
+            setOf("http:3", "torrent:10"),
+            keys(DownloadFilter.FAILED)
+        )
+        assertEquals(
+            setOf("torrent:7", "torrent:8", "torrent:9", "torrent:10"),
+            keys(DownloadFilter.TORRENT)
+        )
+    }
+
+    @Test
+    fun searchAndSortMixed() {
+        val searched = applyUnifiedFilters(
+            mixed, DownloadFilter.ALL, null, "ISO", SortMode.NAME
+        )
+        assertEquals(
+            listOf("debian.iso", "quebrado.iso", "ubuntu.iso"),
+            searched.map { it.name }
+        )
+        // Busca por infohash encontra o torrent.
+        assertEquals(
+            4,
+            applyUnifiedFilters(
+                mixed, DownloadFilter.ALL, null, "aaaa", SortMode.RECENT
+            ).size
+        )
+        val recent = applyUnifiedFilters(
+            mixed, DownloadFilter.ALL, null, "", SortMode.RECENT
+        )
+        assertEquals("http:3", recent.first().key)
+        assertEquals("torrent:10", recent.last().key)
+        val bigger = applyUnifiedFilters(
+            mixed, DownloadFilter.ALL, null, "", SortMode.BIGGER
+        )
+        assertEquals(2000L, bigger.first().totalBytes)
+        assertEquals(1000L, bigger.last().totalBytes)
+    }
+
+    @Test
+    fun batchPlanRoutesByKindAndState() {
+        val selected = mixed.map { it.key }.toSet()
+        val plan = batchPlan(mixed, selected)
+        // Pausar: quem está ativo (HTTP baixando, live, semeando).
+        assertEquals(
+            setOf("http:1", "torrent:7", "torrent:8"),
+            plan.pauseKeys.toSet()
+        )
+        // Retomar em lote: pausado/erro dos dois; concluído e
+        // semeando fora (seed em massa sem aviso, não).
+        assertEquals(
+            setOf("http:3", "torrent:9", "torrent:10"),
+            plan.resumeKeys.toSet()
+        )
+        assertEquals(selected, plan.deleteKeys.toSet())
+        // Seleção vazia ou chave fantasma: plano vazio.
+        assertTrue(batchPlan(mixed, setOf("http:404")).deleteKeys.isEmpty())
+    }
+
+    @Test
+    fun primaryActionByState() {
+        assertEquals(
+            PrimaryAction.PAUSE,
+            primaryActionFor(http("1", "a", "QUEUED"))
+        )
+        assertEquals(
+            PrimaryAction.OPEN,
+            primaryActionFor(http("1", "a", "COMPLETED"))
+        )
+        assertEquals(
+            PrimaryAction.PAUSE,
+            primaryActionFor(torrent(1, "a", "SEEDING"))
+        )
+        // Torrent concluído: primária é semear, não abrir (vários arquivos).
+        assertEquals(
+            PrimaryAction.RESUME,
+            primaryActionFor(torrent(1, "a", "FINISHED"))
+        )
+        assertEquals(
+            PrimaryAction.RETRY,
+            primaryActionFor(torrent(1, "a", "ERROR"))
+        )
+    }
+
+    @Test
+    fun pinnedAcceptsLegacyHttpId() {
+        assertTrue(isPinnedKey(setOf("1"), "http:1"))
+        assertTrue(isPinnedKey(setOf("http:1"), "http:1"))
+        assertTrue(isPinnedKey(setOf("torrent:7"), "torrent:7"))
+        assertFalse(isPinnedKey(setOf("1"), "torrent:1"))
+        val pinnedOnly = applyUnifiedFilters(
+            mixed, DownloadFilter.ALL, null, "", SortMode.RECENT,
+            pinnedKeys = setOf("1", "torrent:8"), pinnedOnly = true
+        )
+        assertEquals(
+            setOf("http:1", "torrent:8"),
+            pinnedOnly.map { it.key }.toSet()
+        )
+    }
+
+    @Test
+    fun classifyNewDownloadInputRoutes() {
+        val magnet = "magnet:?xt=urn:btih:" + "a".repeat(40) + "&dn=ubuntu"
+        assertEquals(
+            NewDownloadKind.MAGNET,
+            classifyNewDownloadInput(magnet).kind
+        )
+        // Magnet no meio de texto compartilhado vence o link http.
+        val shared = classifyNewDownloadInput(
+            "baixa isso $magnet ou https://example.com/x.zip"
+        )
+        assertEquals(NewDownloadKind.MAGNET, shared.kind)
+        assertEquals(magnet, shared.value)
+        assertEquals(
+            NewDownloadKind.INFOHASH,
+            classifyNewDownloadInput("A".repeat(40)).kind
+        )
+        assertEquals(
+            NewDownloadKind.INFOHASH,
+            classifyNewDownloadInput("a".repeat(32)).kind
+        )
+        assertEquals(
+            NewDownloadKind.HTTP,
+            classifyNewDownloadInput("https://example.com/a.zip").kind
+        )
+        assertEquals(
+            NewDownloadKind.HTTP,
+            classifyNewDownloadInput("olha https://example.com/a.zip valeu").kind
+        )
+        assertEquals(
+            NewDownloadKind.UNKNOWN,
+            classifyNewDownloadInput("só um texto qualquer").kind
+        )
+        assertEquals(
+            NewDownloadKind.UNKNOWN,
+            classifyNewDownloadInput("").kind
+        )
+        // Magnet sem infohash válido não sequestra o fluxo.
+        assertEquals(
+            NewDownloadKind.UNKNOWN,
+            classifyNewDownloadInput("magnet:?dn=sem-hash").kind
+        )
+    }
+}

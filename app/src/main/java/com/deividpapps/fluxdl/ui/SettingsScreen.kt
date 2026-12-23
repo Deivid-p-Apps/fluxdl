@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
@@ -92,6 +93,7 @@ import kotlinx.coroutines.withContext
 enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
     APPEARANCE(R.string.appearance, Icons.Filled.Palette),
     DOWNLOADS(R.string.downloads_section, Icons.Filled.Download),
+    TORRENT(R.string.torrent, Icons.Filled.Hub),
     BROWSER(R.string.settings_browser, Icons.Filled.Language),
     AD_BLOCKER(R.string.settings_adblocker, Icons.Filled.Shield),
     CONNECTIONS(R.string.connections_section, Icons.Filled.SettingsEthernet),
@@ -114,6 +116,7 @@ fun SettingsScreen(
             null -> SettingsCategoryList(state, onOpenCategory)
             SettingsCategory.APPEARANCE -> AppearanceSettings(state, vm)
             SettingsCategory.DOWNLOADS -> DownloadsSettings(state, vm)
+            SettingsCategory.TORRENT -> TorrentSettings(state, vm)
             SettingsCategory.BROWSER -> BrowserSettings(state, vm, onFeedback)
             SettingsCategory.AD_BLOCKER -> AdBlockerSettings(onFeedback)
             SettingsCategory.CONNECTIONS -> ConnectionsSettings(state, vm, onFeedback)
@@ -175,6 +178,13 @@ private fun SettingsCategoryList(
                 R.string.settings_simultaneous, settings.maxConcurrent
             )
             ),
+        SettingsCategory.TORRENT to stringResource(
+            if (settings.torrentSeed) {
+                R.string.torrent_seed_summary_on
+            } else {
+                R.string.torrent_seed_summary_off
+            }
+        ),
         SettingsCategory.BROWSER to stringResource(
             if (settings.browserDesktopMode) {
                 R.string.settings_desktop_on
@@ -233,6 +243,15 @@ private fun SettingsCategoryList(
     }
 }
 
+/** Seed/limites do torrent (antes na tela separada de Torrents). */
+@Composable
+private fun TorrentSettings(state: FluxUiState, vm: FluxViewModel) {
+    SettingsPage {
+        TorrentIpWarning()
+        TorrentSettingsCard(settings = state.settings, vm = vm)
+    }
+}
+
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
@@ -262,7 +281,8 @@ private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
                         } else {
                             null
                         },
-                        label = { Text(stringResource(labelRes)) }
+                        label = { Text(stringResource(labelRes)) },
+                        modifier = Modifier.heightIn(min = 48.dp)
                     )
                 }
             }
@@ -550,7 +570,8 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
                         } else {
                             null
                         },
-                        label = { Text(label) }
+                        label = { Text(label) },
+                        modifier = Modifier.heightIn(min = 48.dp)
                     )
                 }
             }
@@ -763,7 +784,8 @@ private fun StorageSettings(
             // Destrutivo de verdade (apaga os ARQUIVOS concluídos):
             // nunca em um toque só, e nomeando quantos são.
             var showClearCompletedConfirm by rememberSaveable { mutableStateOf(false) }
-            val completedCount = state.downloads.count { it.isFinished }
+            val completedCount = state.downloads.count { it.isFinished } +
+                state.torrents.count { it.status == "FINISHED" }
             val emptyMsg = stringResource(R.string.clear_completed_empty)
             OutlinedButton(
                 onClick = {
@@ -797,7 +819,7 @@ private fun StorageSettings(
                         Button(
                             onClick = {
                                 showClearCompletedConfirm = false
-                                vm.clearCompleted { summary ->
+                                vm.clearCompleted(emptyMsg) { summary ->
                                     if (summary != null) onFeedback(summary)
                                 }
                             },

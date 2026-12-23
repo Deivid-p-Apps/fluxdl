@@ -26,10 +26,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -52,6 +55,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,6 +86,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.pluralStringResource
@@ -92,10 +98,17 @@ import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.containsRedactedMarker
 import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
 import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.DownloadFilter
+import com.deividpapps.fluxdl.data.ItemKind
+import com.deividpapps.fluxdl.data.PrimaryAction
 import com.deividpapps.fluxdl.data.SortMode
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.UnifiedItem
+import com.deividpapps.fluxdl.data.isPinnedKey
+import com.deividpapps.fluxdl.data.primaryActionFor
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
@@ -110,9 +123,23 @@ fun HomeScreen(
     vm: FluxViewModel,
     onOpenDetails: (String) -> Unit,
     onNewDownload: () -> Unit,
-    onOpenFile: (UiDownload) -> Unit
+    onOpenFile: (UiDownload) -> Unit,
+    // Rolagem preservada ao trocar de destino no drawer e voltar.
+    listState: LazyListState = rememberLazyListState()
 ) {
-    if (state.loading) {
+    // Índices por id derivados uma vez por snapshot (remember),
+    // incondicionais: dentro do ramo da lista eles nasciam/morriam
+    // com o estado vazio e o card buscava no mapa errado no tick.
+    val httpById = remember(state.downloads) {
+        state.downloads.associateBy { it.id }
+    }
+    val torrentById = remember(state.torrents) {
+        state.torrents.associateBy { it.id }
+    }
+    // Loading único: tela cheia só enquanto nenhum dos motores
+    // respondeu; com item na lista, restaurar torrent é uma linha
+    // discreta (nunca esconde o que já está baixando).
+    if (state.loading && state.downloads.isEmpty() && state.torrents.isEmpty()) {
         Column(
             Modifier.fillMaxSize().padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -154,24 +181,70 @@ fun HomeScreen(
     val filterCounts = state.filterCounts
     val totalSpeed = state.totalSpeedBps
     val selectionModeNow by rememberUpdatedState(state.selectionMode)
-    val cardClick = remember(vm, onOpenDetails) {
-        { item: UiDownload ->
-            if (selectionModeNow) vm.toggleSelect(item.id) else onOpenDetails(item.id)
+    val seedEnabledMsg = stringResource(R.string.torrent_seed_enabled_feedback)
+    val pauseNothingMsg = stringResource(R.string.selection_pause_nothing)
+    val resumeNothingMsg = stringResource(R.string.selection_resume_nothing)
+    // Verbos do resumo do lote vêm de strings.xml (a tela passa,
+    // o ViewModel nunca monta texto de UI).
+    val batchPausedVerb = stringResource(R.string.batch_verb_paused)
+    val batchResumedVerb = stringResource(R.string.batch_verb_resumed)
+    val batchDeletedVerb = stringResource(R.string.batch_verb_deleted)
+    val torrentDeletedMsg = stringResource(R.string.torrent_deleted)
+    // Callbacks do pai chegam como lambda nova a cada recomposição:
+    // rememberUpdatedState + handler remember sem chaves = handler
+    // estável de verdade para o card pular o tick sem mudança.
+    val latestOnOpenDetails by rememberUpdatedState(onOpenDetails)
+    val latestOnOpenFile by rememberUpdatedState(onOpenFile)
+    val latestSeedMsg by rememberUpdatedState(seedEnabledMsg)
+    val cardClick = remember(vm) {
+        { item: UnifiedItem ->
+            if (selectionModeNow) {
+                vm.toggleSelect(item.key)
+            } else {
+                latestOnOpenDetails(item.key)
+            }
         }
     }
-    val cardPause = remember(vm) { { id: String -> vm.pause(id) } }
-    val cardResume = remember(vm) { { id: String -> vm.resume(id) } }
-    val cardRetry = remember(vm) { { id: String -> vm.retry(id) } }
-    val cardCancel = remember(vm) { { id: String -> vm.cancel(id) } }
-    val cardPin = remember(vm) { { id: String -> vm.togglePin(id) } }
-    val cardSelect = remember(vm) { { id: String -> vm.enterSelection(id) } }
+    val cardDetails = remember { { key: String -> latestOnOpenDetails(key) } }
+    val cardOpenFile = remember { { http: UiDownload -> latestOnOpenFile(http) } }
+    val cardCancelHttp = remember(vm) { { id: String -> vm.cancel(id) } }
+    // Ação primária roteia pelo tipo; o card não sabe de motor.
+    val cardPrimary = remember(vm) {
+        { item: UnifiedItem, http: UiDownload? ->
+            when (item.kind) {
+                ItemKind.HTTP -> {
+                    val id = item.key.removePrefix("http:")
+                    when (primaryActionFor(item)) {
+                        PrimaryAction.PAUSE -> vm.pause(id)
+                        PrimaryAction.RESUME -> vm.resume(id)
+                        PrimaryAction.RETRY -> vm.retry(id)
+                        PrimaryAction.OPEN -> http?.let { latestOnOpenFile(it) }
+                        PrimaryAction.NONE -> Unit
+                    }
+                }
+                ItemKind.TORRENT -> {
+                    val id = item.key.removePrefix("torrent:").toLongOrNull()
+                    if (id != null) {
+                        when (primaryActionFor(item)) {
+                            PrimaryAction.PAUSE -> vm.pauseTorrent(id)
+                            PrimaryAction.RESUME, PrimaryAction.RETRY ->
+                                vm.resumeTorrent(id, latestSeedMsg)
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+    val cardPin = remember(vm) { { key: String -> vm.togglePin(key) } }
+    val cardSelect = remember(vm) { { key: String -> vm.enterSelection(key) } }
     // Holders explícitos: os handlers abaixo são remember sem chaves e
     // escrevem sempre no mesmo MutableState, então o card inalterado
     // pula a recomposição do tick (lambda nova a cada recomposição da
     // Home impedia o skip, mesmo com os demais handlers estáveis).
     val updateLinkTarget = remember { mutableStateOf<UiDownload?>(null) }
-    val deleteTarget = remember { mutableStateOf<UiDownload?>(null) }
-    val cardDelete = remember { { item: UiDownload -> deleteTarget.value = item } }
+    val deleteTarget = remember { mutableStateOf<UnifiedItem?>(null) }
+    val cardDelete = remember { { item: UnifiedItem -> deleteTarget.value = item } }
     val cardUpdateLink = remember {
         { item: UiDownload -> updateLinkTarget.value = item }
     }
@@ -194,7 +267,7 @@ fun HomeScreen(
                         Spacer(Modifier.width(8.dp))
                     }
                     Text(
-                        text = stringResource(R.string.speed_total),
+                        text = stringResource(R.string.download_speed_total),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -239,17 +312,31 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (state.category != null) {
+                if (state.category != null || state.pinnedOnly) {
                     Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        FilterChip(
-                            selected = true,
-                            onClick = { vm.setCategory(null) },
-                            label = { Text(stringResource(categoryLabelRes(state.category))) },
-                            trailingIcon = {
-                                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.all_categories))
-                            }
-                        )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.category != null) {
+                            FilterChip(
+                                selected = true,
+                                onClick = { vm.setCategory(null) },
+                                label = { Text(stringResource(categoryLabelRes(state.category))) },
+                                trailingIcon = {
+                                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.all_categories))
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            )
+                        }
+                        if (state.pinnedOnly) {
+                            FilterChip(
+                                selected = true,
+                                onClick = { vm.setPinnedOnly(false) },
+                                label = { Text(stringResource(R.string.pinned)) },
+                                trailingIcon = {
+                                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.all))
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -328,10 +415,11 @@ fun HomeScreen(
         Spacer(Modifier.height(8.dp))
         val filterDefs = listOf(
             DownloadFilter.ALL to R.string.all,
-            DownloadFilter.DOWNLOADING to R.string.downloading,
+            DownloadFilter.DOWNLOADING to R.string.filter_active,
             DownloadFilter.QUEUED to R.string.queued,
             DownloadFilter.COMPLETED to R.string.completed,
-            DownloadFilter.FAILED to R.string.with_error
+            DownloadFilter.FAILED to R.string.with_error,
+            DownloadFilter.TORRENT to R.string.torrent_kind
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(filterDefs) { (filter, labelRes) ->
@@ -349,7 +437,8 @@ fun HomeScreen(
                     } else {
                         null
                     },
-                    label = { Text("${stringResource(labelRes)} (${filterCounts[filter] ?: 0})") }
+                    label = { Text("${stringResource(labelRes)} (${filterCounts[filter] ?: 0})") },
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
         }
@@ -395,7 +484,11 @@ fun HomeScreen(
                         // FlowRow: com fonte grande as ações quebram de linha
                         // em vez de estourar a largura.
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { vm.pauseSelected() }) {
+                            TextButton(
+                                onClick = {
+                                    vm.pauseSelected(pauseNothingMsg, batchPausedVerb)
+                                }
+                            ) {
                                 Icon(
                                     Icons.Filled.Pause,
                                     contentDescription = null,
@@ -404,7 +497,11 @@ fun HomeScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Text(stringResource(R.string.selection_pause))
                             }
-                            TextButton(onClick = { vm.resumeSelected() }) {
+                            TextButton(
+                                onClick = {
+                                    vm.resumeSelected(resumeNothingMsg, batchResumedVerb)
+                                }
+                            ) {
                                 Icon(
                                     Icons.Filled.PlayArrow,
                                     contentDescription = null,
@@ -436,8 +533,31 @@ fun HomeScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        val list = state.filteredDownloads
-        if (state.downloads.isEmpty()) {
+        // Erro ao restaurar a sessão torrent: banner honesto na
+        // lista única (downloads comuns continuam visíveis).
+        state.torrentLoadError?.let { torrentError ->
+            NoticeBanner(torrentError, NoticeKind.ERROR)
+            Spacer(Modifier.height(8.dp))
+        }
+        if (state.torrentLoading && state.torrents.isEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    stringResource(R.string.torrent_loading),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+
+        val list = state.filteredItems
+        val totalItems = state.downloads.size + state.torrents.size
+        if (totalItems == 0 && !state.loading && !state.torrentLoading) {
             EmptyState(
                 icon = Icons.Filled.Download,
                 title = stringResource(R.string.empty_title),
@@ -447,7 +567,7 @@ fun HomeScreen(
                 onAction = onNewDownload,
                 modifier = Modifier.weight(1f)
             )
-        } else if (list.isEmpty()) {
+        } else if (list.isEmpty() && totalItems > 0) {
             EmptyState(
                 icon = Icons.Filled.Inbox,
                 title = stringResource(R.string.empty_filtered_title),
@@ -457,34 +577,47 @@ fun HomeScreen(
                 onAction = {
                     vm.setFilter(DownloadFilter.ALL)
                     vm.setCategory(null)
+                    vm.setPinnedOnly(false)
                     vm.setQuery("")
                 },
                 modifier = Modifier.weight(1f)
             )
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(list, key = { it.id }, contentType = { "download" }) { item ->
-                    DownloadRowCard(
+                items(list, key = { it.key }, contentType = { it.kind }) { item ->
+                    UnifiedRowCard(
                         modifier = Modifier.animateItem(),
                         item = item,
-                        selected = item.id in state.selectedIds,
-                        pinned = item.id in state.settings.pinnedIds,
+                        http = if (item.kind == ItemKind.HTTP) {
+                            httpById[item.key.removePrefix("http:")]
+                        } else {
+                            null
+                        },
+                        torrent = if (item.kind == ItemKind.TORRENT) {
+                            torrentById[
+                                item.key.removePrefix("torrent:")
+                                    .toLongOrNull()
+                            ]
+                        } else {
+                            null
+                        },
+                        selected = item.key in state.selectedIds,
+                        pinned = isPinnedKey(state.settings.pinnedIds, item.key),
                         selectionMode = state.selectionMode,
                         onClick = cardClick,
                         onLongClick = cardSelect,
-                        onPause = cardPause,
-                        onResume = cardResume,
-                        onRetry = cardRetry,
-                        onCancel = cardCancel,
+                        onPrimary = cardPrimary,
+                        onCancelHttp = cardCancelHttp,
                         onDelete = cardDelete,
                         onUpdateLink = cardUpdateLink,
                         onTogglePin = cardPin,
-                        onOpenFile = onOpenFile,
-                        onDetails = onOpenDetails
+                        onOpenFile = cardOpenFile,
+                        onDetails = cardDetails
                     )
                 }
             }
@@ -528,7 +661,7 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        vm.deleteSelected(deleteFiles)
+                        vm.deleteSelected(deleteFiles, batchDeletedVerb)
                         deleteSelection = false
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -546,17 +679,25 @@ fun HomeScreen(
     }
 
     deleteTarget.value?.let { target ->
-        var deleteFile by remember(target.id) { mutableStateOf(false) }
+        var deleteFile by remember(target.key) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { deleteTarget.value = null },
             title = { Text(stringResource(R.string.delete)) },
             text = {
                 Column {
                     Text(
-                        target.fileName,
+                        target.name,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (target.kind == ItemKind.TORRENT) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            stringResource(R.string.torrent_delete_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
                 }
@@ -564,7 +705,18 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        vm.delete(target.id, deleteFile)
+                        when (target.kind) {
+                            ItemKind.HTTP -> vm.delete(
+                                target.key.removePrefix("http:"), deleteFile
+                            )
+                            ItemKind.TORRENT ->
+                                target.key.removePrefix("torrent:")
+                                    .toLongOrNull()?.let { id ->
+                                        vm.deleteTorrent(
+                                            id, deleteFile, torrentDeletedMsg
+                                        )
+                                    }
+                        }
                         deleteTarget.value = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -622,32 +774,49 @@ private fun LiveDot() {
     )
 }
 
+/**
+ * Card único da lista (HTTP e torrent, mesma anatomia): badge de
+ * categoria, nome, meta, ação primária por estado, menu, progresso
+ * e chip de status. O tipo aparece só como detalhe discreto
+ * (chip Torrent + upload/peers na meta) — nunca outra tela.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DownloadRowCard(
-    item: UiDownload,
+private fun UnifiedRowCard(
+    item: UnifiedItem,
+    http: UiDownload?,
+    torrent: TorrentSnapshot?,
     selected: Boolean,
     pinned: Boolean,
     selectionMode: Boolean,
-    // Handlers por id/item estáveis do pai: lambda nova por card a cada
-    // tick impedia o Compose de pular cards que não mudaram.
-    onClick: (UiDownload) -> Unit,
+    // Handlers estáveis do pai: lambda nova por card a cada tick
+    // impedia o Compose de pular cards que não mudaram.
+    onClick: (UnifiedItem) -> Unit,
     onLongClick: (String) -> Unit,
-    onPause: (String) -> Unit,
-    onResume: (String) -> Unit,
-    onRetry: (String) -> Unit,
-    onCancel: (String) -> Unit,
-    onDelete: (UiDownload) -> Unit,
+    onPrimary: (UnifiedItem, UiDownload?) -> Unit,
+    onCancelHttp: (String) -> Unit,
+    onDelete: (UnifiedItem) -> Unit,
     onUpdateLink: (UiDownload) -> Unit,
     onTogglePin: (String) -> Unit,
     onOpenFile: (UiDownload) -> Unit,
     onDetails: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var menu by remember(item.id) { mutableStateOf(false) }
+    var menu by remember(item.key) { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     val selectedLabel = stringResource(R.string.selected_item)
+    val notSelectedLabel = stringResource(R.string.not_selected_item)
     val pinnedLabel = stringResource(R.string.pinned_item)
+    val kindLabel = stringResource(
+        if (item.kind == ItemKind.TORRENT) {
+            R.string.torrent_kind
+        } else {
+            R.string.download_kind
+        }
+    )
+    val statusLabel = stringResource(statusResId(item.status))
+    val detailsLabel = stringResource(R.string.details)
+    val selectLabel = stringResource(R.string.select_item)
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -669,17 +838,31 @@ private fun DownloadRowCard(
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.large)
             .semantics {
+                contentDescription = item.name
                 stateDescription = listOfNotNull(
-                    if (selected) selectedLabel else null,
+                    kindLabel,
+                    statusLabel,
+                    if (selectionMode) {
+                        if (selected) selectedLabel else notSelectedLabel
+                    } else {
+                        null
+                    },
                     if (pinned) pinnedLabel else null
                 ).joinToString(", ")
             }
             .combinedClickable(
                 onClick = { onClick(item) },
+                onClickLabel = if (selectionMode) {
+                    selectLabel
+                } else {
+                    detailsLabel
+                },
                 onLongClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongClick(item.id)
-                }
+                    onLongClick(item.key)
+                },
+                onLongClickLabel = selectLabel,
+                role = Role.Button
             )
     ) {
         Column(Modifier.padding(16.dp)) {
@@ -689,7 +872,7 @@ private fun DownloadRowCard(
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = item.fileName,
+                            text = item.name,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 2,
@@ -708,7 +891,7 @@ private fun DownloadRowCard(
                     }
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = metaLine(item),
+                        text = metaLine(item, torrent),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -716,36 +899,56 @@ private fun DownloadRowCard(
                     )
                 }
                 // Ação primária óbvia por estado, em botão tonal de 48dp.
-                when (item.status) {
-                    "DOWNLOADING", "VERIFYING" -> FilledTonalIconButton(
-                        onClick = { onPause(item.id) },
+                when (primaryActionFor(item)) {
+                    PrimaryAction.PAUSE -> FilledTonalIconButton(
+                        onClick = { onPrimary(item, http) },
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
+                        Icon(
+                            Icons.Filled.Pause,
+                            contentDescription = stringResource(
+                                if (item.status == "SEEDING") {
+                                    R.string.torrent_seed_stop
+                                } else {
+                                    R.string.pause
+                                }
+                            )
+                        )
                     }
-                    "QUEUED", "SCHEDULED" -> FilledTonalIconButton(
-                        // Na fila/agendado, "retomar" era no-op com
-                        // ícone de play: a ação útil é pausar (sair da
-                        // fila sem perder o item).
-                        onClick = { onPause(item.id) },
+                    PrimaryAction.RESUME -> FilledTonalIconButton(
+                        onClick = { onPrimary(item, http) },
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.pause))
+                        // Torrent concluído: mesmo ícone/rótulo do
+                        // detalhe (Upload/"Semear"), não Play/"Retomar".
+                        val seeding = item.kind == ItemKind.TORRENT &&
+                            item.status == "FINISHED"
+                        Icon(
+                            if (seeding) {
+                                Icons.Filled.Upload
+                            } else {
+                                Icons.Filled.PlayArrow
+                            },
+                            contentDescription = stringResource(
+                                if (seeding) {
+                                    R.string.torrent_seed_start
+                                } else {
+                                    R.string.resume
+                                }
+                            )
+                        )
                     }
-                    "PAUSED" -> FilledTonalIconButton(
-                        onClick = { onResume(item.id) },
+                    PrimaryAction.RETRY -> FilledTonalIconButton(
+                        onClick = { onPrimary(item, http) },
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.resume))
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = stringResource(R.string.retry)
+                        )
                     }
-                    "FAILED", "CANCELLED" -> FilledTonalIconButton(
-                        onClick = { onRetry(item.id) },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.retry))
-                    }
-                    "COMPLETED" -> FilledTonalIconButton(
-                        onClick = { onOpenFile(item) },
+                    PrimaryAction.OPEN -> FilledTonalIconButton(
+                        onClick = { onPrimary(item, http) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -753,7 +956,7 @@ private fun DownloadRowCard(
                             contentDescription = stringResource(R.string.open_file)
                         )
                     }
-                    else -> Unit
+                    PrimaryAction.NONE -> Unit
                 }
                 Box {
                     IconButton(onClick = { menu = true }) {
@@ -766,13 +969,13 @@ private fun DownloadRowCard(
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.details)) },
                             leadingIcon = { Icon(Icons.Filled.OpenInNew, null) },
-                            onClick = { menu = false; onDetails(item.id) }
+                            onClick = { menu = false; onDetails(item.key) }
                         )
-                        if (item.status == "COMPLETED") {
+                        if (http != null && item.status == "COMPLETED") {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.open_file)) },
                                 leadingIcon = { Icon(Icons.Filled.OpenInNew, null) },
-                                onClick = { menu = false; onOpenFile(item) }
+                                onClick = { menu = false; onOpenFile(http) }
                             )
                         }
                         DropdownMenuItem(
@@ -783,27 +986,28 @@ private fun DownloadRowCard(
                                     null
                                 )
                             },
-                            onClick = { menu = false; onTogglePin(item.id) }
+                            onClick = { menu = false; onTogglePin(item.key) }
                         )
-                        // Concluído não mostra "Atualizar link" (igual
-                        // aos Detalhes): atualizar reenfileirava e
-                        // baixava de novo por cima do arquivo pronto.
-                        if (item.status != "COMPLETED") {
+                        // Só HTTP: atualizar link / cancelar. Concluído
+                        // não mostra "Atualizar link" (reenfileirava e
+                        // baixava de novo por cima do arquivo pronto).
+                        if (http != null && item.status != "COMPLETED") {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.update_link)) },
                                 leadingIcon = { Icon(Icons.Filled.Link, null) },
-                                onClick = { menu = false; onUpdateLink(item) }
+                                onClick = { menu = false; onUpdateLink(http) }
                             )
                         }
-                        if (item.status != "COMPLETED" &&
+                        if (http != null && item.status != "COMPLETED" &&
                             item.status != "CANCELLED"
                         ) {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.cancel)) },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.Close, null)
-                                },
-                                onClick = { menu = false; onCancel(item.id) }
+                                leadingIcon = { Icon(Icons.Filled.Close, null) },
+                                onClick = {
+                                    menu = false
+                                    onCancelHttp(http.id)
+                                }
                             )
                         }
                         DropdownMenuItem(
@@ -825,10 +1029,24 @@ private fun DownloadRowCard(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            SegmentedProgress(item)
+            if (http != null) {
+                SegmentedProgress(http)
+            } else {
+                SegmentedProgress(
+                    status = item.status,
+                    downloadedBytes = item.doneBytes,
+                    totalBytes = item.totalBytes,
+                    segments = 0,
+                    isActive = item.isActive
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusChip(item.status)
+                if (item.kind == ItemKind.TORRENT) {
+                    Spacer(Modifier.width(6.dp))
+                    TorrentKindChip()
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = progressText(item),
@@ -838,14 +1056,15 @@ private fun DownloadRowCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                if (item.totalBytes > 0 || item.status == "COMPLETED") {
+                if (item.totalBytes > 0 || item.isCompleted) {
                     Text(
                         text = formatPercent(item.percent),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        color = when (item.status) {
-                            "FAILED" -> MaterialTheme.colorScheme.error
-                            "COMPLETED" -> MaterialTheme.colorScheme.secondary
+                        color = when {
+                            item.isFailed -> MaterialTheme.colorScheme.error
+                            item.isCompleted ->
+                                MaterialTheme.colorScheme.secondary
                             else -> MaterialTheme.colorScheme.primary
                         }
                     )
@@ -870,12 +1089,17 @@ private fun DownloadRowCard(
                     )
                 }
             }
-            val msg = item.error ?: item.message
+            val msg = item.error
             if (!msg.isNullOrBlank()) {
                 Spacer(Modifier.height(8.dp))
                 NoticeBanner(
-                    text = humanizeEngineText(msg),
-                    kind = if (item.status == "FAILED") NoticeKind.ERROR else NoticeKind.INFO
+                    // Mesmo texto humanizado do detalhe, nos dois tipos.
+                    text = if (item.kind == ItemKind.TORRENT) {
+                        humanizeTorrentErrorText(msg)
+                    } else {
+                        humanizeEngineText(msg)
+                    },
+                    kind = if (item.isFailed) NoticeKind.ERROR else NoticeKind.INFO
                 )
             }
         }
@@ -883,34 +1107,54 @@ private fun DownloadRowCard(
 }
 
 @Composable
-private fun metaLine(item: UiDownload): String {
+private fun metaLine(item: UnifiedItem, torrent: TorrentSnapshot?): String {
     val sizePart = if (item.totalBytes > 0) {
-        "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}"
+        "${formatBytes(item.doneBytes)} / ${formatBytes(item.totalBytes)}"
     } else {
-        formatBytes(item.downloadedBytes)
+        formatBytes(item.doneBytes)
     }
-    val speedPart = if (item.isActive) formatSpeed(item.speedBps) else ""
-    val etaPart = if (item.isActive && item.etaSeconds >= 0) {
+    val speedPart = if (item.isActive && item.downloadBps > 0) {
+        formatSpeed(item.downloadBps)
+    } else {
+        ""
+    }
+    val uploadPart = if (torrent != null && torrent.uploadBps > 0) {
+        "↑ " + formatSpeed(torrent.uploadBps)
+    } else {
+        ""
+    }
+    val peersPart = if (torrent != null && item.isActive) {
+        stringResource(
+            R.string.torrent_peers_detail,
+            torrent.peersLive, torrent.peersConnecting
+        )
+    } else {
+        ""
+    }
+    val etaPart = if (item.isActive && item.etaSeconds > 0 &&
+        !item.isCompleted
+    ) {
         stringResource(R.string.eta_remaining, formatDuration(item.etaSeconds))
     } else {
         ""
     }
-    return listOf(sizePart, speedPart, etaPart).filter { it.isNotBlank() }.joinToString(" • ")
+    return listOf(sizePart, speedPart, uploadPart, peersPart, etaPart)
+        .filter { it.isNotBlank() }.joinToString(" • ")
 }
 
 @Composable
-private fun progressText(item: UiDownload): String {
-    return when (item.status) {
-        "DOWNLOADING", "VERIFYING" -> if (item.totalBytes > 0) {
-            "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}"
+private fun progressText(item: UnifiedItem): String {
+    return when {
+        item.isActive && !item.isCompleted -> if (item.totalBytes > 0) {
+            "${formatBytes(item.doneBytes)} / ${formatBytes(item.totalBytes)}"
         } else {
-            formatBytes(item.downloadedBytes)
+            formatBytes(item.doneBytes)
         }
-        "COMPLETED" -> formatBytes(
-            if (item.totalBytes > 0) item.totalBytes else item.downloadedBytes
+        item.isCompleted -> formatBytes(
+            if (item.totalBytes > 0) item.totalBytes else item.doneBytes
         )
         // Chip já anuncia o status; aqui vai o tamanho baixado, sem repetir.
-        else -> formatBytes(item.downloadedBytes)
+        else -> formatBytes(item.doneBytes)
     }
 }
 

@@ -511,6 +511,9 @@ fun ImportLinksSheet(
                     }
                 }
                 items(magnetLinks, key = { it.dedupeKey }) { link ->
+                    // Mesmo dedupe do HTTP: magnet já na lista é
+                    // marcado, não oferecido como se fosse novo.
+                    val alreadyExists = link.dedupeKey in existingDedupeKeys
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -524,13 +527,26 @@ fun ImportLinksSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(
-                            link.label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                link.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (alreadyExists) {
+                                Text(
+                                    stringResource(
+                                        R.string.import_already_exists
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                         val openDesc = stringResource(
                             R.string.import_magnet_open, link.label
                         )
@@ -604,6 +620,10 @@ fun ImportLinksSheet(
 fun ExportLinksDialog(
     linkCount: Int,
     exportText: String,
+    // Exportação é só de links HTTP (snapshot do torrent não traz
+    // magnet/trackers para reconstruir): quem fica fora é dito na
+    // tela, nunca omitido em silêncio.
+    excludedTorrentCount: Int = 0,
     onDismiss: () -> Unit,
     onFeedback: (String) -> Unit
 ) {
@@ -615,7 +635,20 @@ fun ExportLinksDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.export_links_title)) },
         text = {
-            Text(stringResource(R.string.export_links_desc, linkCount))
+            Column {
+                Text(stringResource(R.string.export_links_desc, linkCount))
+                if (excludedTorrentCount > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(
+                            R.string.export_torrents_excluded,
+                            excludedTorrentCount
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         },
         confirmButton = {
             TextButton(

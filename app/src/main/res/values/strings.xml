@@ -3,7 +3,6 @@
     <string name="app_name">FluxDL</string>
 
     <string name="all">Todos</string>
-    <string name="downloading">Baixando</string>
     <string name="queued">Na fila</string>
     <string name="completed">Concluídos</string>
     <string name="with_error">Com erro</string>
@@ -14,13 +13,14 @@
     <string name="sort_size_asc">Menor tamanho</string>
     <string name="sort_size_desc">Maior tamanho</string>
 
-    <string name="speed_total">Velocidade total</string>
-    <string name="active_now">Baixando agora</string>
+    <string name="download_speed_total">Velocidade total de download</string>
+    <string name="download_speed_item">Velocidade de download</string>
+    <string name="active_now">Ativos agora</string>
     <string name="free_space">Espaço livre</string>
 
     <string name="new_download">Novo download</string>
-    <string name="link_url">Link (URL)</string>
-    <string name="link_hint">https://…</string>
+    <string name="link_url">Link, magnet ou infohash</string>
+    <string name="link_hint">https://… ou magnet:?xt=urn:btih:…</string>
     <string name="paste">Colar</string>
     <string name="fetch_info">Buscar informações</string>
     <string name="file_name">Nome do arquivo</string>
@@ -98,7 +98,7 @@
     <string name="all_categories">Todas as categorias</string>
 
     <string name="empty_title">Nenhum download ainda</string>
-    <string name="empty_desc">Cole um link ou compartilhe um arquivo da web para baixar aqui — com retomada, vários segmentos e sem anúncios.</string>
+    <string name="empty_desc">Cole um link, magnet ou arquivo .torrent para baixar aqui — downloads e torrents na mesma lista, sem anúncios.</string>
     <string name="empty_filtered_title">Nada por aqui</string>
     <string name="empty_filtered_desc">Nenhum item combina com o filtro/busca atual.</string>
     <string name="clear_filters">Limpar filtros</string>
@@ -181,7 +181,6 @@
     <string name="browser_clear_links">Limpar</string>
     <string name="browser_stop">Parar</string>
     <string name="browser_home">Página inicial</string>
-    <string name="browser_links_short">Links</string>
     <string name="browser_clear_address">Limpar endereço</string>
     <string name="browser_paste_address">Colar endereço</string>
     <string name="browser_home_subtitle">Busque ou cole um link para baixar sem anúncios.</string>
@@ -235,7 +234,6 @@
     <string name="browser_close_tab">Fechar guia %1$s</string>
     <string name="browser_tabs_limit">Limite de %1$d guias atingido. Feche uma guia para abrir outra.</string>
     <string name="browser_videos_title">Vídeos nesta página</string>
-    <string name="browser_videos_short">Vídeos</string>
     <string name="browser_videos_empty_title">Nenhum vídeo ainda</string>
     <string name="browser_videos_empty">Nenhum vídeo detectado nesta página ainda. Dê play no vídeo do site e tente de novo.</string>
     <string name="browser_video_preview">Prévia</string>
@@ -303,10 +301,10 @@
     <string name="show_all_segments">Mostrar todos os %1$d segmentos</string>
     <string name="show_fewer_segments">Mostrar menos segmentos</string>
     <string name="segments_summary">%1$d de %2$d segmentos concluídos</string>
-    <string name="new_download_subtitle">Cole o link: o FluxDL busca o nome real, o tamanho e a retomada antes de adicionar.</string>
+    <string name="new_download_subtitle">Cole um link, magnet ou infohash — ou abra um arquivo .torrent. Nada baixa sem você confirmar.</string>
     <string name="appearance_preview">Pré-visualização</string>
     <string name="storage_used">%1$s usados de %2$s</string>
-    <string name="speed_graph_description">Gráfico da velocidade total recente</string>
+    <string name="speed_graph_description">Gráfico da velocidade total de download recente</string>
     <string name="pinned_item">Fixado</string>
     <string name="downloaded_label">Baixado</string>
     <string name="eta_label">Tempo restante</string>
@@ -448,13 +446,8 @@
     <string name="adblocker_toggle_main">Ativar ou desativar o bloqueador de anúncios</string>
     <string name="adblocker_toggle_builtin">Ativar ou desativar a proteção embutida do FluxDL</string>
     <string name="torrent">Torrents</string>
-    <string name="torrent_add">Novo torrent</string>
-    <string name="torrent_empty_title">Nenhum torrent ainda</string>
-    <string name="torrent_empty_desc">Cole um link magnet ou abra um arquivo .torrent para começar. Você escolhe quais arquivos baixar antes de começar.</string>
     <string name="torrent_ip_warning">No torrent, seu endereço IP fica visível para os peers, trackers e a rede DHT — é assim que o BitTorrent funciona. Baixe só conteúdo que você tem direito de baixar.</string>
     <string name="torrent_output_note">Arquivos ficam em %1$s (pasta do app).</string>
-    <string name="torrent_source_label">Link magnet ou infohash</string>
-    <string name="torrent_source_hint">magnet:?xt=urn:btih:…</string>
     <string name="torrent_open_file">Abrir arquivo .torrent</string>
     <string name="torrent_preview">Ver arquivos</string>
     <string name="torrent_previewing">Buscando metadados nos peers… pode levar um tempo.</string>
@@ -463,22 +456,15 @@
     <string name="torrent_start">Baixar selecionados</string>
     <string name="torrent_start_paused">Adicionar pausado</string>
     <string name="torrent_added">Torrent adicionado.</string>
-    <string name="torrent_pause">Pausar</string>
-    <string name="torrent_resume">Retomar</string>
     <string name="torrent_seed_stop">Parar de semear</string>
-    <string name="torrent_delete">Excluir torrent</string>
     <string name="torrent_delete_title">Excluir este torrent?</string>
     <string name="torrent_delete_desc">Excluir só da lista mantém os arquivos baixados. Excluir com arquivos apaga também o que já baixou.</string>
-    <string name="torrent_delete_list_only">Só da lista</string>
-    <string name="torrent_delete_with_files">Com os arquivos</string>
     <string name="torrent_deleted">Torrent excluído.</string>
     <string name="torrent_status_initializing">Preparando…</string>
     <string name="torrent_status_live">Baixando</string>
-    <string name="torrent_status_paused">Pausado</string>
     <string name="torrent_status_error">Erro</string>
     <string name="torrent_status_finished">Concluído</string>
     <string name="torrent_status_seeding">Semeando</string>
-    <string name="torrent_ratio">razão %1$s</string>
     <string name="torrent_seed_setting">Semear ao concluir</string>
     <string name="torrent_seed_setting_desc">Continuar enviando (upload) depois de baixar, ajudando outros peers. Desligado, o torrent pausa sozinho ao concluir.</string>
     <string name="torrent_limits_note">Limites valem para torrents novos; mudar o limite (aumentar ou diminuir) não afeta torrents já adicionados até a próxima abertura do app (limite da biblioteca atual). 0 = sem limite, mínimo 16 KiB/s. Torrent não segue o \"somente Wi-Fi\" nem o proxy dos downloads comuns, e semear continua até você pausar.</string>
@@ -487,7 +473,6 @@
     <string name="torrent_files">Arquivos</string>
     <string name="torrent_apply_selection">Aplicar seleção</string>
     <string name="torrent_selection_applied">Seleção atualizada.</string>
-    <string name="torrent_cancel">Cancelar</string>
     <string name="torrent_seed_limits">Seed e limites</string>
     <string name="torrent_select_all">Todos</string>
     <string name="torrent_select_none">Nenhum</string>
@@ -523,15 +508,43 @@
     <string name="import_select_all">Selecionar todos</string>
     <string name="import_select_none">Limpar seleção</string>
     <string name="import_add_selected">Adicionar %1$d</string>
-    <string name="import_magnet_note">Magnet abre na tela de Torrents para você conferir os arquivos antes — metadados só são buscados quando você pedir.</string>
-    <string name="import_magnet_open">Abrir magnet %1$s nos Torrents</string>
+    <string name="import_magnet_note">Magnet abre no novo download para você conferir os arquivos antes — metadados só são buscados quando você pedir.</string>
+    <string name="import_magnet_open">Abrir magnet %1$s</string>
     <string name="import_file_failed">Não foi possível ler esse arquivo. Tente um .txt com os links.</string>
     <string name="import_clipboard_empty">A área de transferência não tem texto com links.</string>
     <string name="export_links_title">Exportar links dos downloads</string>
     <string name="export_links_desc">%1$d link(s) serão compartilhados em texto, um por linha. Atenção: link pode conter token de acesso — compartilhe só com quem pode baixar.</string>
     <string name="export_links_empty">Nenhum download com link para exportar.</string>
+    <string name="export_torrents_excluded">%1$d torrent(s) não entram nesta exportação: ela leva só os links dos downloads comuns.</string>
+    <string name="export_only_torrents">Só há torrents na lista e a exportação leva apenas links de downloads comuns.</string>
     <string name="export_share">Compartilhar</string>
     <string name="export_copy">Copiar</string>
     <string name="export_copied">Links copiados.</string>
     <string name="share_failed">Não foi possível abrir o compartilhamento.</string>
+
+    <!-- Lista única (HTTP + torrent) -->
+    <string name="filter_active">Ativos</string>
+    <string name="torrent_kind">Torrent</string>
+    <string name="download_kind">Download comum</string>
+    <string name="select_item">Selecionar</string>
+    <string name="torrent_detected_note">Torrent detectado: confira os arquivos antes de baixar.</string>
+    <string name="torrent_files_empty">Os arquivos aparecem quando os metadados chegarem.</string>
+    <string name="torrent_peers_section">Peers e seed</string>
+    <string name="torrent_peers_label">Peers</string>
+    <string name="torrent_upload_label">Upload</string>
+    <string name="torrent_ratio_label">Razão (upload/download)</string>
+    <string name="torrent_infohash_label">Infohash</string>
+    <string name="torrent_seed_start">Semear</string>
+    <string name="torrent_seed_summary_on">Seed ao concluir ligado</string>
+    <string name="torrent_seed_summary_off">Seed ao concluir desligado</string>
+    <string name="torrent_file_busy_ignored">O arquivo escolhido não foi aberto porque já há uma operação em andamento. Tente de novo quando ela terminar.</string>
+    <string name="selection_pause_nothing">Nada para pausar: os selecionados já estão pausados ou concluídos.</string>
+    <string name="selection_resume_nothing">Nada para retomar: os selecionados já estão ativos ou concluídos. Torrent concluído semeia pela ação individual.</string>
+    <string name="batch_verb_paused">pausado</string>
+    <string name="batch_verb_resumed">retomado</string>
+    <string name="batch_verb_deleted">excluído</string>
+    <string name="torrent_seed_value_on">Ligado</string>
+    <string name="torrent_seed_value_off">Desligado</string>
+    <string name="torrent_graph_upload_note">Gráfico: velocidade de envio (seed).</string>
+    <string name="probe_failed_generic">Falha ao sondar o servidor</string>
 </resources>

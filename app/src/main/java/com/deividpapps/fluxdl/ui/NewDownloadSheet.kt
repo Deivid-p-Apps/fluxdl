@@ -31,6 +31,10 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Hub
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,7 +85,9 @@ import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.invalidHeaderLine
-import com.deividpapps.fluxdl.data.extractHttpUrl
+import com.deividpapps.fluxdl.data.NewDownloadKind
+import com.deividpapps.fluxdl.data.classifyNewDownloadInput
+import com.deividpapps.fluxdl.data.torrentErrorText
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isValidSha256
 import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
@@ -97,6 +103,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
     NOW(R.string.now, 0L),
@@ -104,7 +112,10 @@ private enum class ScheduleOption(val labelRes: Int, val delayMs: Long) {
     IN_3H(R.string.in_3h, 10_800_000L)
 }
 
-/** Folha inferior "Novo download": link, nome, pasta, conexões, prioridade, agenda. */
+/** Folha inferior "Novo download" (fluxo único): link http, magnet,
+ * infohash ou arquivo .torrent no mesmo campo — o tipo é detectado
+ * e roteado (prévia de arquivos do torrent antes de baixar; probe
+ * HTTP como sempre). Nunca baixa sozinho. */
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun NewDownloadSheet(
@@ -115,13 +126,23 @@ fun NewDownloadSheet(
     initialFileName: String? = null,
     initialHeaders: Map<String, String> = emptyMap(),
     initialNameFromDisposition: Boolean = false,
-    cookieProvider: (String) -> String? = { null }
+    cookieProvider: (String) -> String? = { null },
+    onFeedback: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
-    var url by remember(initialUrl, initialFileName) { mutableStateOf(initialUrl) }
+    // Texto compartilhado com link/magnet embutido já entra extraído
+    // (mesma regra do botão Colar); content:// de .torrent não casa
+    // com classify e segue cru para o LaunchedEffect abaixo.
+    var url by remember(initialUrl, initialFileName) {
+        mutableStateOf(
+            classifyNewDownloadInput(initialUrl)
+                .takeIf { it.kind != NewDownloadKind.UNKNOWN }?.value
+                ?: initialUrl
+        )
+    }
     var fileName by remember(initialUrl, initialFileName) {
         mutableStateOf(
             initialFileName?.takeIf { it.isNotBlank() } ?: fileNameFromUrl(initialUrl)
@@ -191,27 +212,99 @@ fun NewDownloadSheet(
     val pasteNoLinkMsg = stringResource(R.string.paste_no_link)
     val headerInvalidMsg = stringResource(R.string.header_invalid_generic)
     val probeFailedFmt = stringResource(R.string.probe_failed_can_add)
+    val probeFailedGenericMsg = stringResource(R.string.probe_failed_generic)
+    val torrentFileBusyMsg =
+        stringResource(R.string.torrent_file_busy_ignored)
     val fetchingRealNameMsg = stringResource(R.string.fetching_real_name)
     val probeChangedMsg = stringResource(R.string.probe_url_changed)
     val addFailedFmt = stringResource(R.string.add_failed)
     val invalidHeaderFmt = stringResource(R.string.invalid_header)
     val isManifest = extensionFromUrl(url) == "m3u8" || extensionFromUrl(url) == "mpd"
+    // Fluxo único: magnet/infohash no campo ou .torrent aberto
+    // roteia para a prévia do torrent dentro desta mesma folha.
+    var torrentBytes by remember(initialUrl) { mutableStateOf<ByteArray?>(null) }
+    var torrentBusy by remember { mutableStateOf(false) }
+    val classified = classifyNewDownloadInput(url)
+    val isTorrentUri = url.startsWith("content://") ||
+        url.startsWith("file://")
+    val isTorrentMode = torrentBytes != null || isTorrentUri ||
+        classified.kind == NewDownloadKind.MAGNET ||
+        classified.kind == NewDownloadKind.INFOHASH
+    // Erro da folha é banner interno (localError): snackbar do pai
+    // fica atrás do ModalBottomSheet e ninguém vê. Rola ao topo,
+    // onde o banner mora.
+    fun reportError(message: String) {
+        localError = message
+        probeInfo = null
+        scope.launch { scrollState.animateScrollTo(0) }
+    }
+
+    // Banner único da folha: todo erro passa por reportError
+    // (limpa o SUCCESS/INFO do probe) e todo sucesso passa por
+    // aqui (limpa o ERROR) — nunca os dois ao mesmo tempo, nunca
+    // dois banners de busy (a prévia de torrent reporta pra cá).
+    fun clearBanner() {
+        localError = null
+        probeInfo = null
+    }
+
+    // .torrent vindo de intent (content:// ou file://): lê os bytes
+    // (teto de 16 MiB) e cai na prévia — metadados só no toque.
+    LaunchedEffect(initialUrl) {
+        if (initialUrl.startsWith("content://") ||
+            initialUrl.startsWith("file://")
+        ) {
+            val read = withContext(Dispatchers.IO) {
+                readTorrentBytes(context, android.net.Uri.parse(initialUrl))
+            }
+            if (read != null) {
+                torrentBytes = read
+                url = ""
+                clearBanner()
+            } else {
+                url = ""
+                reportError(torrentErrorText(null, UserAction.ADD))
+            }
+        }
+    }
+    // Leitura assíncrona do .torrent recheca busy ao concluir:
+    // operação que ligou durante o IO não tem a fonte trocada, e o
+    // arquivo ignorado gera aviso (nunca some em silêncio).
+    val latestTorrentBusy by rememberUpdatedState(torrentBusy || adding)
+    val torrentFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: android.net.Uri? ->
+        if (uri != null && latestTorrentBusy) {
+            reportError(torrentFileBusyMsg)
+        } else if (uri != null) {
+            scope.launch {
+                val read = withContext(Dispatchers.IO) {
+                    readTorrentBytes(context, uri)
+                }
+                when {
+                    latestTorrentBusy -> reportError(torrentFileBusyMsg)
+                    read != null -> {
+                        torrentBytes = read
+                        url = ""
+                        clearBanner()
+                    }
+                    else -> reportError(
+                        torrentErrorText(null, UserAction.ADD)
+                    )
+                }
+            }
+        }
+    }
 
     // Nome provisório derivado da URL enquanto o probe não resolve o real.
     LaunchedEffect(url) {
-        if (!nameEdited && !userEditedName && url.isNotBlank() &&
-            url.trim() != probedUrl
+        if (!isTorrentMode && !nameEdited && !userEditedName &&
+            url.isNotBlank() && url.trim() != probedUrl
         ) {
             val keepInitial = url.trim() == initialUrl.trim() &&
                 !initialFileName.isNullOrBlank()
             if (!keepInitial) fileName = fileNameFromUrl(url)
         }
-    }
-
-    fun reportError(message: String) {
-        localError = message
-        probeInfo = null
-        scope.launch { scrollState.animateScrollTo(0) }
     }
 
     fun safeCookieFor(targetUrl: String): String? {
@@ -272,6 +365,9 @@ fun NewDownloadSheet(
             // Evita que LaunchedEffect(url) sobrescreva o nome resolvido.
             nameEdited = true
         }
+        // Sucesso do probe limpa erro anterior: SUCCESS/INFO e
+        // ERROR nunca dividem a folha.
+        localError = null
         probeConfirmed = confirmed
         probeInfo = probeInfoText(
             totalBytes = info.totalBytes,
@@ -321,14 +417,12 @@ fun NewDownloadSheet(
                 ) {
                     invalidHeaderFmt.format(badHeader)
                 } else {
-                    "Cabeçalho inválido. Use o formato Nome: valor, " +
-                        "um por linha."
+                    headerInvalidMsg
                 }
             )
             return false
         }
-        localError = null
-        probeInfo = null
+        clearBanner()
         val headersAtStart = headersText
         val headersMap = parseHeadersText(headersAtStart)
         val first = vm.probeOutcome(trimmed, headersMap)
@@ -336,7 +430,7 @@ fun NewDownloadSheet(
         if (firstOutcome == null) {
             reportProbeFailure(
                 trimmed,
-                first.exceptionOrNull()?.message ?: "Falha ao sondar o servidor"
+                first.exceptionOrNull()?.message ?: probeFailedGenericMsg
             )
             return false
         }
@@ -349,7 +443,7 @@ fun NewDownloadSheet(
             )
         }
         val failureFinalUrl = firstOutcome.finalUrl.trim()
-        val firstError = firstOutcome.error ?: "Falha ao sondar o servidor"
+        val firstError = firstOutcome.error ?: probeFailedGenericMsg
         if (failureFinalUrl.isEmpty() || failureFinalUrl == trimmed ||
             !shouldApplyProbeResult(url, trimmed)
         ) {
@@ -431,6 +525,8 @@ fun NewDownloadSheet(
     // probeNow percebe a troca e sonda a URL nova de verdade.
     LaunchedEffect(url) {
         val trimmed = url.trim()
+        // Magnet/infohash não sonda servidor HTTP: prévia é no toque.
+        if (isTorrentMode) return@LaunchedEffect
         if (trimmed.isEmpty() || trimmed == probedUrl) return@LaunchedEffect
         if (!isProbablyCompleteHttpUrl(trimmed)) return@LaunchedEffect
         if (trimmed != initialUrl.trim()) delay(600)
@@ -456,6 +552,13 @@ fun NewDownloadSheet(
     }
 
     fun pasteFromClipboard() {
+        // Colar no meio de prévia/add trocaria a fonte sob a
+        // operação; durante o probe, um colar sem link reportava
+        // erro com o "buscando" ainda na tela (erro + spinner ao
+        // mesmo tempo) e um colar válido trocava a URL sob a
+        // sondagem em andamento. Espera o probe terminar — o
+        // campo continua editável pra digitar outra URL.
+        if (torrentBusy || adding || probing) return
         try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val clip: ClipData? = cm?.primaryClip
@@ -463,19 +566,19 @@ fun NewDownloadSheet(
             // Texto compartilhado ("baixa isso: https://...") colava o
             // texto inteiro como URL inválida; sem link, o toque era
             // silencioso. Extrair o link e avisar quando não há.
-            val extracted = extractHttpUrl(text)
-            if (extracted == null) {
+            val found = classifyNewDownloadInput(text)
+            if (found.kind == NewDownloadKind.UNKNOWN) {
                 reportError(pasteNoLinkMsg)
             } else {
-                url = extracted
+                url = found.value
+                torrentBytes = null
                 onUrlChanged(url)
                 fileName = fileNameFromUrl(url)
                 nameEdited = false
                 userEditedName = false
                 probedUrl = ""
                 lastProbeFailedUrl = null
-                localError = null
-                probeInfo = null
+                clearBanner()
             }
         } catch (_: Exception) {
             reportError(pasteNoLinkMsg)
@@ -485,7 +588,7 @@ fun NewDownloadSheet(
     // Fechar no meio do "adicionar" cancelava a coroutine com o
     // download talvez já criado e nenhum feedback: durante o add, o
     // sheet não fecha (nem por swipe, nem por toque fora).
-    val addingNow by rememberUpdatedState(adding)
+    val addingNow by rememberUpdatedState(adding || torrentBusy)
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = { target ->
@@ -494,7 +597,7 @@ fun NewDownloadSheet(
         }
     )
     ModalBottomSheet(
-        onDismissRequest = { if (!adding) onDismiss() },
+        onDismissRequest = { if (!adding && !torrentBusy) onDismiss() },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
@@ -525,22 +628,43 @@ fun NewDownloadSheet(
             // Link + nome real em destaque (o resto fica recolhido).
             OutlinedTextField(
                 value = url,
+                // Desabilitado durante prévia/add de torrent (e add
+                // HTTP): trocar a fonte no meio era a corrida que
+                // liberava um segundo preview/add e fechava a folha
+                // sob a operação em andamento.
+                enabled = !torrentBusy && !adding,
                 onValueChange = { newValue ->
+                    if (torrentBusy || adding) return@OutlinedTextField
                     val pasted = kotlin.math.abs(newValue.length - url.length) > 1
-                    url = newValue
-                    onUrlChanged(newValue)
-                    localError = null
-                    probeInfo = null
+                    // Colagem manual de texto com link/magnet embutido
+                    // extrai como o botão Colar (classify), em vez de
+                    // deixar o texto inteiro como URL inválida.
+                    val effective = if (pasted) {
+                        classifyNewDownloadInput(newValue)
+                            .takeIf { it.kind != NewDownloadKind.UNKNOWN }
+                            ?.value ?: newValue
+                    } else {
+                        newValue
+                    }
+                    url = effective
+                    if (effective.isNotBlank()) torrentBytes = null
+                    onUrlChanged(effective)
+                    clearBanner()
                     nameEdited = false
                     if (pasted) {
                         userEditedName = false
-                        fileName = fileNameFromUrl(newValue)
+                        fileName = fileNameFromUrl(effective)
                     }
                 },
                 label = { Text(stringResource(R.string.link_url)) },
                 placeholder = { Text(stringResource(R.string.link_hint)) },
                 trailingIcon = {
-                    IconButton(onClick = { pasteFromClipboard() }) {
+                    IconButton(
+                        onClick = { pasteFromClipboard() },
+                        // Mesmo gate de pasteFromClipboard: sem
+                        // colar durante prévia/add/probe.
+                        enabled = !torrentBusy && !adding && !probing
+                    ) {
                         Icon(
                             Icons.Filled.ContentPaste,
                             contentDescription = stringResource(R.string.paste)
@@ -559,6 +683,76 @@ fun NewDownloadSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            // Banner único de erro da folha (probe, .torrent, busy):
+            // visível nos dois modos, sem duplicar com o do probe.
+            if (localError != null) {
+                Spacer(Modifier.height(12.dp))
+                NoticeBanner(localError!!, NoticeKind.ERROR)
+            }
+
+            if (isTorrentMode) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TorrentKindChip()
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(R.string.torrent_detected_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                TorrentPreviewSection(
+                    source = if (isTorrentUri) "" else classified.value,
+                    bytes = torrentBytes,
+                    onBytesChange = { read ->
+                        // Segunda trava: fonte nunca troca com operação
+                        // em andamento; ignorado com aviso, não silêncio.
+                        if (torrentBusy || adding) {
+                            reportError(torrentFileBusyMsg)
+                        } else {
+                            torrentBytes = read
+                            if (read != null) {
+                                url = ""
+                                clearBanner()
+                            }
+                        }
+                    },
+                    onBusyChange = { torrentBusy = it },
+                    // Erro/sucesso da prévia moram no banner único
+                    // da folha (reportError/clearBanner).
+                    onError = { reportError(it) },
+                    onClearError = { clearBanner() },
+                    onAdded = onDismiss,
+                    onFeedback = onFeedback
+                )
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !torrentBusy,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                Spacer(Modifier.height(24.dp))
+            } else {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { torrentFileLauncher.launch(arrayOf("*/*")) },
+                // Durante add/prévia o seletor nem abre (o aviso de
+                // busy continua como segunda trava no callback).
+                enabled = !adding && !torrentBusy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Hub,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.torrent_open_file))
+            }
             if (isManifest) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -571,7 +765,7 @@ fun NewDownloadSheet(
             // Estado do probe: buscando / sucesso (tamanho+tipo) / erro claro,
             // sempre em banner com ícone, nunca texto solto.
             AnimatedVisibility(
-                visible = probing || localError != null || probeInfo != null,
+                visible = probing || probeInfo != null,
                 enter = fadeIn(tween(180)) + expandVertically(tween(220)),
                 exit = fadeOut(tween(150)) + shrinkVertically(tween(180))
             ) {
@@ -601,7 +795,6 @@ fun NewDownloadSheet(
                                 )
                             }
                         }
-                        localError != null -> NoticeBanner(localError!!, NoticeKind.ERROR)
                         probeInfo != null -> NoticeBanner(
                             probeInfo!!,
                             if (probeConfirmed) NoticeKind.SUCCESS
@@ -729,7 +922,8 @@ fun NewDownloadSheet(
                             } else {
                                 null
                             },
-                            label = { Text(stringResource(labelRes)) }
+                            label = { Text(stringResource(labelRes)) },
+                            modifier = Modifier.heightIn(min = 48.dp)
                         )
                     }
                 }
@@ -755,7 +949,8 @@ fun NewDownloadSheet(
                             } else {
                                 null
                             },
-                            label = { Text(stringResource(option.labelRes)) }
+                            label = { Text(stringResource(option.labelRes)) },
+                            modifier = Modifier.heightIn(min = 48.dp)
                         )
                     }
                 }
@@ -906,6 +1101,7 @@ fun NewDownloadSheet(
                 }
             }
             Spacer(Modifier.height(24.dp))
+            }
         }
     }
 }

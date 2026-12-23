@@ -73,7 +73,8 @@ fun DownloadSnapshot.toUi(): UiDownload = UiDownload(
     logText = logText
 )
 
-enum class DownloadFilter { ALL, DOWNLOADING, QUEUED, COMPLETED, FAILED }
+/** Filtros da lista única; TORRENT é filtro por tipo, não uma tela. */
+enum class DownloadFilter { ALL, DOWNLOADING, QUEUED, COMPLETED, FAILED, TORRENT }
 
 enum class SortMode { RECENT, NAME, SMALLER, BIGGER }
 
@@ -83,6 +84,8 @@ fun matchesFilter(d: UiDownload, filter: DownloadFilter): Boolean = when (filter
     DownloadFilter.QUEUED -> d.status == "QUEUED" || d.status == "SCHEDULED" || d.status == "PAUSED"
     DownloadFilter.COMPLETED -> d.status == "COMPLETED"
     DownloadFilter.FAILED -> d.status == "FAILED"
+    // Download HTTP nunca casa com o filtro de tipo torrent.
+    DownloadFilter.TORRENT -> false
 }
 
 /** Filtro + busca + ordenação da tela inicial (função pura, testada). */

@@ -1,8 +1,10 @@
 package com.deividpapps.fluxdl.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.deividpapps.fluxdl.core.ChunkInfo
+import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.core.ProbeOutcome
 import com.deividpapps.fluxdl.core.ProbeResult
 import com.deividpapps.fluxdl.data.AppSettings
@@ -17,14 +19,23 @@ import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.batchSummary
 import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
-import com.deividpapps.fluxdl.data.applyFilters
+import com.deividpapps.fluxdl.data.UnifiedItem
+import com.deividpapps.fluxdl.data.applyUnifiedFilters
+import com.deividpapps.fluxdl.data.batchPlan
+import com.deividpapps.fluxdl.data.httpItemKey
+import com.deividpapps.fluxdl.data.isPinnedKey
+import com.deividpapps.fluxdl.data.matchesUnifiedFilter
+import com.deividpapps.fluxdl.data.toUnified
+import com.deividpapps.fluxdl.data.mergeTorrentFiles
+import com.deividpapps.fluxdl.data.torrentErrorText
+import com.deividpapps.fluxdl.data.torrentItemKey
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.encodeBrowserHistory
 import com.deividpapps.fluxdl.data.isHttpUrl
-import com.deividpapps.fluxdl.data.matchesFilter
 import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
 import com.deividpapps.fluxdl.data.toUi
 import com.deividpapps.fluxdl.service.EngineState
+import com.deividpapps.fluxdl.service.TorrentRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,16 +51,24 @@ import kotlinx.coroutines.withContext
 
 data class FluxUiState(
     val downloads: List<UiDownload> = emptyList(),
+    /** Torrents do motor librqbit (lista única: mesmo estado). */
+    val torrents: List<TorrentSnapshot> = emptyList(),
+    val torrentLoading: Boolean = false,
+    val torrentLoadError: String? = null,
     val loading: Boolean = true,
     val filter: DownloadFilter = DownloadFilter.ALL,
     val category: DownloadCategory? = null,
     val query: String = "",
     val sort: SortMode = SortMode.RECENT,
+    /** Chaves da lista única (http:<id> / torrent:<id>). */
     val selectedIds: Set<String> = emptySet(),
+    val pinnedOnly: Boolean = false,
     val selectionMode: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val totalSpeedHistory: List<Float> = emptyList(),
     val histories: Map<String, List<Float>> = emptyMap(),
+    /** Versão monotônica do histórico: tick velho não regride o gráfico. */
+    val speedHistoryVersion: Long = 0L,
     val chunks: List<ChunkInfo> = emptyList(),
     /** Dono do mapa de chunks: mapa de outro download nunca é exibido. */
     val chunksOwnerId: String? = null,
@@ -59,81 +78,217 @@ data class FluxUiState(
     // snapshot: antes eram getters/remember chaveados pela lista nova de
     // cada tick (~250 ms), recalculando filtro/contagens/ordenação na
     // composição da Home e do drawer.
-    val filteredDownloads: List<UiDownload> = emptyList(),
+    /** Lista única filtrada/ordenada (HTTP + torrent). */
+    val filteredItems: List<UnifiedItem> = emptyList(),
+    /** Todos os itens da lista única, sem filtro (lote/detalhe). */
+    val unifiedItems: List<UnifiedItem> = emptyList(),
     val activeCount: Int = 0,
     val queuedCount: Int = 0,
     val filterCounts: Map<DownloadFilter, Int> = emptyMap(),
     val categoryCounts: Map<DownloadCategory, Int> = emptyMap(),
-    val pinnedDownloads: List<UiDownload> = emptyList(),
-    val recentDownloads: List<UiDownload> = emptyList(),
+    val pinnedItems: List<UnifiedItem> = emptyList(),
+    val recentItems: List<UnifiedItem> = emptyList(),
     val totalSpeedBps: Long = 0L,
     /** Chaves de dedupe dos downloads existentes (captura/importação),
      *  calculadas em Default, nunca na composição a cada tick. */
     val existingDedupeKeys: Set<String> = emptySet()
 )
 
-/** Derivados de uma lista de downloads (função pura, testada). */
+/** Derivados da lista única (função pura, testada). */
 data class DerivedDownloads(
-    val filtered: List<UiDownload>,
+    val filtered: List<UnifiedItem>,
+    val unified: List<UnifiedItem>,
     val activeCount: Int,
     val queuedCount: Int,
     val filterCounts: Map<DownloadFilter, Int>,
     val categoryCounts: Map<DownloadCategory, Int>,
-    val pinned: List<UiDownload>,
-    val recent: List<UiDownload>,
+    val pinned: List<UnifiedItem>,
+    val recent: List<UnifiedItem>,
     val totalSpeedBps: Long,
     val existingDedupeKeys: Set<String>
 )
 
+/**
+ * Junta HTTP + torrent na lista única e deriva contagens/filtros.
+ * [torrentItems] já vem projetado (com firstSeen); [torrentInfoHashes]
+ * alimenta o dedupe de captura/importação (magnet já existente não
+ * é oferecido de novo).
+ */
 fun deriveDownloads(
     downloads: List<UiDownload>,
     filter: DownloadFilter,
     category: DownloadCategory?,
     query: String,
     sort: SortMode,
-    pinnedIds: Set<String>
-): DerivedDownloads = DerivedDownloads(
-    filtered = applyFilters(downloads, filter, category, query, sort),
-    activeCount = downloads.count { it.isActive },
-    queuedCount = downloads.count { it.status == "QUEUED" || it.status == "SCHEDULED" },
-    filterCounts = DownloadFilter.entries.associateWith { f ->
-        downloads.count { matchesFilter(it, f) }
-    },
-    categoryCounts = DownloadCategory.entries.associateWith { cat ->
-        downloads.count { it.category == cat }
-    },
-    pinned = downloads.filter { it.id in pinnedIds },
-    recent = downloads.sortedByDescending { it.createdAtMs }.take(6),
-    totalSpeedBps = downloads.filter { it.isActive }.sumOf { it.speedBps },
-    existingDedupeKeys = downloads.mapTo(HashSet()) {
-        com.deividpapps.fluxdl.data.linkDedupeKey(
-            com.deividpapps.fluxdl.data.CapturedLinkKind.HTTP, it.url
-        )
-    }
-)
+    pinnedIds: Set<String>,
+    torrentItems: List<UnifiedItem> = emptyList(),
+    torrentInfoHashes: List<String> = emptyList(),
+    pinnedOnly: Boolean = false
+): DerivedDownloads {
+    val unified = downloads.map { it.toUnified() } + torrentItems
+    return DerivedDownloads(
+        filtered = applyUnifiedFilters(
+            unified, filter, category, query, sort, pinnedIds, pinnedOnly
+        ),
+        unified = unified,
+        activeCount = unified.count { it.isActive },
+        // Stat "Na fila" = mesmo conjunto do filtro QUEUED
+        // (fila/agendado/pausado, os dois tipos).
+        queuedCount = unified.count {
+            matchesUnifiedFilter(it, DownloadFilter.QUEUED)
+        },
+        filterCounts = DownloadFilter.entries.associateWith { f ->
+            unified.count { matchesUnifiedFilter(it, f) }
+        },
+        categoryCounts = DownloadCategory.entries.associateWith { cat ->
+            unified.count { it.category == cat }
+        },
+        pinned = unified.filter { isPinnedKey(pinnedIds, it.key) },
+        recent = unified.sortedWith(
+            compareByDescending<UnifiedItem> { it.createdAtMs }
+                .thenBy { it.key }
+        ).take(6),
+        // Velocidade total = download dos dois motores (upload do
+        // seed aparece no card/detalhe do torrent, não no gráfico).
+        totalSpeedBps = unified.sumOf { it.downloadBps },
+        existingDedupeKeys = downloads.mapTo(HashSet()) {
+            com.deividpapps.fluxdl.data.linkDedupeKey(
+                com.deividpapps.fluxdl.data.CapturedLinkKind.HTTP, it.url
+            )
+        }.apply {
+            torrentInfoHashes.forEach { hash ->
+                add("magnet:" + hash.lowercase(java.util.Locale.ROOT))
+            }
+        }
+    )
+}
 
 /** Snapshot já transformado em Default, com os parâmetros usados. */
 private data class MappedSnapshots(
     val ui: List<UiDownload>,
+    val torrents: List<TorrentSnapshot>,
     val totalHistory: List<Float>,
     val histories: Map<String, List<Float>>,
+    val historyVersion: Long,
     val derived: DerivedDownloads,
     val filter: DownloadFilter,
     val category: DownloadCategory?,
     val query: String,
     val sort: SortMode,
-    val pinnedIds: Set<String>
+    val pinnedIds: Set<String>,
+    val pinnedOnly: Boolean
 )
 
 class FluxViewModel(
     private val repo: DownloadRepository,
     private val store: SettingsStore,
+    /** Contexto da aplicação (nunca Activity): ações do torrent. */
+    private val appContext: Context? = null,
     private val engineState: StateFlow<EngineState> =
         MutableStateFlow(EngineState.READY)
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(FluxUiState(settings = store.current))
     val state: StateFlow<FluxUiState> = _state.asStateFlow()
+
+    // Snapshot do torrent não traz data de criação: "recentes" usa
+    // quando o item foi visto pela 1ª vez neste processo (restaurado
+    // na abertura entra como visto agora, ordem entre eles pelo id).
+    private val torrentFirstSeenMs = mutableMapOf<Long, Long>()
+
+    // Históricos de velocidade (total + por item, chave única):
+    // avançam nos ticks HTTP e, quando só torrent está ativo, nos
+    // polls do torrent — antes o gráfico congelava sem HTTP ativo.
+    private val historyLock = Any()
+    private var totalHistory: List<Float> = emptyList()
+    private var speedHistories: Map<String, List<Float>> = emptyMap()
+    private var wasTorrentActive = false
+    private var historyVersion = 0L
+
+    /** Tick HTTP: total sempre avança; por item só quem está ativo. */
+    private fun advanceHistoriesFromHttp(
+        ui: List<UiDownload>,
+        totalSpeedBps: Long
+    ): Triple<List<Float>, Map<String, List<Float>>, Long> =
+        synchronized(historyLock) {
+            val liveHttpKeys = ui.mapTo(HashSet()) { httpItemKey(it.id) }
+            val next = speedHistories.filterKeys {
+                !it.startsWith("http:") || it in liveHttpKeys
+            }.toMutableMap()
+            for (d in ui) {
+                if (d.isActive) {
+                    val key = httpItemKey(d.id)
+                    next[key] = ((next[key] ?: emptyList()) +
+                        (d.speedBps / 1024f)).takeLast(90)
+                }
+            }
+            speedHistories = next
+            totalHistory =
+                (totalHistory + (totalSpeedBps / 1024f)).takeLast(90)
+            Triple(totalHistory, speedHistories, ++historyVersion)
+        }
+
+    /**
+     * Poll do torrent (1 s): histórico por torrent ativo e, sem
+     * HTTP ativo para avançar o total, o total também (download
+     * dos dois motores). Com HTTP ativo o tick HTTP já avança o
+     * total incluindo o torrent — sem ponto duplicado.
+     */
+    private fun advanceHistoriesFromTorrents(
+        torrents: List<TorrentSnapshot>,
+        httpDownloads: List<UiDownload>
+    ): Triple<List<Float>, Map<String, List<Float>>, Long> =
+        synchronized(historyLock) {
+            val liveTorrentKeys =
+                torrents.mapTo(HashSet()) { torrentItemKey(it.id) }
+            val next = speedHistories.filterKeys {
+                !it.startsWith("torrent:") || it in liveTorrentKeys
+            }.toMutableMap()
+            var torrentActive = false
+            var torrentBps = 0L
+            for (t in torrents) {
+                if (t.status == "LIVE" || t.status == "INITIALIZING") {
+                    torrentActive = true
+                    torrentBps += t.downloadBps
+                    val key = torrentItemKey(t.id)
+                    next[key] = ((next[key] ?: emptyList()) +
+                        (t.downloadBps / 1024f)).takeLast(90)
+                } else if (t.status == "SEEDING") {
+                    torrentActive = true
+                    // Gráfico por item semeando plota o UPLOAD (o
+                    // detalhe declara isso na legenda do gráfico).
+                    val key = torrentItemKey(t.id)
+                    next[key] = ((next[key] ?: emptyList()) +
+                        (t.uploadBps / 1024f)).takeLast(90)
+                }
+            }
+            speedHistories = next
+            val httpActive = httpDownloads.any { it.isActive }
+            if (!httpActive && (torrentActive || wasTorrentActive)) {
+                val httpBps = httpDownloads
+                    .filter { it.isActive }.sumOf { it.speedBps }
+                totalHistory = (totalHistory +
+                    ((httpBps + torrentBps) / 1024f)).takeLast(90)
+            }
+            wasTorrentActive = torrentActive
+            Triple(totalHistory, speedHistories, ++historyVersion)
+        }
+
+    private fun torrentItemsOf(
+        torrents: List<TorrentSnapshot>
+    ): List<UnifiedItem> {
+        // Chamado dos dois caminhos de derivados (Default): mapa
+        // comum sem lock corrompia com acesso concorrente.
+        synchronized(torrentFirstSeenMs) {
+            val now = System.currentTimeMillis()
+            val liveIds = torrents.mapTo(HashSet()) { it.id }
+            torrentFirstSeenMs.keys.retainAll(liveIds)
+            return torrents.map { snap ->
+                val firstSeen = torrentFirstSeenMs.getOrPut(snap.id) { now }
+                snap.toUnified(firstSeen)
+            }
+        }
+    }
 
     init {
         // Histórico legado com token em disco: regrava sanitizado já na
@@ -170,12 +325,49 @@ class FluxViewModel(
                 }
             }
         }
+        // Torrents na mesma lista: coletar o StateFlow não sobe a
+        // sessão/DHT (quem restaura é a visibilidade da tela e o
+        // startIfPersisted da Application) — só reflete o motor.
+        viewModelScope.launch {
+            TorrentRuntime.snapshots.collect { rawTorrents ->
+                // Poll leve publica sem arquivos: herda os conhecidos
+                // para o card não regredir total/% da seleção.
+                val torrents = mergeTorrentFiles(
+                    _state.value.torrents, rawTorrents
+                )
+                val (history, histories, version) =
+                    advanceHistoriesFromTorrents(
+                        torrents, _state.value.downloads
+                    )
+                _state.update {
+                    if (version >= it.speedHistoryVersion) {
+                        it.copy(
+                            torrents = torrents,
+                            totalSpeedHistory = history,
+                            histories = histories,
+                            speedHistoryVersion = version
+                        )
+                    } else {
+                        it.copy(torrents = torrents)
+                    }
+                }
+                scheduleDerivedRecompute()
+            }
+        }
+        viewModelScope.launch {
+            TorrentRuntime.loading.collect { loading ->
+                _state.update { it.copy(torrentLoading = loading) }
+            }
+        }
+        viewModelScope.launch {
+            TorrentRuntime.loadError.collect { error ->
+                _state.update { it.copy(torrentLoadError = error) }
+            }
+        }
         // Transformação (map de todos os snapshots + históricos +
         // derivados) fora da main: callbacks do Rust chegam a cada
         // ~250 ms por download e rodar isso na main roubava frame de
         // toque/animação.
-        var histories: Map<String, List<Float>> = emptyMap()
-        var totalHistory: List<Float> = emptyList()
         viewModelScope.launch {
             // StateFlow já funde valores iguais (operator fusion):
             // distinctUntilChanged aqui é deprecado e sem efeito.
@@ -185,27 +377,19 @@ class FluxViewModel(
                     val st = _state.value
                     val pinnedIds = store.current.pinnedIds
                     val derived = deriveDownloads(
-                        ui, st.filter, st.category, st.query, st.sort, pinnedIds
+                        ui, st.filter, st.category, st.query, st.sort,
+                        pinnedIds,
+                        torrentItems = torrentItemsOf(st.torrents),
+                        torrentInfoHashes = st.torrents.map { it.infoHash },
+                        pinnedOnly = st.pinnedOnly
                     )
-                    // Poda: histórico de download excluído não fica
-                    // no mapa para sempre (cópia a cada snapshot).
-                    val liveIds = ui.mapTo(HashSet()) { it.id }
-                    val nextHistories = histories
-                        .filterKeys { it in liveIds }
-                        .toMutableMap()
-                    for (d in ui) {
-                        if (d.isActive) {
-                            nextHistories[d.id] =
-                                ((nextHistories[d.id] ?: emptyList()) +
-                                    (d.speedBps / 1024f)).takeLast(90)
-                        }
-                    }
-                    histories = nextHistories
-                    totalHistory =
-                        (totalHistory + (derived.totalSpeedBps / 1024f)).takeLast(90)
+                    val (history, histories, version) =
+                        advanceHistoriesFromHttp(ui, derived.totalSpeedBps)
                     MappedSnapshots(
-                        ui, totalHistory, histories, derived,
-                        st.filter, st.category, st.query, st.sort, pinnedIds
+                        ui, st.torrents, history, histories, version,
+                        derived,
+                        st.filter, st.category, st.query, st.sort, pinnedIds,
+                        st.pinnedOnly
                     )
                 }
                 .flowOn(Dispatchers.Default)
@@ -217,24 +401,49 @@ class FluxViewModel(
                             // é o motor ainda subindo em IO.
                             loading = engineState.value ==
                                 EngineState.LOADING,
-                            totalSpeedHistory = mapped.totalHistory,
-                            histories = mapped.histories,
-                            selectedIds = st.selectedIds
-                                .intersect(mapped.ui.map { it.id }.toSet()),
+                            // Poll torrent pode ter avançado o
+                            // histórico depois deste snapshot: versão
+                            // menor nunca regride o gráfico.
+                            totalSpeedHistory =
+                                if (mapped.historyVersion >=
+                                    st.speedHistoryVersion
+                                ) {
+                                    mapped.totalHistory
+                                } else {
+                                    st.totalSpeedHistory
+                                },
+                            histories =
+                                if (mapped.historyVersion >=
+                                    st.speedHistoryVersion
+                                ) {
+                                    mapped.histories
+                                } else {
+                                    st.histories
+                                },
+                            speedHistoryVersion = maxOf(
+                                mapped.historyVersion,
+                                st.speedHistoryVersion
+                            ),
+                            selectedIds = st.selectedIds.intersect(
+                                mapped.derived.unified.map { it.key }.toSet()
+                            ),
                             // Seleção que esvaziou (exclusão) sai do
                             // modo seleção: barra "0 selecionado(s)"
                             // presa era o sintoma.
                             selectionMode = st.selectionMode &&
-                                st.selectedIds.any { id ->
-                                    mapped.ui.any { it.id == id }
+                                st.selectedIds.any { key ->
+                                    mapped.derived.unified.any {
+                                        it.key == key
+                                    }
                                 },
-                            filteredDownloads = mapped.derived.filtered,
+                            filteredItems = mapped.derived.filtered,
+                            unifiedItems = mapped.derived.unified,
                             activeCount = mapped.derived.activeCount,
                             queuedCount = mapped.derived.queuedCount,
                             filterCounts = mapped.derived.filterCounts,
                             categoryCounts = mapped.derived.categoryCounts,
-                            pinnedDownloads = mapped.derived.pinned,
-                            recentDownloads = mapped.derived.recent,
+                            pinnedItems = mapped.derived.pinned,
+                            recentItems = mapped.derived.recent,
                             totalSpeedBps = mapped.derived.totalSpeedBps,
                             existingDedupeKeys =
                                 mapped.derived.existingDedupeKeys
@@ -247,6 +456,8 @@ class FluxViewModel(
                         now.category != mapped.category ||
                         now.query != mapped.query ||
                         now.sort != mapped.sort ||
+                        now.pinnedOnly != mapped.pinnedOnly ||
+                        now.torrents !== mapped.torrents ||
                         now.settings.pinnedIds != mapped.pinnedIds
                     ) {
                         scheduleDerivedRecompute()
@@ -271,29 +482,42 @@ class FluxViewModel(
         derivedJob = viewModelScope.launch(Dispatchers.Default) {
             val derived = deriveDownloads(
                 captured.downloads, captured.filter, captured.category,
-                captured.query, captured.sort, captured.settings.pinnedIds
+                captured.query, captured.sort, captured.settings.pinnedIds,
+                torrentItems = torrentItemsOf(captured.torrents),
+                torrentInfoHashes = captured.torrents.map { it.infoHash },
+                pinnedOnly = captured.pinnedOnly
             )
             // deriveDownloads é CPU sem suspensão: sem isto, job
             // cancelado no meio ainda aplicaria o resultado.
             ensureActive()
             _state.update { st ->
                 if (st.downloads === captured.downloads &&
+                    st.torrents === captured.torrents &&
                     st.filter == captured.filter &&
                     st.category == captured.category &&
                     st.query == captured.query &&
                     st.sort == captured.sort &&
+                    st.pinnedOnly == captured.pinnedOnly &&
                     st.settings.pinnedIds == captured.settings.pinnedIds
                 ) {
                     st.copy(
-                        filteredDownloads = derived.filtered,
+                        filteredItems = derived.filtered,
+                        unifiedItems = derived.unified,
                         activeCount = derived.activeCount,
                         queuedCount = derived.queuedCount,
                         filterCounts = derived.filterCounts,
                         categoryCounts = derived.categoryCounts,
-                        pinnedDownloads = derived.pinned,
-                        recentDownloads = derived.recent,
+                        pinnedItems = derived.pinned,
+                        recentItems = derived.recent,
                         totalSpeedBps = derived.totalSpeedBps,
-                        existingDedupeKeys = derived.existingDedupeKeys
+                        existingDedupeKeys = derived.existingDedupeKeys,
+                        selectedIds = st.selectedIds.intersect(
+                            derived.unified.map { it.key }.toSet()
+                        ),
+                        selectionMode = st.selectionMode &&
+                            st.selectedIds.any { key ->
+                                derived.unified.any { it.key == key }
+                            }
                     )
                 } else {
                     st
@@ -315,30 +539,73 @@ class FluxViewModel(
         }
     }
 
-    /** Ação em lote com resumo honesto: sucesso/falha, nunca silêncio. */
-    private fun ioBatch(
+    /**
+     * Lote misto com resumo honesto: cada chave roteia para o seu
+     * motor (http: -> Rust HTTP, torrent: -> librqbit), sucesso/
+     * falha contados juntos, nunca silêncio nem texto cru.
+     */
+    private fun ioBatchKeys(
         verbPast: String,
         action: UserAction,
-        ids: Set<String>,
-        block: (String) -> Unit
+        keys: List<String>,
+        block: suspend (String) -> Unit
     ) {
-        if (ids.isEmpty()) return
+        if (keys.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             var success = 0
             val failures = mutableListOf<String>()
-            for (id in ids) {
+            for (key in keys) {
                 try {
-                    block(id)
+                    block(key)
                     success++
                 } catch (t: CancellationException) {
                     throw t
                 } catch (t: Throwable) {
-                    failures += humanizeError(t, action)
+                    failures += if (key.startsWith("torrent:")) {
+                        torrentErrorText(t, action)
+                    } else {
+                        humanizeError(t, action)
+                    }
                 }
             }
             batchSummary(verbPast, success, failures)?.let { summary ->
                 _state.update { it.copy(message = summary) }
             }
+        }
+    }
+
+    private fun torrentIdOf(key: String): Long? =
+        key.removePrefix("torrent:").toLongOrNull()
+
+    // Sem contexto/id válido é FALHA contada no resumo do lote,
+    // nunca sucesso silencioso (mesmo contrato do deleteSelected).
+    private suspend fun pauseKey(key: String) {
+        when {
+            key.startsWith("torrent:") -> {
+                val ctx = appContext
+                    ?: throw IllegalStateException("sem contexto")
+                val id = torrentIdOf(key)
+                    ?: throw IllegalStateException("torrent inválido")
+                TorrentRuntime.pause(ctx, id)
+            }
+            key.startsWith("http:") ->
+                repo.pause(key.removePrefix("http:"))
+            else -> throw IllegalStateException("chave inválida")
+        }
+    }
+
+    private suspend fun resumeKey(key: String) {
+        when {
+            key.startsWith("torrent:") -> {
+                val ctx = appContext
+                    ?: throw IllegalStateException("sem contexto")
+                val id = torrentIdOf(key)
+                    ?: throw IllegalStateException("torrent inválido")
+                TorrentRuntime.resume(ctx, id)
+            }
+            key.startsWith("http:") ->
+                repo.resume(key.removePrefix("http:"))
+            else -> throw IllegalStateException("chave inválida")
         }
     }
 
@@ -363,6 +630,11 @@ class FluxViewModel(
 
     fun setSort(sort: SortMode) {
         _state.update { it.copy(sort = sort) }
+        scheduleDerivedRecompute()
+    }
+
+    fun setPinnedOnly(pinnedOnly: Boolean) {
+        _state.update { it.copy(pinnedOnly = pinnedOnly) }
         scheduleDerivedRecompute()
     }
 
@@ -394,7 +666,7 @@ class FluxViewModel(
             repo.delete(id, deleteFile, known?.outputUri, known?.outputPath)
         }
         _state.update {
-            val next = it.selectedIds - id
+            val next = it.selectedIds - httpItemKey(id)
             it.copy(
                 selectedIds = next,
                 selectionMode = it.selectionMode && next.isNotEmpty()
@@ -402,36 +674,130 @@ class FluxViewModel(
         }
     }
 
-    fun pauseSelected() {
-        // Só quem pode pausar: concluído/cancelado no lote não conta
-        // como "pausado" no resumo.
-        val ids = _state.value.downloads
-            .filter {
-                it.id in _state.value.selectedIds && it.status in
-                    setOf("QUEUED", "SCHEDULED", "DOWNLOADING", "VERIFYING")
+    // --- Torrent (mesma lista, motor librqbit) ---
+
+    private fun torrentIo(
+        action: UserAction,
+        successMessage: String? = null,
+        block: suspend (Context) -> Unit
+    ) {
+        val ctx = appContext
+        if (ctx == null) {
+            _state.update {
+                it.copy(
+                    message = torrentErrorText(
+                        IllegalStateException("sem contexto"), action
+                    )
+                )
             }
-            .map { it.id }.toSet()
-        ioBatch("pausado", UserAction.PAUSE, ids) { repo.pause(it) }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                block(ctx)
+                if (successMessage != null) {
+                    _state.update { it.copy(message = successMessage) }
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(message = torrentErrorText(t, action))
+                }
+            }
+        }
     }
 
-    fun resumeSelected() {
-        // Concluído fora do lote: retomar reenfileirava e baixava de
-        // novo por cima do arquivo pronto (o motor também recusa —
-        // defesa em profundidade; aqui o resumo fica honesto).
-        val ids = _state.value.downloads
-            .filter {
-                it.id in _state.value.selectedIds && it.status in
-                    setOf("PAUSED", "FAILED", "CANCELLED")
-            }
-            .map { it.id }.toSet()
-        ioBatch("retomado", UserAction.RESUME, ids) { repo.resume(it) }
+    fun pauseTorrent(id: Long) = torrentIo(UserAction.PAUSE) { ctx ->
+        TorrentRuntime.pause(ctx, id)
     }
 
-    fun deleteSelected(deleteFile: Boolean) {
+    /**
+     * Retomar torrent. Concluído com seed desligado: retomar =
+     * semear — liga o seed (avisando) em vez de retomar e o motor
+     * pausar de novo em seguida. [seedEnabledMessage] vem da tela
+     * (strings.xml), nunca texto montado aqui.
+     */
+    fun resumeTorrent(id: Long, seedEnabledMessage: String) {
+        val snap = _state.value.torrents.firstOrNull { it.id == id }
+        val enablingSeed = snap?.status == "FINISHED" &&
+            !_state.value.settings.torrentSeed
+        if (enablingSeed) {
+            updateSettings { it.copy(torrentSeed = true) }
+            _state.update { it.copy(message = seedEnabledMessage) }
+        }
+        torrentIo(UserAction.RESUME) { ctx ->
+            if (enablingSeed) TorrentRuntime.applySettingsNow()
+            TorrentRuntime.resume(ctx, id)
+        }
+    }
+
+    fun deleteTorrent(id: Long, deleteFiles: Boolean, deletedMessage: String) {
+        torrentIo(UserAction.DELETE, deletedMessage) { ctx ->
+            TorrentRuntime.delete(ctx, id, deleteFiles)
+        }
+        _state.update {
+            val next = it.selectedIds - torrentItemKey(id)
+            it.copy(
+                selectedIds = next,
+                selectionMode = it.selectionMode && next.isNotEmpty()
+            )
+        }
+    }
+
+    fun updateTorrentFiles(
+        id: Long,
+        onlyFiles: List<Int>,
+        appliedMessage: String
+    ) = torrentIo(UserAction.ADD, appliedMessage) { ctx ->
+        TorrentRuntime.updateOnlyFiles(ctx, id, onlyFiles)
+    }
+
+    fun pauseSelected(nothingMessage: String, pausedVerb: String) {
+        // Só quem pode pausar (plano puro): concluído/cancelado no
+        // lote não conta como "pausado" no resumo. Plano vazio
+        // avisa "nada a fazer" — nunca silêncio.
+        val plan = batchPlan(_state.value.unifiedItems, _state.value.selectedIds)
+        if (plan.pauseKeys.isEmpty()) {
+            _state.update { it.copy(message = nothingMessage) }
+            return
+        }
+        ioBatchKeys(pausedVerb, UserAction.PAUSE, plan.pauseKeys) { key ->
+            pauseKey(key)
+        }
+    }
+
+    fun resumeSelected(nothingMessage: String, resumedVerb: String) {
+        // Concluído fora do lote (HTTP rebaixaria o arquivo pronto;
+        // torrent concluído ligaria seed sem aviso individual).
+        // Plano vazio avisa em vez de não fazer nada em silêncio.
+        val plan = batchPlan(_state.value.unifiedItems, _state.value.selectedIds)
+        if (plan.resumeKeys.isEmpty()) {
+            _state.update { it.copy(message = nothingMessage) }
+            return
+        }
+        ioBatchKeys(resumedVerb, UserAction.RESUME, plan.resumeKeys) { key ->
+            resumeKey(key)
+        }
+    }
+
+    fun deleteSelected(deleteFile: Boolean, deletedVerb: String) {
         val known = _state.value.downloads.associateBy { it.id }
-        ioBatch("excluído", UserAction.DELETE, _state.value.selectedIds) { id ->
-            val item = known[id]
-            repo.delete(id, deleteFile, item?.outputUri, item?.outputPath)
+        val plan = batchPlan(_state.value.unifiedItems, _state.value.selectedIds)
+        ioBatchKeys(deletedVerb, UserAction.DELETE, plan.deleteKeys) { key ->
+            if (key.startsWith("torrent:")) {
+                val ctx = appContext
+                    ?: throw IllegalStateException("sem contexto")
+                val id = torrentIdOf(key)
+                    ?: throw IllegalStateException("torrent inválido")
+                // deleteFile vale igual nos dois tipos: com arquivos
+                // apaga o baixado, sem mantém no aparelho.
+                TorrentRuntime.delete(ctx, id, deleteFile)
+            } else {
+                val id = key.removePrefix("http:")
+                val item = known[id]
+                repo.delete(id, deleteFile, item?.outputUri, item?.outputPath)
+            }
         }
         exitSelection()
     }
@@ -446,10 +812,16 @@ class FluxViewModel(
         }
     }
 
-    fun togglePin(id: String) {
+    /** Fixa/desafixa pela chave única; id HTTP cru antigo é migrado. */
+    fun togglePin(key: String) {
         store.update { s ->
+            val rawHttp = key.removePrefix("http:")
             s.copy(
-                pinnedIds = if (id in s.pinnedIds) s.pinnedIds - id else s.pinnedIds + id
+                pinnedIds = if (isPinnedKey(s.pinnedIds, key)) {
+                    s.pinnedIds - key - rawHttp
+                } else {
+                    s.pinnedIds + key
+                }
             )
         }
     }
@@ -504,9 +876,19 @@ class FluxViewModel(
         }
     }
 
-    /** Limpa concluídos; [onDone] recebe o resumo humano (ou null). */
-    fun clearCompleted(onDone: (String?) -> Unit) {
+    /**
+     * Limpa concluídos dos dois tipos (arquivos junto, como sempre);
+     * torrent semeando NÃO entra — ele está ativo enviando, limpar
+     * não pode parar seed sem o usuário pedir. [onDone] recebe o
+     * resumo humano (ou null).
+     */
+    fun clearCompleted(
+        emptyMessage: String,
+        onDone: (String?) -> Unit
+    ) {
         val items = _state.value.downloads.filter { it.isFinished }
+        val finishedTorrents = _state.value.torrents
+            .filter { it.status == "FINISHED" }
         viewModelScope.launch(Dispatchers.IO) {
             var removed = 0
             val failures = mutableListOf<String>()
@@ -520,8 +902,27 @@ class FluxViewModel(
                     failures += humanizeError(t, UserAction.DELETE)
                 }
             }
-            val summary = if (items.isEmpty()) {
-                "Nenhum download concluído para limpar."
+            val ctx = appContext
+            if (ctx == null && finishedTorrents.isNotEmpty()) {
+                failures += torrentErrorText(
+                    IllegalStateException("sem contexto"),
+                    UserAction.DELETE
+                )
+            }
+            if (ctx != null) {
+                for (torrent in finishedTorrents) {
+                    try {
+                        TorrentRuntime.delete(ctx, torrent.id, deleteFiles = true)
+                        removed++
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (t: Throwable) {
+                        failures += torrentErrorText(t, UserAction.DELETE)
+                    }
+                }
+            }
+            val summary = if (items.isEmpty() && finishedTorrents.isEmpty()) {
+                emptyMessage
             } else {
                 batchSummary("removido", removed, failures)
             }
@@ -545,16 +946,24 @@ class FluxViewModel(
         }
     }
 
-    suspend fun probeResult(url: String, headers: Map<String, String>): Result<ProbeResult> {
+    suspend fun probeResult(
+        url: String,
+        headers: Map<String, String>,
+        failedMessage: String
+    ): Result<ProbeResult> {
         return probeOutcome(url, headers).mapCatching { outcome ->
             outcome.probe ?: throw IllegalStateException(
-                outcome.error ?: "Falha ao sondar o servidor"
+                outcome.error ?: failedMessage
             )
         }
     }
 
-    suspend fun probe(url: String, headers: Map<String, String>): ProbeResult? {
-        return probeResult(url, headers)
+    suspend fun probe(
+        url: String,
+        headers: Map<String, String>,
+        failedMessage: String
+    ): ProbeResult? {
+        return probeResult(url, headers, failedMessage)
             .onFailure { t ->
                 _state.update {
                     it.copy(message = humanizeError(t, UserAction.PROBE))

@@ -3810,7 +3810,8 @@ fun BrowserScreen(
                                 } catch (_: Exception) {
                                     null
                                 }
-                            }
+                            },
+                            onFeedback = onFeedback
                         )
                     }
                 }
