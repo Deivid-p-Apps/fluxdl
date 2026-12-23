@@ -201,7 +201,7 @@ internal fun FavoritesSheet(
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme
-                                    .onInverseSurface,
+                                    .inverseOnSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
