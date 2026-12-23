@@ -1,0 +1,31 @@
+FluxDL is an open-source download manager for Android, with no ads, no account and no telemetry. Segmented HTTP downloads, torrents and HLS/DASH video live in a single list, with the same card and the same add flow — and a built-in browser with an ad blocker detects media and file links on the page.
+
+HTTP DOWNLOADS
+• 1 to 32 connections per download, with work stealing between segments.
+• Pause and resume, even after closing the app or rebooting the device, validating Range, ETag and Last-Modified before resuming.
+• Queue with priorities, simultaneous-download and speed limits (global and per item), automatic retry with exponential backoff, and expired-link refresh without losing progress.
+• Large files (over 4 GB), free-space checks and optional SHA-256 verification.
+• Redirects, cookies, custom headers and proxy; background downloads with a progress notification and pause/resume/cancel actions.
+• Never downloads on its own: clipboard, the Share menu and the browser only offer the flow, always with confirmation.
+
+TORRENT (MAGNET AND .TORRENT)
+• Magnet, infohash or .torrent file, with preview and file selection before downloading, seeding when done and speed limits.
+• The preview only fetches metadata after an explicit tap, and the screen warns that the device IP is visible to peers, trackers and DHT.
+• Current limits: BitTorrent v1 over TCP, DHT and trackers — no uTP, no LSD and UPnP off; http(s) links to .torrent files are not accepted (open the file instead, up to 16 MiB); torrents do not follow the "Wi-Fi only" setting or the regular downloads' proxy.
+
+HLS AND DASH VIDEO
+• HLS (.m3u8) with quality selection, public AES-128 keys when the playlist declares them, fMP4 init and byte-range; pause/resume without re-downloading finished segments.
+• DASH (.mpd) muxing video and audio into a single MP4 when the codecs are the usual ones (H.264/H.265 + AAC).
+• Honest final format, never faking MP4: TS segments become a concatenated .ts file (plays in VLC/MX Player), fMP4 becomes a fragmented .mp4 and pure audio becomes .aac/.mp3. If DASH muxing fails, delivery is two declared files (video + audio), never silent video without a warning.
+• Limits: live streams, DRM (SAMPLE-AES/FairPlay/Widevine) and WebM tracks are refused with an explanation; separate subtitles are not downloaded.
+
+BROWSER WITH AD BLOCKER
+• Tabs, history, favorites, incognito tab and media/file detection with preview and one-tap download.
+• Ad blocker with installable filter lists (EasyList/hosts format), stored on the device and working offline.
+
+INTERFACE AND PRIVACY
+• Search, filters, sorting, multi-select, categories and a speed graph; dark theme by default with System/Light/Dark modes and an accent color.
+• JSON backup/restore through the system file picker, without secrets: proxy, cookies, history and tabs stay out on purpose.
+• Interface in Brazilian Portuguese (pt-BR). Requires Android 7.0 or newer.
+
+Free software under GPL-3.0-only. Source code and detailed limits are in the project repository.

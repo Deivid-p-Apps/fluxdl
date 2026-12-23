@@ -1,0 +1,31 @@
+O FluxDL é um gerenciador de downloads open source para Android, sem anúncios, sem conta e sem telemetria. Downloads HTTP segmentados, torrents e vídeo HLS/DASH ficam numa lista única, com o mesmo card e o mesmo fluxo de adicionar — e um navegador interno com bloqueador de anúncios detecta links de mídia e arquivos na página.
+
+DOWNLOADS HTTP
+• 1 a 32 conexões por download, com roubo de trabalho entre segmentos.
+• Pausar e retomar, inclusive depois de fechar o app ou reiniciar o aparelho, validando Range, ETag e Last-Modified antes de retomar.
+• Fila com prioridade, limite de simultâneos e de velocidade (global e por item), repetição automática com espera exponencial e atualização de link expirado sem perder o progresso.
+• Arquivos grandes (mais de 4 GB), checagem de espaço livre e verificação opcional de SHA-256.
+• Redirects, cookies, cabeçalhos personalizados e proxy; segundo plano com notificação e ações pausar/retomar/cancelar.
+• Nunca baixa sozinho: área de transferência, menu Compartilhar e navegador só oferecem o fluxo, sempre com confirmação.
+
+TORRENT (MAGNET E .TORRENT)
+• Magnet, infohash ou arquivo .torrent, com prévia e seleção de arquivos antes de baixar, seed ao concluir e limites de velocidade.
+• A prévia só busca metadados após toque explícito, e a tela avisa que o IP do aparelho fica visível para peers, trackers e DHT.
+• Limites atuais: BitTorrent v1 com TCP, DHT e trackers — sem uTP, sem LSD e com UPnP desligado; link http(s) de .torrent não é aceito (abra o arquivo, até 16 MiB); torrent não segue o "somente Wi-Fi" nem o proxy dos downloads comuns.
+
+VÍDEO HLS E DASH
+• HLS (.m3u8) com escolha de qualidade, chave AES-128 pública quando a playlist declara, init fMP4 e byte-range; pausar/retomar sem rebaixar segmentos prontos.
+• DASH (.mpd) juntando vídeo e áudio num MP4 único quando os codecs são os típicos (H.264/H.265 + AAC).
+• Formato final honesto, nunca fingindo MP4: segmentos TS viram arquivo .ts concatenado (abre em VLC/MX Player), fMP4 vira .mp4 fragmentado e áudio puro vira .aac/.mp3. Se o mux do DASH falhar, a entrega é em dois arquivos declarados (vídeo + áudio), nunca vídeo mudo sem aviso.
+• Limites: transmissão ao vivo, DRM (SAMPLE-AES/FairPlay/Widevine) e trilha WebM são recusados com explicação; legendas separadas não são baixadas.
+
+NAVEGADOR COM BLOQUEADOR
+• Guias, histórico, favoritos, guia anônima e detecção de mídia/arquivos com prévia e download em um toque.
+• Bloqueador de anúncios com listas de filtros instaláveis (formato EasyList/hosts), salvas no aparelho e funcionando offline.
+
+INTERFACE E PRIVACIDADE
+• Busca, filtros, ordenação, seleção múltipla, categorias e gráfico de velocidade; tema escuro padrão com modos Sistema/Claro/Escuro e cor de destaque.
+• Backup/restauração em JSON via seletor de arquivos, sem segredos: proxy, cookies, histórico e guias ficam fora de propósito.
+• Interface em português (pt-BR). Requer Android 7.0 ou mais novo.
+
+Software livre sob a GPL-3.0-only. Código-fonte e limites detalhados no repositório do projeto.

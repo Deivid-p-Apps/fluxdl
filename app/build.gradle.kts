@@ -3,6 +3,37 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Assinatura de release SÓ por variáveis de ambiente (no CI, vindas dos
+// secrets do GitHub Actions — ver .github/workflows/build-apk.yml e
+// docs/fdroid/README.md). Nenhuma chave/senha mora no repositório.
+// - Nenhuma variável presente: release sai UNSIGNED (app-release-unsigned.apk)
+//   e o CI declara isso no log e no artefato. É também o formato que o
+//   F-Droid espera construir (ele assina, ou confere a assinatura do dono
+//   num build reprodutível).
+// - Algumas presentes e outras não: erro de configuração nomeando o que
+//   falta (nunca o valor), para não gerar unsigned achando que assinou.
+val releaseSigningEnv = listOf(
+    "FLUXDL_KEYSTORE_FILE",
+    "FLUXDL_KEYSTORE_PASSWORD",
+    "FLUXDL_KEY_ALIAS",
+    "FLUXDL_KEY_PASSWORD"
+)
+val releaseSigningValues = releaseSigningEnv.associateWith {
+    // providers.environmentVariable (não System.getenv): o daemon do
+    // Gradle pode ter subido numa invocação anterior sem estas
+    // variáveis, e getenv leria o ambiente velho do daemon.
+    providers.environmentVariable(it).orNull?.takeIf(String::isNotBlank)
+}
+val missingSigningEnv = releaseSigningValues.filterValues { it == null }.keys
+val hasReleaseSigning = missingSigningEnv.isEmpty()
+if (!hasReleaseSigning && missingSigningEnv.size < releaseSigningEnv.size) {
+    throw GradleException(
+        "Assinatura de release incompleta: faltam as variáveis " +
+            missingSigningEnv.joinToString(", ") +
+            " (defina todas ou nenhuma; valores nunca são impressos)."
+    )
+}
+
 android {
     namespace = "com.deividpapps.fluxdl"
     // O Compose BOM 2026.11.01 (ui/material3) exige compileSdk 37.1.
@@ -20,9 +51,35 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseSigningValues.getValue("FLUXDL_KEYSTORE_FILE")!!)
+                storePassword = releaseSigningValues.getValue("FLUXDL_KEYSTORE_PASSWORD")
+                keyAlias = releaseSigningValues.getValue("FLUXDL_KEY_ALIAS")
+                keyPassword = releaseSigningValues.getValue("FLUXDL_KEY_PASSWORD")
+                // Esquemas de assinatura: padrões do AGP (v2+ para
+                // minSdk 24); nada de v1 forçado sem necessidade.
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // R8/minify DESLIGADO de propósito nesta preparação de release:
+            // o app depende de reflexão pelo nome `getMsg` nas exceções do
+            // UniFFI (data/ErrorText.kt, data/TorrentModels.kt), do runtime
+            // JNA (estrutura/campos por reflexão). As keep rules em proguard-rules.pro já cobrem esses
+            // pontos, mas nenhuma build minificada foi testada num aparelho
+            // real — ligar sem esse teste arrisca quebrar erro humano e
+            // ponte nativa em silêncio. Justificativa e critério para ligar:
+            // docs/fdroid/README.md. Release sem minify continua sendo
+            // release (não-depurável, sem debuggable); só é maior.
             isMinifyEnabled = false
+            isShrinkResources = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

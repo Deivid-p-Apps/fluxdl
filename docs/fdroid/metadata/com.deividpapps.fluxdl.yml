@@ -1,0 +1,71 @@
+# RASCUNHO de receita para o fdroiddata — NÃO submetido, NÃO testado
+# no fdroidserver. Vive aqui só como preparação (ver ../README.md).
+# Antes de submeter: criar a tag v0.1.0, confirmar a revisão do
+# srclib rustup, rodar `fdroid lint`/`fdroid rewritemeta` e uma
+# build real no ambiente do F-Droid, e cumprir o tempo mínimo de
+# desenvolvimento público da Inclusion Policy.
+Categories:
+  - Internet
+License: GPL-3.0-only
+AuthorName: Deivid-p-Apps
+SourceCode: https://github.com/Deivid-p-Apps/fluxdl
+IssueTracker: https://github.com/Deivid-p-Apps/fluxdl/issues
+Changelog: https://github.com/Deivid-p-Apps/fluxdl/releases
+
+RepoType: git
+Repo: https://github.com/Deivid-p-Apps/fluxdl.git
+
+Builds:
+  - versionName: 0.1.0
+    versionCode: 1
+    # Tag ainda NÃO criada (preparada em docs/versionamento.md).
+    commit: v0.1.0
+    # NDK r28 exato do CI (.github/workflows/build-apk.yml).
+    ndk: 28.2.13676358
+    srclibs:
+      # Confirmar a revisão/tag do srclib rustup no fdroiddata na
+      # hora da submissão; o toolchain Rust é fixado no prebuild.
+      - rustup@1.28.2
+    # aws-lc-sys/cmake/libsqlite3-sys (Cargo.lock) compilam C no host
+    # e para o alvo: precisam de compilador C, cmake e perl no
+    # buildserver. Confirmar/remover o que já existir na imagem.
+    sudo:
+      - apt-get update
+      - apt-get install -y build-essential cmake perl pkg-config
+    # Espelha o workflow do GitHub Actions: Rust -> cargo-ndk nas três
+    # ABIs -> bindings UniFFI -> Gradle assembleRelease (feito pelo
+    # campo gradle abaixo, depois do build:).
+    # Toolchain fixado em 1.100.1 (stable atual do projeto em
+    # 23/12/2026); o CI usa stable móvel — alinhar os dois antes da
+    # submissão para a build do F-Droid ser a mesma do CI.
+    prebuild:
+      - $$rustup$$/rustup-init.sh -y --default-toolchain 1.100.1 --target aarch64-linux-android --target armv7-linux-androideabi --target x86_64-linux-android
+    build:
+      - export PATH="$HOME/.cargo/bin:$PATH" && cargo install cargo-ndk --version 4.1.2 --locked
+      - export PATH="$HOME/.cargo/bin:$PATH" ANDROID_NDK_HOME=$$NDK$$ && cd rust/fluxdl_core && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 24 -o ../../app/src/main/jniLibs build --release --locked
+      - export PATH="$HOME/.cargo/bin:$PATH" && cd rust/fluxdl_core && cargo run --locked --bin uniffi-bindgen -- generate --library target/aarch64-linux-android/release/libfluxdl_core.so --language kotlin --out-dir ../../app/src/main/java
+      # Mesmo ajuste do CI: o bindgen pode ignorar o uniffi.toml no
+      # modo library e gerar o pacote padrão; o app espera este.
+      - GEN=$(grep -rlE "(data class|class) DownloadSnapshot" app/src/main/java --include="*.kt" | head -n 1) && test -n "$GEN" && sed -i "s/^package .*/package com.deividpapps.fluxdl.core/" "$GEN"
+    # RISCO scanignore: o build: gera app/src/main/jniLibs/<abi>/
+    # libfluxdl_core.so dentro da árvore (não versionadas); o
+    # scanner pode reprovar .so sem scanignore. Candidato a
+    # confirmar na submissão (sintaxe/escopo exatos, só os caminhos
+    # gerados, justificando compilação da fonte no build:) —
+    # NÃO ativar largo demais, mascara binário de verdade:
+    # scanignore:
+    #   - app/src/main/jniLibs
+    # RISCO JDK/compileSdk: nenhum campo fixa JDK 21 nem a platform
+    # android-37.1 (compileSdk do app); valem os da imagem do
+    # buildserver, diferente do CI (Temurin 21 + platform 37.1
+    # fixados). Confirmar na submissão ou a build falha/difere.
+    gradle:
+      - yes
+    output: app/build/outputs/apk/release/app-release-unsigned.apk
+
+# Sem atualização automática até a primeira publicação de verdade;
+# ligar (Tags + AutoUpdateMode) é decisão do dono depois dela.
+AutoUpdateMode: None
+UpdateCheckMode: None
+CurrentVersion: 0.1.0
+CurrentVersionCode: 1

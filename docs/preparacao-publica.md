@@ -13,4 +13,4 @@ android, download-manager, torrent, bittorrent, magnet-link, hls, dash, adblocke
 (sem `fdroid` até publicar de fato, para não induzir)
 
 ## Pendências conhecidas
-`Cargo.lock` resolvido (inclui crates de torrent) commitado em 23/12/2026. Restam para release/F-Droid: build release assinado, metadados Fastlane e receita de build no fdroiddata.
+`Cargo.lock` resolvido (inclui crates de torrent) commitado em 23/12/2026. Preparação de release/F-Droid feita em 23/12/2026 (build release no CI unsigned sem secrets, metadados Fastlane, receita fdroiddata em rascunho): ver `docs/fdroid/README.md`. Restam as decisões/testes do dono, capturas reais, tag/release e os 6 meses públicos — nada publicado/submetido.

@@ -1,0 +1,1 @@
+Primeira versão pública preparada (0.1.0): downloads HTTP segmentados com pausa/retomada, torrent magnet/.torrent com prévia e seleção de arquivos, vídeo HLS/DASH, navegador com bloqueador de anúncios e detecção de mídia — tudo numa lista única, sem anúncios, sem conta e sem telemetria.

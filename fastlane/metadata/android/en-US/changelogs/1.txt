@@ -1,0 +1,1 @@
+First prepared public release (0.1.0): segmented HTTP downloads with pause/resume, magnet/.torrent torrents with preview and file selection, HLS/DASH video, and a browser with an ad blocker and media detection — all in a single list, with no ads, no account and no telemetry.

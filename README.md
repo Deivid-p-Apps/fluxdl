@@ -157,8 +157,9 @@ pausa antes do próximo pedaço; o pedido já em voo pode terminar).
 ## Instalação
 
 > **Estado honesto:** ainda **não há release pública** nem publicação
-> no **F-Droid** (em preparação). Por enquanto, o APK é o artefato de
-> debug gerado pelo GitHub Actions.
+> no **F-Droid** (em preparação — metadados Fastlane e receita de
+> build em rascunho neste repositório, nada submetido). Por
+> enquanto, os APKs são os artefatos gerados pelo GitHub Actions.
 
 1. Abra a aba **Actions** do repositório e a execução mais recente do
    workflow **Build APK** na `main`.
@@ -168,6 +169,19 @@ pausa antes do próximo pedaço; o pedido já em voo pode terminar).
 3. Requisitos: **Android 7.0+** (minSdk 24); APK universal para
    `arm64-v8a`, `armeabi-v7a` e `x86_64`.
 
+O CI também gera o artefato **`fluxdl-apk-release-universal`**
+(build `assembleRelease` conferida, com `RELEASE-INFO.txt` e
+`SHA256SUMS.txt`). Enquanto a chave de assinatura do dono não
+estiver configurada nos secrets do GitHub Actions, esse APK sai
+**unsigned** — declarado no nome do arquivo
+(`...-release-unsigned.apk`). APK unsigned **não instala em
+aparelho nenhum** (o Android recusa sem certificados): ele serve
+para o F-Droid assinar, ou para assinar localmente (ex. chave de
+debug via `apksigner`) só para teste. Não é uma release pública. Detalhes,
+checklist e decisões pendentes em
+[`docs/fdroid/README.md`](docs/fdroid/README.md) e
+[`docs/versionamento.md`](docs/versionamento.md).
+
 Quando houver releases assinadas (e a publicação no F-Droid), esta
 seção passa a apontar para elas.
 
@@ -176,8 +190,15 @@ seção passa a apontar para elas.
 A compilação oficial é o **GitHub Actions**
 ([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)):
 testes e `clippy` do Rust, núcleo compilado para as três ABIs com
-`cargo-ndk`, bindings Kotlin do UniFFI gerados, testes unitários,
-Android Lint e APK de debug universal.
+`cargo-ndk` 4.1.2 (versão fixada), bindings Kotlin do UniFFI
+gerados, testes unitários, Android Lint, APK de debug universal e
+APK de release universal (assinado só se os secrets de assinatura
+existirem; senão unsigned declarado, que não instala em aparelho
+nenhum — ver
+[`docs/fdroid/README.md`](docs/fdroid/README.md)). O R8/minify da
+release está desligado de propósito por enquanto (reflexão `getMsg`
+do UniFFI + JNA sem teste minificado em aparelho; justificativa no
+mesmo documento).
 
 Para compilar localmente, os requisitos são os mesmos do workflow:
 
@@ -188,22 +209,22 @@ Para compilar localmente, os requisitos são os mesmos do workflow:
   apontando para ele
 - **Rust stable** com os alvos `aarch64-linux-android`,
   `armv7-linux-androideabi` e `x86_64-linux-android`
-- **cargo-ndk** (`cargo install cargo-ndk --locked`)
+- **cargo-ndk 4.1.2** (`cargo install cargo-ndk --version 4.1.2 --locked`)
 
 ```bash
 # 1) Testes do motor Rust
 cd rust/fluxdl_core
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --all-targets --locked
 
 # 2) Compilar o núcleo Rust para as três ABIs
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 24 \
   -o ../../app/src/main/jniLibs \
-  build --release
+  build --release --locked
 
 # 3) Gerar os bindings Kotlin do UniFFI (não são versionados)
-cargo run --bin uniffi-bindgen -- generate \
+cargo run --locked --bin uniffi-bindgen -- generate \
   --library target/aarch64-linux-android/release/libfluxdl_core.so \
   --language kotlin \
   --out-dir ../../app/src/main/java
@@ -220,6 +241,12 @@ cd ../..
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleDebug
 # APK em app/build/outputs/apk/debug/
+# Release (unsigned sem as variáveis de assinatura: não instala em
+# aparelho nenhum; F-Droid assina ou assinatura local p/ teste —
+# docs/fdroid/README.md):
+./gradlew :app:clean
+./gradlew :app:assembleRelease
+# APK em app/build/outputs/apk/release/
 ```
 
 ## Arquitetura

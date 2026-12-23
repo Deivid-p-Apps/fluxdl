@@ -12,11 +12,43 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Runs 116-135 (23/12/2026) duraram 15,9-28,9 min sem o passo de
+    # release; 60 min = mais que o dobro do pior caso medido, margem
+    # para assembleRelease + cache frio, sem segurar runner por 90.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # Assinatura de release: só PRESENÇA dos secrets é conferida aqui
+      # (valores nunca são impressos; o GitHub também mascara). Todos os
+      # quatro presentes = release assinada; nenhum = release UNSIGNED
+      # declarada; parte deles = erro já no início, para não gastar o
+      # build inteiro e gerar unsigned achando que assinou. Nomes e como
+      # criar a chave: docs/fdroid/README.md.
+      - name: Conferir secrets de assinatura (só presença)
+        env:
+          FLUXDL_RELEASE_KEYSTORE_BASE64: ${{ secrets.FLUXDL_RELEASE_KEYSTORE_BASE64 }}
+          FLUXDL_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.FLUXDL_RELEASE_KEYSTORE_PASSWORD }}
+          FLUXDL_RELEASE_KEY_ALIAS: ${{ secrets.FLUXDL_RELEASE_KEY_ALIAS }}
+          FLUXDL_RELEASE_KEY_PASSWORD: ${{ secrets.FLUXDL_RELEASE_KEY_PASSWORD }}
+        run: |
+          presentes=0
+          for nome in FLUXDL_RELEASE_KEYSTORE_BASE64 FLUXDL_RELEASE_KEYSTORE_PASSWORD \
+                      FLUXDL_RELEASE_KEY_ALIAS FLUXDL_RELEASE_KEY_PASSWORD; do
+            if [ -n "${!nome}" ]; then presentes=$((presentes+1)); fi
+          done
+          if [ "$presentes" -eq 4 ]; then
+            echo "FLUXDL_RELEASE_SIGNED=true" >> "$GITHUB_ENV"
+            echo "Secrets de assinatura presentes (4/4): release será ASSINADA."
+          elif [ "$presentes" -eq 0 ]; then
+            echo "FLUXDL_RELEASE_SIGNED=false" >> "$GITHUB_ENV"
+            echo "::warning::Sem secrets de assinatura: a release sairá UNSIGNED — não instala em aparelho nenhum (sem certificados); serve para o F-Droid assinar, ou assinar localmente (ex. chave de debug via apksigner) só para teste. Ver docs/fdroid/README.md."
+          else
+            echo "::error::Secrets de assinatura incompletos ($presentes/4). Defina os quatro ou nenhum: FLUXDL_RELEASE_KEYSTORE_BASE64, FLUXDL_RELEASE_KEYSTORE_PASSWORD, FLUXDL_RELEASE_KEY_ALIAS, FLUXDL_RELEASE_KEY_PASSWORD."
+            exit 1
+          fi
 
       - name: Java 21
         uses: actions/setup-java@v4
@@ -45,13 +77,13 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/cargo-ndk
             rust/fluxdl_core/target
-          key: cargo-${{ hashFiles('rust/fluxdl_core/Cargo.lock') }}
+          key: cargo-ndk4.1.2-${{ hashFiles('rust/fluxdl_core/Cargo.lock') }}
 
       - name: Testes do motor Rust (servidor HTTP local)
         working-directory: rust/fluxdl_core
         run: |
           set -o pipefail
-          CARGO_TERM_COLOR=never cargo test 2>&1 | tee ../../cargo-test.log
+          CARGO_TERM_COLOR=never cargo test --locked 2>&1 | tee ../../cargo-test.log
 
       - name: Resumir falha dos testes Rust
         if: failure()
@@ -75,7 +107,7 @@ jobs:
         working-directory: rust/fluxdl_core
         run: |
           set -o pipefail
-          CARGO_TERM_COLOR=never cargo clippy --all-targets 2>&1 | tee ../../cargo-clippy.log
+          CARGO_TERM_COLOR=never cargo clippy --locked --all-targets 2>&1 | tee ../../cargo-clippy.log
 
       - name: Resumir falha do Clippy
         if: failure()
@@ -86,10 +118,20 @@ jobs:
                 echo "::error::${linha//%/%25}"
               done
 
-      - name: cargo-ndk
+      # Versão FIXADA (reprodutibilidade/F-Droid): a versão entra na
+      # chave do cache, mas cache antigo pode restaurar binário de
+      # outra versão — então o casamento é EXATO (linha inteira, não
+      # substring: 4.1.20 não passa por 4.1.2) e a instalação usa
+      # --force, senão o cargo recusa sobrescrever o binário velho.
+      - name: cargo-ndk 4.1.2 (fixado)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          command -v cargo-ndk || cargo install cargo-ndk --locked
+          if cargo-ndk --version 2>/dev/null | grep -Eq '^cargo-ndk 4\.1\.2$'; then
+            echo "cargo-ndk 4.1.2 já presente (cache)"
+          else
+            cargo install cargo-ndk --version 4.1.2 --locked --force
+          fi
+          cargo-ndk --version
 
       - name: Compilar Rust para arm64-v8a, armeabi-v7a e x86_64
         working-directory: rust/fluxdl_core
@@ -98,7 +140,7 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 24 \
             -o ../../app/src/main/jniLibs \
-            build --release
+            build --release --locked
           ls -lh ../../app/src/main/jniLibs/arm64-v8a/ \
                  ../../app/src/main/jniLibs/armeabi-v7a/ \
                  ../../app/src/main/jniLibs/x86_64/
@@ -106,7 +148,7 @@ jobs:
       - name: Gerar bindings Kotlin (UniFFI)
         working-directory: rust/fluxdl_core
         run: |
-          cargo run --bin uniffi-bindgen -- generate \
+          cargo run --locked --bin uniffi-bindgen -- generate \
             --library target/aarch64-linux-android/release/libfluxdl_core.so \
             --language kotlin \
             --out-dir "$GITHUB_WORKSPACE/app/src/main/java"
@@ -236,4 +278,151 @@ jobs:
         with:
           name: fluxdl-apk-debug-universal
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      # ---- Release (assembleRelease) ----
+      # clean em invocação separada DEPOIS do artefato debug publicado:
+      # apaga outputs do debug (já salvos) e força empacotamento real da
+      # release, sem o risco de UP-TO-DATE de cache sem APK (runs 28/29)
+      # nem de clean apagar o APK na mesma invocação (run 30).
+      - name: Limpar para a release
+        run: ./gradlew :app:clean
+
+      # A keystore só é materializada agora, num arquivo temporário fora
+      # do workspace, e só quando os quatro secrets existem. Sem secrets,
+      # nenhuma variável de assinatura é exportada e o Gradle gera
+      # app-release-unsigned.apk (declarado no passo de conferência).
+      - name: Preparar keystore de release (se houver secrets)
+        if: env.FLUXDL_RELEASE_SIGNED == 'true'
+        env:
+          FLUXDL_RELEASE_KEYSTORE_BASE64: ${{ secrets.FLUXDL_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          keystore="$RUNNER_TEMP/fluxdl-release.keystore"
+          # umask ANTES de criar o arquivo: sem janela em que a
+          # keystore exista legível por outros no runner.
+          umask 077
+          printf '%s' "$FLUXDL_RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          chmod 600 "$keystore"
+          echo "FLUXDL_KEYSTORE_FILE=$keystore" >> "$GITHUB_ENV"
+          echo "Keystore de release preparada (conteúdo nunca impresso)."
+
+      - name: Compilar APK de release (universal)
+        env:
+          FLUXDL_KEYSTORE_PASSWORD: ${{ secrets.FLUXDL_RELEASE_KEYSTORE_PASSWORD }}
+          FLUXDL_KEY_ALIAS: ${{ secrets.FLUXDL_RELEASE_KEY_ALIAS }}
+          FLUXDL_KEY_PASSWORD: ${{ secrets.FLUXDL_RELEASE_KEY_PASSWORD }}
+        run: |
+          # Sem secrets, as variáveis acima vêm vazias: o Gradle trata
+          # vazio como ausente e gera release unsigned (ver
+          # app/build.gradle.kts). FLUXDL_KEYSTORE_FILE só existe quando
+          # o passo anterior rodou.
+          set -o pipefail
+          ./gradlew :app:assembleRelease --no-build-cache --no-configuration-cache --stacktrace 2>&1 | tee gradle-assemble-release.log
+          echo "assembleRelease exit ok; outputs:"; ls -R app/build/outputs 2>/dev/null | head -n 40 || echo SEM_OUTPUTS
+
+      # Apaga a keystore assim que a assinatura acabou, mesmo se o
+      # assembleRelease falhou/cancelou: ela não fica no runner
+      # durante conferência/upload nem para passos seguintes.
+      - name: Apagar keystore de release
+        if: always()
+        run: rm -f "$RUNNER_TEMP/fluxdl-release.keystore"
+
+      - name: Resumir falha da compilacao da release
+        if: failure()
+        run: |
+          grep -E '^e: |FAILED|error:' gradle-assemble-release.log \
+            | head -n 60 \
+            | while IFS= read -r linha; do
+                echo "::error::${linha//%/%25}"
+              done
+
+      # Conferência do artefato release: existe, tamanho > 0, pacote/
+      # versão batem com o build.gradle.kts, as .so do motor Rust e do
+      # JNA estão nas três ABIs, assinatura confere quando assinada e o
+      # nome/RELEASE-INFO declaram signed x unsigned sem ambiguidade.
+      - name: Conferir e preparar artefato de release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Esperado exatamente 1 APK de release, encontrados ${#apks[@]}: ${apks[*]:-nenhum}"
+            exit 1
+          fi
+          apk="${apks[0]}"
+          tamanho=$(stat -c%s "$apk")
+          echo "APK release: $apk ($tamanho bytes)"
+          test "$tamanho" -gt 0
+
+          version_name=$(grep -E 'versionName = ' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          version_code=$(grep -E 'versionCode = ' app/build.gradle.kts | head -n 1 | sed -E 's/[^0-9]//g')
+          echo "Versão declarada: $version_name (versionCode $version_code)"
+
+          aapt2="$ANDROID_HOME/build-tools/37.0.0/aapt2"
+          badging_completo=$("$aapt2" dump badging "$apk")
+          badging=$(printf '%s\n' "$badging_completo" | head -n 1)
+          # Release depurável não sai: application-debuggable no
+          # badging = android:debuggable=true no manifesto final.
+          if printf '%s\n' "$badging_completo" | grep -q '^application-debuggable'; then
+            echo "::error::APK de release está DEPURÁVEL (application-debuggable no badging): $apk"
+            exit 1
+          fi
+          echo "badging sem application-debuggable: release não-depurável"
+          echo "badging: $badging"
+          echo "$badging" | grep -q "name='com.deividpapps.fluxdl'"
+          echo "$badging" | grep -q "versionCode='$version_code'"
+          echo "$badging" | grep -q "versionName='$version_name'"
+
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -l "$apk" "lib/$abi/libfluxdl_core.so" > /dev/null
+            unzip -l "$apk" "lib/$abi/libjnidispatch.so" > /dev/null
+            echo "ABI $abi: libfluxdl_core.so + libjnidispatch.so presentes"
+          done
+
+          mkdir -p dist-release
+          if [ "$FLUXDL_RELEASE_SIGNED" = "true" ]; then
+            case "$apk" in *unsigned*) echo "::error::Secrets presentes mas o APK saiu unsigned: $apk"; exit 1;; esac
+            "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$apk"
+            destino="dist-release/fluxdl-$version_name-release-signed.apk"
+            estado="ASSINADA (chave do dono, via secrets do GitHub Actions)"
+          else
+            case "$apk" in *unsigned*) ;; *) echo "::error::Sem secrets mas o APK não é unsigned: $apk"; exit 1;; esac
+            destino="dist-release/fluxdl-$version_name-release-unsigned.apk"
+            estado="UNSIGNED (sem secrets de assinatura; NÃO instala em aparelho nenhum — sem certificados; serve para o F-Droid assinar, ou assinar localmente, ex. chave de debug via apksigner, só para teste; não é release pública)"
+            echo "::warning::Release UNSIGNED gerada (não instala em aparelho nenhum; F-Droid assina ou assinatura local só para teste) e declarada como unsigned no nome do arquivo e no RELEASE-INFO.txt."
+          fi
+          cp "$apk" "$destino"
+          {
+            echo "FluxDL $version_name (versionCode $version_code)"
+            echo "Arquivo: $(basename "$destino")"
+            echo "Tamanho: $tamanho bytes"
+            echo "Assinatura: $estado"
+            echo "Depurável: não (sem application-debuggable no badging conferido)"
+            echo "R8/minify: desligado (justificativa em docs/fdroid/README.md)"
+            echo "Commit: $GITHUB_SHA"
+            echo "ABIs: arm64-v8a, armeabi-v7a, x86_64 (APK universal)"
+          } > dist-release/RELEASE-INFO.txt
+          (cd dist-release && sha256sum "$(basename "$destino")" > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          cat dist-release/RELEASE-INFO.txt
+          ls -la dist-release/
+
+      # Quando ASSINADA, o log NÃO sobe como artefato: a máscara de
+      # secrets do GitHub vale no log da interface, NÃO dentro de
+      # arquivo de artefato — se o Gradle ecoar variável/ambiente
+      # num stacktrace, a senha iria em texto puro para quem baixa.
+      # Falha assinada se diagnostica pelas anotações ::error::
+      # (mascaradas) do passo de resumo acima.
+      - name: Publicar log da compilacao da release
+        if: always() && env.FLUXDL_RELEASE_SIGNED != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-assemble-release-log
+          path: gradle-assemble-release.log
+          if-no-files-found: ignore
+
+      - name: Publicar APK de release como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluxdl-apk-release-universal
+          path: dist-release/
           if-no-files-found: error

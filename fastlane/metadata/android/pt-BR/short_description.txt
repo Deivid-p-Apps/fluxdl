@@ -1,0 +1,1 @@
+Downloads HTTP, torrent e HLS/DASH sem anúncios, numa lista única.
