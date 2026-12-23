@@ -159,6 +159,43 @@ No torrent, o IP do aparelho fica visível para peers, trackers e
 DHT; a tela avisa isso sempre e a prévia só busca metadados após
 toque explícito.
 
+**Aviso — torrent privado não é respeitado:** a librqbit 8.0.0
+ignora a flag `private` do metainfo; DHT e PEX continuam ligados
+mesmo em torrent privado (não há opção pública por torrent para
+desligar). O detalhe mostra esse aviso quando o torrent é
+privado. Não use o FluxDL para torrent de tracker privado se a
+descoberta por DHT/PEX for um problema.
+
+Detalhe do torrent (mesma tela única): status com baixado/
+restante/ETA sobre os arquivos **selecionados** (rótulo muda para
+"(total)" quando não há seleção conhecida), velocidades, enviado,
+razão, tempo ativo/semeando medido nesta sessão do app; árvore de
+arquivos/pastas com checkbox tri-state, expandir/recolher, busca
+sem acento, filtro concluídos/pendentes, progresso por arquivo,
+selecionar todos/nenhum, aplicar seleção sem pausar e abrir
+arquivo concluído (teto de 2.000 linhas renderizadas, declarado
+na tela); trackers mascarados como `esquema://host[:porta]`
+(caminho/query/userinfo, que podem conter passkey, nunca são
+exibidos nem guardados; host com underscore é exibido, host
+IDN/Unicode não é mascarável com segurança e entra na
+contagem declarada de não exibidos, junto com o que passar
+do teto de 64 trackers exibidos — lista vazia só significa
+"nenhum tracker" quando nada foi omitido; registro antigo
+ou cortado é declarado como lista possivelmente incompleta)
+e estado de DHT/PEX/LSD — os trackers
+exibidos espelham a fonte que a biblioteca recebeu (arquivo
+`.torrent` ⇒ só o announce dele; magnet ⇒ só os `tr=`), e
+re-adicionar um torrent já existente não troca esse registro;
+peers só como totais (ativos/conectando/fila/mortos/vistos) e só
+com o torrent ativo — pausado/inicializando mostra "—", nunca
+zero inventado; partes verificadas/total, tamanho da parte e
+gráfico de **proporção** (o mapa parte a parte não é exposto pela
+biblioteca, então a posição de cada parte não é mostrada).
+Seeders/leechers separados, disponibilidade, peers individuais,
+estado por tracker e prioridade por arquivo também não são
+expostos pela librqbit 8.0.0 e são declarados como limite na
+tela, nunca estimados.
+
 ## Vídeo HLS e DASH
 
 Vídeo transmitido em partes (HLS/.m3u8) baixa de verdade: na folha de

@@ -101,6 +101,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.containsRedactedMarker
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
+import com.deividpapps.fluxdl.data.torrentPeersKnown
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.DownloadFilter
@@ -1211,11 +1212,17 @@ private fun metaLine(item: UnifiedItem, torrent: TorrentSnapshot?): String {
     } else {
         ""
     }
+    // Sem stats.live (INITIALIZING, fetchedBytes < 0) peers é
+    // desconhecido: "peers: —", nunca zero inventado no card.
     val peersPart = if (torrent != null && item.isActive) {
-        stringResource(
-            R.string.torrent_peers_detail,
-            torrent.peersLive, torrent.peersConnecting
-        )
+        if (torrentPeersKnown(torrent.fetchedBytes)) {
+            stringResource(
+                R.string.torrent_peers_detail,
+                torrent.peersLive, torrent.peersConnecting
+            )
+        } else {
+            stringResource(R.string.torrent_peers_unknown_short)
+        }
     } else {
         ""
     }

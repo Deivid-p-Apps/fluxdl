@@ -1,6 +1,9 @@
 package com.deividpapps.fluxdl.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -42,24 +45,37 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.core.TorrentSnapshot
+import com.deividpapps.fluxdl.data.IdentityVersion
 import com.deividpapps.fluxdl.data.ItemKind
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.UnifiedItem
 import com.deividpapps.fluxdl.data.httpItemKey
 import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
+import com.deividpapps.fluxdl.data.pieceCellsFilled
 import com.deividpapps.fluxdl.data.ratio
+import com.deividpapps.fluxdl.data.TorrentTrackersMessage
+import com.deividpapps.fluxdl.data.piecePercent
+import com.deividpapps.fluxdl.data.torrentPeersKnown
+import com.deividpapps.fluxdl.data.torrentRemaining
+import com.deividpapps.fluxdl.data.torrentRemainingAggregate
+import com.deividpapps.fluxdl.data.torrentTrackersMessage
 import com.deividpapps.fluxdl.data.toUnified
+import com.deividpapps.fluxdl.data.toUnifiedAggregate
 import com.deividpapps.fluxdl.data.hlsItemKey
 import com.deividpapps.fluxdl.data.toUnifiedHls
 import com.deividpapps.fluxdl.data.dashItemKey
@@ -73,6 +89,8 @@ import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
 import com.deividpapps.fluxdl.data.maskSensitiveHeaders
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
@@ -545,20 +563,50 @@ private fun TorrentDetails(
     onBack: () -> Unit,
     onFeedback: (String) -> Unit
 ) {
-    var showDelete by remember(torrent.id) { mutableStateOf(false) }
-    var deleteFiles by remember(torrent.id) { mutableStateOf(false) }
+    val torrentKey = "${torrent.id}:${torrent.infoHash.lowercase()}"
+    var showDelete by remember(torrentKey) { mutableStateOf(false) }
+    var deleteFiles by remember(torrentKey) { mutableStateOf(false) }
     val seedEnabledMsg = stringResource(R.string.torrent_seed_enabled_feedback)
     val deletedMsg = stringResource(R.string.torrent_deleted)
-    // Mesma projeção do card: selecionados com fallback para o
-    // total quando nenhum selecionado, % 100 em FINISHED/SEEDING.
-    val unified = torrent.toUnified(firstSeenMs = 0L)
+    // Derivados O(n) (projeção unificada e restante do escopo
+    // selecionado) fora da main thread a cada poll. A semente
+    // do primeiro frame é O(1) (agregados do snapshot, escopo
+    // total, rótulo correspondente) — semear com a projeção
+    // completa varria todos os arquivos na main. searchText
+    // de caminhos não é reconstruído aqui: é da lista/busca,
+    // não do detalhe.
+    var derived by remember(torrentKey) {
+        // Referencial: publicar derivado do poll não compara
+        // equals da projeção na main.
+        mutableStateOf(
+            torrent.toUnifiedAggregate(firstSeenMs = 0L) to
+                torrent.torrentRemainingAggregate(),
+            referentialEqualityPolicy()
+        )
+    }
+    // Chave por identidade/versão (O(1)): o snapshot como
+    // chave compararia arquivos/trackers com equals O(n) na
+    // main a cada recomposição do poll.
+    val torrentVersion = remember(torrentKey) { IdentityVersion() }
+    val torrentEffectKey = torrentVersion.versionFor(torrent)
+    LaunchedEffect(torrentEffectKey) {
+        val snapshot = torrent
+        derived = withContext(Dispatchers.Default) {
+            snapshot.toUnified(
+                firstSeenMs = 0L,
+                includeFilePathsInSearch = false
+            ) to snapshot.torrentRemaining()
+        }
+    }
+    val unified = derived.first
+    val remaining = derived.second
 
     UnifiedDetailLayout(
         item = unified,
         segments = 0,
         errorText = torrent.error?.let { humanizeTorrentErrorText(it) },
         sections = {
-            SectionCard(title = stringResource(R.string.torrent_peers_section)) {
+            SectionCard(title = stringResource(R.string.torrent_status_section)) {
                 SpeedLineGraph(
                     state.histories[torrentItemKey(torrent.id)].orEmpty(),
                     Modifier.padding(bottom = 8.dp)
@@ -573,17 +621,58 @@ private fun TorrentDetails(
                     )
                 }
                 InfoRow(
-                    stringResource(R.string.torrent_peers_label),
+                    // Rótulo segue o escopo real do número:
+                    // fallback/semente é total, nunca
+                    // "(selecionados)" mentindo.
                     stringResource(
-                        R.string.torrent_peers_detail,
-                        torrent.peersLive, torrent.peersConnecting
-                    )
+                        if (remaining.selectedScope) {
+                            R.string.torrent_downloaded_selected
+                        } else {
+                            R.string.torrent_downloaded_total
+                        }
+                    ),
+                    formatBytes(unified.doneBytes) + " / " +
+                        formatBytes(unified.totalBytes)
                 )
                 InfoRow(
-                    stringResource(R.string.torrent_upload_label),
-                    formatSpeed(torrent.uploadBps) + " • " +
-                        formatBytes(torrent.uploadedBytes)
+                    stringResource(R.string.torrent_total_all),
+                    formatBytes(torrent.totalBytes)
                 )
+                InfoRow(
+                    stringResource(
+                        if (remaining.selectedScope) {
+                            R.string.torrent_remaining_label
+                        } else {
+                            R.string.torrent_remaining_total_label
+                        }
+                    ),
+                    formatBytes(remaining.bytes)
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_eta_label),
+                    // ETA único: o da projeção (mesmo do card e
+                    // do cabeçalho), escopo selecionado.
+                    unified.etaSeconds.takeIf { it >= 0 }
+                        ?.let { formatDuration(it) } ?: "—"
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_down_speed_label),
+                    formatSpeed(torrent.downloadBps)
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_up_speed_label),
+                    formatSpeed(torrent.uploadBps)
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_uploaded_label),
+                    formatBytes(torrent.uploadedBytes)
+                )
+                if (torrent.fetchedBytes >= 0) {
+                    InfoRow(
+                        stringResource(R.string.torrent_fetched_label),
+                        formatBytes(torrent.fetchedBytes)
+                    )
+                }
                 InfoRow(
                     stringResource(R.string.torrent_ratio_label),
                     torrent.ratio()?.let { ratio ->
@@ -594,6 +683,16 @@ private fun TorrentDetails(
                         )
                     } ?: "—"
                 )
+                if (torrent.activeSeconds >= 0) {
+                    InfoRow(
+                        stringResource(R.string.torrent_active_time_label),
+                        formatDuration(torrent.activeSeconds)
+                    )
+                    InfoRow(
+                        stringResource(R.string.torrent_seeding_time_label),
+                        formatDuration(torrent.seedingSeconds)
+                    )
+                }
                 InfoRow(
                     stringResource(R.string.torrent_seed_setting),
                     stringResource(
@@ -611,6 +710,261 @@ private fun TorrentDetails(
                     " (${torrent.files.size})"
             ) {
                 TorrentFilesSection(torrent, vm, onFeedback)
+            }
+
+            SectionCard(
+                title = stringResource(R.string.torrent_trackers_section)
+            ) {
+                InfoRow(
+                    stringResource(R.string.torrent_dht_label),
+                    stringResource(
+                        when (torrent.privateTorrent) {
+                            1 -> R.string.torrent_dht_private
+                            0 -> R.string.torrent_dht_on
+                            else -> R.string.torrent_discovery_unknown
+                        }
+                    )
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_pex_label),
+                    stringResource(
+                        when (torrent.privateTorrent) {
+                            1 -> R.string.torrent_pex_private
+                            0 -> R.string.torrent_pex_on
+                            else -> R.string.torrent_discovery_unknown
+                        }
+                    )
+                )
+                InfoRow(
+                    stringResource(R.string.torrent_lsd_label),
+                    stringResource(R.string.torrent_lsd_off)
+                )
+                if (torrent.privateTorrent == 1) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        stringResource(
+                            R.string.torrent_private_warning
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                // null = desconhecido; vazio só é "nenhum" com
+                // hidden = 0. hidden > 0 = declarado não
+                // exibível (IDN/teto de 64); hidden = -2 =
+                // lista pode estar incompleta (legado/corte).
+                // Private NÃO desliga DHT/PEX nesta biblioteca:
+                // as variantes privadas são o aviso disso.
+                val trackersMessage = torrentTrackersMessage(
+                    torrent.trackers, torrent.privateTorrent,
+                    torrent.trackersHidden
+                )
+                if (trackersMessage == TorrentTrackersMessage.LIST) {
+                    torrent.trackers.orEmpty().forEach { tracker ->
+                        InfoRow(
+                            stringResource(R.string.torrent_tracker_label),
+                            tracker
+                        )
+                    }
+                    if (torrent.trackersHidden > 0) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            pluralStringResource(
+                                R.plurals.torrent_trackers_hidden,
+                                torrent.trackersHidden,
+                                torrent.trackersHidden
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme
+                                .colorScheme.onSurfaceVariant
+                        )
+                    } else if (torrent.trackersHidden == -2) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            stringResource(
+                                R.string.torrent_trackers_incomplete
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme
+                                .colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (
+                    trackersMessage ==
+                    TorrentTrackersMessage.HIDDEN_ONLY
+                ) {
+                    Text(
+                        pluralStringResource(
+                            R.plurals.torrent_trackers_hidden,
+                            torrent.trackersHidden,
+                            torrent.trackersHidden
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        stringResource(
+                            when (trackersMessage) {
+                                TorrentTrackersMessage.UNKNOWN_PRIVATE ->
+                                    R.string.torrent_trackers_unknown_private
+                                TorrentTrackersMessage.UNKNOWN_PUBLIC ->
+                                    R.string.torrent_trackers_unknown_public
+                                TorrentTrackersMessage.NONE_PRIVATE ->
+                                    R.string.torrent_trackers_none_private
+                                TorrentTrackersMessage.NONE_PUBLIC ->
+                                    R.string.torrent_trackers_none_public
+                                TorrentTrackersMessage.NONE_NEUTRAL ->
+                                    R.string.torrent_trackers_none
+                                else -> R.string.torrent_trackers_unknown
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stringResource(R.string.torrent_tracker_state_unknown),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SectionCard(title = stringResource(R.string.torrent_peers_section)) {
+                // Sem stats.live (fetchedBytes < 0) é
+                // desconhecido — inclusive INITIALIZING, que
+                // mostrava zero inventado.
+                val peersKnown = torrentPeersKnown(torrent.fetchedBytes)
+                InfoRow(
+                    stringResource(R.string.torrent_peers_label),
+                    if (peersKnown) {
+                        stringResource(
+                            R.string.torrent_peers_detail_full,
+                            torrent.peersLive, torrent.peersConnecting,
+                            torrent.peersQueued, torrent.peersDead,
+                            torrent.peersSeen
+                        )
+                    } else {
+                        "—"
+                    }
+                )
+                if (!peersKnown) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        stringResource(R.string.torrent_peers_paused_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stringResource(R.string.torrent_seeders_unknown),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(
+                        R.string.torrent_peers_individual_unknown
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SectionCard(title = stringResource(R.string.torrent_pieces_section)) {
+                if (torrent.totalPieces > 0) {
+                    InfoRow(
+                        stringResource(R.string.torrent_pieces_label),
+                        if (torrent.checkedPieces >= 0) {
+                            stringResource(
+                                R.string.torrent_pieces_value,
+                                torrent.checkedPieces, torrent.totalPieces
+                            )
+                        } else {
+                            stringResource(
+                                R.string.torrent_pieces_partial_unknown,
+                                torrent.totalPieces
+                            )
+                        }
+                    )
+                    InfoRow(
+                        stringResource(R.string.torrent_piece_size_label),
+                        formatBytes(torrent.pieceLengthBytes)
+                    )
+                    val cells = 50
+                    val filled = pieceCellsFilled(
+                        torrent.checkedPieces, torrent.totalPieces, cells
+                    )
+                    if (filled >= 0) {
+                        Spacer(Modifier.height(8.dp))
+                        val piecesDesc = stringResource(
+                            R.string.torrent_pieces_graph_desc,
+                            piecePercent(
+                                torrent.checkedPieces, torrent.totalPieces
+                            ).coerceAtLeast(0)
+                        )
+                        Row(
+                            Modifier.fillMaxWidth().semantics {
+                                contentDescription = piecesDesc
+                            },
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            repeat(cells) { index ->
+                                // Mesma regra da barra de arquivo:
+                                // célula vazia é contorno sólido
+                                // onSurfaceVariant (trilho >= 4,5:1
+                                // sobre o cartão) com interior do
+                                // cartão, contra o qual o primary
+                                // também passa de 4,5:1.
+                                if (index < filled) {
+                                    androidx.compose.material3.Surface(
+                                        color = MaterialTheme
+                                            .colorScheme.primary,
+                                        shape = MaterialTheme.shapes
+                                            .extraSmall,
+                                        modifier = Modifier.weight(1f)
+                                            .height(14.dp)
+                                    ) {}
+                                } else {
+                                    Box(
+                                        Modifier.weight(1f).height(14.dp)
+                                            .border(
+                                                BorderStroke(
+                                                    1.dp,
+                                                    MaterialTheme.colorScheme
+                                                        .onSurfaceVariant
+                                                ),
+                                                MaterialTheme.shapes
+                                                    .extraSmall
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            stringResource(R.string.torrent_pieces_unknown),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        stringResource(R.string.torrent_pieces_map_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        stringResource(R.string.torrent_pieces_unknown),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             SectionCard(title = stringResource(R.string.details)) {

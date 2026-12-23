@@ -16,6 +16,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.deividpapps.fluxdl.data.AppSettings
 
+/**
+ * Tokens dos cartões onde a barra de progresso do torrent mora
+ * (surfaceContainerHigh + onSurfaceVariant dos dois temas).
+ * Extraídos para o teste de contraste provar os números reais
+ * do tema, não cópias: trilho (borda) x cartão e primary x
+ * interior do trilho (o próprio cartão) >= 4,5:1 nos 4 accents.
+ */
+internal val FluxDarkCard = Color(0xFF262626)
+internal val FluxDarkOnSurfaceVariant = Color(0xFFBDBDBD)
+internal val FluxLightCard = Color(0xFFECECEC)
+internal val FluxLightOnSurfaceVariant = Color(0xFF555555)
+
 /** Cor do check sobre a swatch pastel do accent: escura fixa, contraste
  * alto sobre os 4 pastéis nos dois temas (onPrimary no claro é branco e
  * sumia sobre o pastel). */
@@ -34,7 +46,7 @@ fun accentColorFor(name: String): Color = when (name) {
  * sobre branco (texto de botão). O accent puro no claro ficava entre
  * ~3,0:1 (âmbar) e ~4,3:1 (verde/azul) — reprovado pra texto.
  */
-private fun lightPrimaryFor(name: String): Color = when (name) {
+internal fun lightPrimaryFor(name: String): Color = when (name) {
     "AZUL" -> Color(0xFF1D4ED8)
     "ROXO" -> Color(0xFF6D28D9)
     "AMBAR" -> Color(0xFF92400E)
@@ -125,7 +137,7 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surface = surface,
             onSurface = Color(0xFFF2F2F2),
             surfaceVariant = Color(0xFF2A2A2A),
-            onSurfaceVariant = Color(0xFFBDBDBD),
+            onSurfaceVariant = FluxDarkOnSurfaceVariant,
             surfaceTint = accent,
             inverseSurface = Color(0xFFF2F2F2),
             inverseOnSurface = Color(0xFF1E1E1E),
@@ -141,7 +153,7 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surfaceContainerLowest = Color(0xFF101010),
             surfaceContainerLow = Color(0xFF1A1A1A),
             surfaceContainer = surface,
-            surfaceContainerHigh = Color(0xFF262626),
+            surfaceContainerHigh = FluxDarkCard,
             surfaceContainerHighest = Color(0xFF2E2E2E)
         )
     } else {
@@ -165,7 +177,7 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surface = Color.White,
             onSurface = Color(0xFF171717),
             surfaceVariant = Color(0xFFE9E9E9),
-            onSurfaceVariant = Color(0xFF555555),
+            onSurfaceVariant = FluxLightOnSurfaceVariant,
             surfaceTint = accent,
             inverseSurface = Color(0xFF2B2B2B),
             inverseOnSurface = Color(0xFFF2F2F2),
@@ -181,7 +193,7 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surfaceContainerLowest = Color.White,
             surfaceContainerLow = Color(0xFFFAFAFA),
             surfaceContainer = Color(0xFFF2F2F2),
-            surfaceContainerHigh = Color(0xFFECECEC),
+            surfaceContainerHigh = FluxLightCard,
             surfaceContainerHighest = Color(0xFFE6E6E6)
         )
     }

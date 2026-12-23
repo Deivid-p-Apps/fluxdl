@@ -14,6 +14,11 @@ import com.deividpapps.fluxdl.data.torrentPollNeedsFiles
 import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.percent
 import com.deividpapps.fluxdl.data.selectionTotalBytes
+import com.deividpapps.fluxdl.data.torrentRemaining
+import com.deividpapps.fluxdl.data.torrentFilesStructureKey
+import com.deividpapps.fluxdl.data.torrentRemainingAggregate
+import com.deividpapps.fluxdl.data.toUnified
+import com.deividpapps.fluxdl.data.toUnifiedAggregate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -51,6 +56,12 @@ class TorrentModelsTest {
             totalBytes = 1000L, progressBytes = 100L, uploadedBytes = 0L,
             downloadBps = 0L, uploadBps = 0L, etaSeconds = -1L,
             peersLive = 0, peersConnecting = 0, peersSeen = 0,
+            peersQueued = 0, peersDead = 0, checkedPieces = -1L,
+            fetchedBytes = -1L, pieceLengthBytes = 0L, totalPieces = 0L,
+            trackers = emptyList(), trackersHidden = 0,
+            privateTorrent = -1,
+            activeSeconds = -1L,
+            seedingSeconds = -1L,
             error = null, outputFolder = "/tmp",
             files = listOf(
                 TorrentFileInfo(0, "a", 100L, 100L, true),
@@ -64,13 +75,25 @@ class TorrentModelsTest {
         id: Long,
         status: String,
         files: List<TorrentFileInfo>,
-        infoHash: String = "a".repeat(40)
+        infoHash: String = "a".repeat(40),
+        totalBytes: Long = 1000L,
+        progressBytes: Long = 100L,
+        downloadBps: Long = 0L,
+        etaSeconds: Long = -1L
     ) =
         TorrentSnapshot(
             id = id, infoHash = infoHash, name = "x", status = status,
-            totalBytes = 1000L, progressBytes = 100L, uploadedBytes = 0L,
-            downloadBps = 0L, uploadBps = 0L, etaSeconds = -1L,
+            totalBytes = totalBytes, progressBytes = progressBytes,
+            uploadedBytes = 0L,
+            downloadBps = downloadBps, uploadBps = 0L,
+            etaSeconds = etaSeconds,
             peersLive = 0, peersConnecting = 0, peersSeen = 0,
+            peersQueued = 0, peersDead = 0, checkedPieces = -1L,
+            fetchedBytes = -1L, pieceLengthBytes = 0L, totalPieces = 0L,
+            trackers = emptyList(), trackersHidden = 0,
+            privateTorrent = -1,
+            activeSeconds = -1L,
+            seedingSeconds = -1L,
             error = null, outputFolder = "/tmp", files = files
         )
 
@@ -108,6 +131,86 @@ class TorrentModelsTest {
                 )
             ).single().files.isEmpty()
         )
+    }
+
+    @Test
+    fun lightPollInheritsDetailFields() {
+        val files = listOf(TorrentFileInfo(0, "a", 100L, 100L, true))
+        val previous = listOf(
+            snap(1L, "PAUSED", files).copy(
+                trackers = listOf("udp://tracker.exemplo.com:1337"),
+                trackersHidden = 2,
+                pieceLengthBytes = 262144L, totalPieces = 4L,
+                privateTorrent = 1
+            )
+        )
+        // Poll leve: trackers null (desconhecido) herda o conhecido.
+        val merged = mergeTorrentFiles(
+            previous,
+            listOf(
+                snap(1L, "PAUSED", emptyList())
+                    .copy(trackers = null, trackersHidden = -1)
+            )
+        ).single()
+        assertEquals(previous.single().trackers, merged.trackers)
+        assertEquals(2, merged.trackersHidden)
+        assertEquals(262144L, merged.pieceLengthBytes)
+        assertEquals(4L, merged.totalPieces)
+        assertEquals(1, merged.privateTorrent)
+        // Valor novo presente vence o herdado.
+        val fresh = snap(1L, "PAUSED", files).copy(
+            trackers = listOf("udp://novo.exemplo.com:6969"),
+            trackersHidden = 0,
+            pieceLengthBytes = 524288L, totalPieces = 2L,
+            privateTorrent = 0
+        )
+        val replaced = mergeTorrentFiles(previous, listOf(fresh)).single()
+        assertEquals(fresh.trackers, replaced.trackers)
+        assertEquals(0, replaced.trackersHidden)
+        assertEquals(0, replaced.privateTorrent)
+        // Vazio-VERDADE (fonte atual sem tracker) vence: tracker
+        // apagado nunca ressuscita pelo merge.
+        val cleared = mergeTorrentFiles(
+            previous,
+            listOf(
+                snap(1L, "PAUSED", files)
+                    .copy(trackers = emptyList(), trackersHidden = 0)
+            )
+        ).single()
+        assertEquals(emptyList<String>(), cleared.trackers)
+        assertEquals(0, cleared.trackersHidden)
+        // Vazio com hidden > 0 (só IDN/teto): estado próprio,
+        // nunca ressuscita tracker nem vira vazio-verdade.
+        val hiddenOnly = mergeTorrentFiles(
+            previous,
+            listOf(
+                snap(1L, "PAUSED", files)
+                    .copy(trackers = emptyList(), trackersHidden = 3)
+            )
+        ).single()
+        assertEquals(emptyList<String>(), hiddenOnly.trackers)
+        assertEquals(3, hiddenOnly.trackersHidden)
+    }
+
+    @Test
+    fun remainingScopeMatchesLabel() {
+        val files = listOf(
+            TorrentFileInfo(0, "a", 100L, 40L, true),
+            TorrentFileInfo(1, "b", 900L, 0L, false)
+        )
+        val selected = snap(1L, "LIVE", files).torrentRemaining()
+        assertEquals(60L, selected.bytes)
+        assertTrue(selected.selectedScope)
+        // Files vazio (poll leve): número é do total, rótulo idem.
+        val noFiles = snap(1L, "LIVE", emptyList()).torrentRemaining()
+        assertEquals(900L, noFiles.bytes)
+        assertFalse(noFiles.selectedScope)
+        // Nada selecionado: idem, nunca "(selecionados)".
+        val noneSelected = snap(
+            1L, "LIVE",
+            listOf(TorrentFileInfo(0, "a", 100L, 40L, false))
+        ).torrentRemaining()
+        assertFalse(noneSelected.selectedScope)
     }
 
     @Test
@@ -364,5 +467,92 @@ class TorrentModelsTest {
         )
         assertEquals(150L, selectionTotalBytes(files, setOf(0, 1)))
         assertEquals(0L, selectionTotalBytes(files, emptySet()))
+    }
+
+    @Test
+    fun structureKeyResistsCraftedHashCollision() {
+        // "Aa" e "BB" têm o mesmo hashCode: a chave Int antiga
+        // colidia e a árvore velha era exibida. SHA-256 não.
+        assertEquals("Aa".hashCode(), "BB".hashCode())
+        val a = listOf(TorrentFileInfo(0, "Aa", 100L, 0L, true))
+        val b = listOf(TorrentFileInfo(0, "BB", 100L, 0L, true))
+        assertTrue(
+            torrentFilesStructureKey(a) != torrentFilesStructureKey(b)
+        )
+        assertEquals(
+            torrentFilesStructureKey(a),
+            torrentFilesStructureKey(
+                listOf(TorrentFileInfo(0, "Aa", 100L, 999L, false))
+            )
+        )
+        assertTrue(
+            torrentFilesStructureKey(a) != torrentFilesStructureKey(
+                listOf(TorrentFileInfo(0, "Aa", 101L, 0L, true))
+            )
+        )
+        assertTrue(
+            torrentFilesStructureKey(a) != torrentFilesStructureKey(
+                listOf(TorrentFileInfo(1, "Aa", 100L, 0L, true))
+            )
+        )
+    }
+
+    @Test
+    fun unifiedEtaIsSingleAndSelectedScoped() {
+        // Selecionado: 100 de 1000, 50 baixados, 10 B/s =>
+        // restante selecionado 50 => ETA 5 s (teto). O
+        // etaSeconds cru do snapshot (escopo total) é ignorado.
+        val files = listOf(
+            TorrentFileInfo(0, "a.iso", 100L, 50L, true),
+            TorrentFileInfo(1, "b.iso", 900L, 0L, false)
+        )
+        val item = snap(
+            1L, "LIVE", files,
+            downloadBps = 10L, etaSeconds = 999L
+        ).toUnified(firstSeenMs = 0L)
+        assertEquals(100L, item.totalBytes)
+        assertEquals(50L, item.doneBytes)
+        assertEquals(5L, item.etaSeconds)
+        // Sem seleção: fallback total, restante total.
+        val none = snap(
+            1L, "LIVE",
+            files.map { it.copy(selected = false) },
+            downloadBps = 10L, etaSeconds = 999L
+        )
+        assertEquals(90L, none.toUnified(0L).etaSeconds)
+        assertFalse(none.torrentRemaining().selectedScope)
+        // Pausado: sem velocidade ativa, ETA desconhecido.
+        assertEquals(
+            -1L,
+            snap(1L, "PAUSED", files, downloadBps = 10L)
+                .toUnified(0L).etaSeconds
+        )
+    }
+
+    @Test
+    fun detailProjectionSkipsPathSearchTextAndAggregateIsTotal() {
+        val files = listOf(
+            TorrentFileInfo(0, "pasta/a.iso", 100L, 50L, true),
+            TorrentFileInfo(1, "pasta/b.iso", 900L, 0L, false)
+        )
+        val snapshot = snap(1L, "LIVE", files, downloadBps = 10L)
+        // Lista: busca por caminho presente.
+        assertTrue(
+            snapshot.toUnified(0L).searchText.contains("pasta/b.iso")
+        )
+        // Detalhe: sem reconstruir caminhos a cada poll.
+        val detail = snapshot.toUnified(
+            0L, includeFilePathsInSearch = false
+        )
+        assertFalse(detail.searchText.contains("pasta/"))
+        assertEquals(100L, detail.totalBytes)
+        // Semente agregada O(1): escopo total, rótulo total.
+        val seed = snapshot.toUnifiedAggregate(0L)
+        assertEquals(1000L, seed.totalBytes)
+        assertEquals(100L, seed.doneBytes)
+        assertFalse(seed.searchText.contains("pasta/"))
+        val remainingSeed = snapshot.torrentRemainingAggregate()
+        assertEquals(900L, remainingSeed.bytes)
+        assertFalse(remainingSeed.selectedScope)
     }
 }

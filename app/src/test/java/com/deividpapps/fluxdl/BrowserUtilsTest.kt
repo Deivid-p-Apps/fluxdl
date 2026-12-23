@@ -116,6 +116,12 @@ class BrowserUtilsTest {
         )
         assertTrue(isHttpUrl("HTTPS://Example.com/a"))
         assertTrue(isHttpUrl("http://example.com"))
+        // Caixa é ASCII explícita (sem IGNORE_CASE): ſ dobra
+        // para s no ICU, mas não é esquema aqui nem no teste.
+        assertTrue(
+            normalizeBrowserInput("httpſ://example.com")
+                ?.startsWith(BROWSER_SEARCH_URL_PREFIX) == true
+        )
         assertFalse(isHttpUrl("blob:https://example.com/abc"))
         assertFalse(isHttpUrl("data:video/mp4;base64,AAAA"))
         assertFalse(isHttpUrl("ftp://example.com/a"))
@@ -584,6 +590,16 @@ class BrowserUtilsTest {
         assertEquals(
             "https://a.com/?q=oi - Site",
             sanitizeBrowserTitle("https://a.com/?token=SEGREDO&q=oi - Site")
+        )
+        // Esquema em maiúsculas ASCII também sanitiza; ſ não
+        // vira s (IGNORE_CASE do ICU dobraria, a classe não).
+        assertEquals(
+            "HTTPS://a.com/?q=oi - Site",
+            sanitizeBrowserTitle("HTTPS://a.com/?token=SEGREDO&q=oi - Site")
+        )
+        assertEquals(
+            "httpſ://a.com/?q=oi - Site",
+            sanitizeBrowserTitle("httpſ://a.com/?q=oi - Site")
         )
         // Histórico legado (string montada à mão, formato antigo com
         // token em claro) é purgado na leitura.

@@ -24,6 +24,16 @@ fun hlsItemKey(id: String): String = "hls:$id"
 /** Id DASH já nasce "dash-<uuid>"; a chave só prefixa o tipo. */
 fun dashItemKey(id: String): String = "dash:$id"
 
+/**
+ * Ids do motor de segmentos. Moram AQUI (arquivo sem Regex de
+ * topo), não nos parsers: `isSegmentDownloadId` é chamado no
+ * pause/detalhe de QUALQUER download, e inicializar a classe do
+ * parser HLS por isso já derrubou o app inteiro quando um regex
+ * dela era inválido no ICU do Android (QA 23/12, Edge 30 Fusion).
+ */
+fun isHlsDownloadId(id: String): Boolean = id.startsWith("hls-")
+fun isDashDownloadId(id: String): Boolean = id.startsWith("dash-")
+
 /** Item do motor de segmentos (HLS ou DASH), pelo id. */
 fun isSegmentDownloadId(id: String): Boolean =
     isHlsDownloadId(id) || isDashDownloadId(id)

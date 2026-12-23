@@ -30,30 +30,56 @@ fun isTorrentActive(status: String): Boolean =
  * Poll leve (includeFiles=false) publica snapshot sem arquivos:
  * herda a lista conhecida do snapshot anterior para o card não
  * regredir total/% da seleção parcial nem perder a busca por
- * caminho. Snapshot com arquivos sempre vence (seleção nova);
+ * caminho nem o detalhe (trackers/peças/private). Valor novo
+ * presente sempre vence;
  * torrent que saiu da lista não ressuscita arquivo nenhum.
  */
 fun mergeTorrentFiles(
     previous: List<TorrentSnapshot>,
     current: List<TorrentSnapshot>
 ): List<TorrentSnapshot> {
-    if (current.all { it.files.isNotEmpty() }) return current
     // Casa id + infoHash: id reciclado para outro torrent nunca
-    // herda os arquivos do anterior.
-    val known = previous.filter { it.files.isNotEmpty() }
-        .associate {
-            (it.id to it.infoHash.lowercase(java.util.Locale.ROOT)) to
-                it.files
-        }
+    // herda arquivos nem detalhe do anterior.
+    val known = previous.associateBy {
+        it.id to it.infoHash.lowercase(java.util.Locale.ROOT)
+    }
     if (known.isEmpty()) return current
     return current.map { snap ->
-        if (snap.files.isEmpty()) {
-            val key = snap.id to
-                snap.infoHash.lowercase(java.util.Locale.ROOT)
-            known[key]?.let { snap.copy(files = it) } ?: snap
-        } else {
-            snap
-        }
+        val key = snap.id to
+            snap.infoHash.lowercase(java.util.Locale.ROOT)
+        val prev = known[key] ?: return@map snap
+        // Poll leve não traz arquivos nem detalhe (trackers/peças/
+        // private): herda o conhecido em vez de apagar a seção do
+        // detalhe a cada segundo. Valor novo presente sempre vence.
+        snap.copy(
+            files = snap.files.ifEmpty { prev.files },
+            // null = desconhecido (poll leve/sem registro): herda.
+            // Lista vazia = a fonte atual declarou nenhum tracker
+            // (vazio-verdade): vence e nunca ressuscita o apagado.
+            trackers = snap.trackers ?: prev.trackers,
+            // hidden acompanha a lista: poll leve (null) herda;
+            // lista presente traz o hidden autoritativo dela.
+            trackersHidden = if (snap.trackers != null) {
+                snap.trackersHidden
+            } else {
+                prev.trackersHidden
+            },
+            pieceLengthBytes = if (snap.pieceLengthBytes > 0) {
+                snap.pieceLengthBytes
+            } else {
+                prev.pieceLengthBytes
+            },
+            totalPieces = if (snap.totalPieces > 0) {
+                snap.totalPieces
+            } else {
+                prev.totalPieces
+            },
+            privateTorrent = if (snap.privateTorrent >= 0) {
+                snap.privateTorrent
+            } else {
+                prev.privateTorrent
+            }
+        )
     }
 }
 
@@ -268,12 +294,12 @@ fun TorrentSnapshot.percent(): Float {
     if (status == "FINISHED" || status == "SEEDING") return 100f
     val selected = files.filter { it.selected }
     val total = if (selected.isNotEmpty()) {
-        selected.sumOf { it.sizeBytes }
+        selected.fold(0L) { acc, f -> saturatingAdd(acc, f.sizeBytes) }
     } else {
         totalBytes
     }
     val done = if (selected.isNotEmpty()) {
-        selected.sumOf { it.progressBytes }
+        selected.fold(0L) { acc, f -> saturatingAdd(acc, f.progressBytes) }
     } else {
         progressBytes
     }
@@ -284,15 +310,43 @@ fun TorrentSnapshot.percent(): Float {
     }
 }
 
-/** Bytes restantes dos selecionados (ETA honesto com seleção parcial). */
-fun TorrentSnapshot.remainingBytes(): Long {
+/**
+ * Restante + escopo do rótulo: [selectedScope] false quando não
+ * há arquivo selecionado conhecido (files vazio no poll leve ou
+ * nada marcado) e o número é do torrent inteiro — o rótulo
+ * "(selecionados)" nesse caso mentiria.
+ */
+data class TorrentRemaining(val bytes: Long, val selectedScope: Boolean)
+
+fun TorrentSnapshot.torrentRemaining(): TorrentRemaining {
     val selected = files.filter { it.selected }
     return if (selected.isNotEmpty()) {
-        selected.sumOf { (it.sizeBytes - it.progressBytes).coerceAtLeast(0L) }
+        TorrentRemaining(
+            selected.fold(0L) { acc, f ->
+                saturatingAdd(
+                    acc, (f.sizeBytes - f.progressBytes).coerceAtLeast(0L)
+                )
+            },
+            selectedScope = true
+        )
     } else {
-        (totalBytes - progressBytes).coerceAtLeast(0L)
+        TorrentRemaining(
+            (totalBytes - progressBytes).coerceAtLeast(0L),
+            selectedScope = false
+        )
     }
 }
+
+/** Semente O(1) do restante (escopo total) p/ o 1º frame. */
+fun TorrentSnapshot.torrentRemainingAggregate(): TorrentRemaining =
+    TorrentRemaining(
+        (totalBytes - progressBytes).coerceAtLeast(0L),
+        selectedScope = false
+    )
+
+/** Seleção que o motor confirma agora (derivada fora da main). */
+fun TorrentSnapshot.engineSelection(): Set<Int> =
+    files.filter { it.selected }.map { it.index }.toSet()
 
 /**
  * Erro de torrent para a tela: mensagens do motor Rust já vêm
@@ -346,18 +400,86 @@ fun TorrentSnapshot.ratio(): Float? =
  * arquivos SELECIONADOS quando há seleção (mesma regra do
  * percentual); [firstSeenMs] é quando o item foi visto pela
  * primeira vez neste processo (snapshot não traz data de criação).
+ *
+ * ETA ÚNICO: calculado aqui, sobre o restante do MESMO escopo
+ * dos totais (selecionados, ou total no fallback), com a regra
+ * de [torrentEtaSeconds] (teto, mínimo 1 s, teto de 365 dias).
+ * Card, cabeçalho e seção do detalhe leem este valor — o
+ * `etaSeconds` cru do snapshot (restante TOTAL / velocidade,
+ * piso, sem teto) não é exibido em lugar nenhum.
+ *
+ * [includeFilePathsInSearch] false no detalhe: a busca por
+ * caminho é da lista; reconstruir a string com todos os
+ * caminhos a cada poll do detalhe era O(n) inútil.
  */
-fun TorrentSnapshot.toUnified(firstSeenMs: Long): UnifiedItem {
-    val selected = files.filter { it.selected }
-    val total = if (selected.isNotEmpty()) {
-        selected.sumOf { it.sizeBytes }
-    } else {
-        totalBytes
+fun TorrentSnapshot.toUnified(
+    firstSeenMs: Long,
+    includeFilePathsInSearch: Boolean = true
+): UnifiedItem {
+    var selectedCount = 0
+    var selectedTotal = 0L
+    var selectedDone = 0L
+    var selectedRemaining = 0L
+    for (file in files) {
+        if (!file.selected) continue
+        selectedCount++
+        selectedTotal = saturatingAdd(selectedTotal, file.sizeBytes)
+        selectedDone = saturatingAdd(selectedDone, file.progressBytes)
+        selectedRemaining = saturatingAdd(
+            selectedRemaining,
+            (file.sizeBytes - file.progressBytes).coerceAtLeast(0L)
+        )
     }
-    val done = if (selected.isNotEmpty()) {
-        selected.sumOf { it.progressBytes }
+    val hasSelection = selectedCount > 0
+    return buildUnified(
+        firstSeenMs = firstSeenMs,
+        total = if (hasSelection) selectedTotal else totalBytes,
+        done = if (hasSelection) selectedDone else progressBytes,
+        remaining = if (hasSelection) {
+            selectedRemaining
+        } else {
+            (totalBytes - progressBytes).coerceAtLeast(0L)
+        },
+        searchText = if (includeFilePathsInSearch) {
+            buildString {
+                append(name).append(' ').append(infoHash)
+                files.forEach { append(' ').append(it.path) }
+            }
+        } else {
+            "$name $infoHash"
+        }
+    )
+}
+
+/**
+ * Semente O(1) da projeção (primeiro frame do detalhe, na main
+ * thread): só os agregados que o snapshot já traz, sem varrer
+ * arquivos nem montar searchText de caminhos. O escopo é o
+ * TOTAL — o rótulo "Baixado" correspondente é o de total até o
+ * derivado completo (fora da main) publicar o escopo
+ * selecionado. Nada é inventado: total/progresso são os reais
+ * do torrent inteiro.
+ */
+fun TorrentSnapshot.toUnifiedAggregate(firstSeenMs: Long): UnifiedItem =
+    buildUnified(
+        firstSeenMs = firstSeenMs,
+        total = totalBytes,
+        done = progressBytes,
+        remaining = (totalBytes - progressBytes).coerceAtLeast(0L),
+        searchText = "$name $infoHash"
+    )
+
+private fun TorrentSnapshot.buildUnified(
+    firstSeenMs: Long,
+    total: Long,
+    done: Long,
+    remaining: Long,
+    searchText: String
+): UnifiedItem {
+    val activeBps = if (status == "LIVE" || status == "INITIALIZING") {
+        downloadBps
     } else {
-        progressBytes
+        0L
     }
     return UnifiedItem(
         key = torrentItemKey(id),
@@ -366,23 +488,47 @@ fun TorrentSnapshot.toUnified(firstSeenMs: Long): UnifiedItem {
         status = status,
         totalBytes = total,
         doneBytes = done,
-        downloadBps = if (status == "LIVE" || status == "INITIALIZING") {
-            downloadBps
-        } else {
-            0L
-        },
+        downloadBps = activeBps,
         uploadBps = uploadBps,
-        etaSeconds = etaSeconds,
+        etaSeconds = torrentEtaSeconds(remaining, activeBps),
         createdAtMs = firstSeenMs,
         category = categoryOf(name),
-        searchText = buildString {
-            append(name).append(' ').append(infoHash)
-            files.forEach { append(' ').append(it.path) }
-        },
+        searchText = searchText,
         error = error
     )
 }
 
+/**
+ * Chave FORTE da estrutura de arquivos (SHA-256 de
+ * índice/tamanho/caminho com prefixos de comprimento): decide
+ * se a árvore precisa ser reconstruída entre polls. A chave
+ * Int antiga (fold de hashCode) colidia com caminhos crafted
+ * (ex.: "Aa"/"BB" têm o mesmo hashCode) e a árvore velha era
+ * exibida para arquivos novos. Roda fora da main thread.
+ */
+fun torrentFilesStructureKey(files: List<TorrentFileInfo>): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    fun putLong(value: Long) {
+        for (shift in 56 downTo 0 step 8) {
+            digest.update((value ushr shift).toByte())
+        }
+    }
+    putLong(files.size.toLong())
+    for (file in files) {
+        putLong(file.index.toLong())
+        putLong(file.sizeBytes)
+        val pathBytes = file.path.toByteArray(Charsets.UTF_8)
+        putLong(pathBytes.size.toLong())
+        digest.update(pathBytes)
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
 /** Total dos arquivos marcados na prévia/seleção. */
 fun selectionTotalBytes(files: List<TorrentFileInfo>, selected: Set<Int>): Long =
-    files.filter { it.index in selected }.sumOf { it.sizeBytes }
+    files.filter { it.index in selected }
+        .fold(0L) { acc, f -> saturatingAdd(acc, f.sizeBytes) }
+
+/** Projeção para a árvore pura (prévia e detalhe usam a mesma). */
+fun TorrentFileInfo.toTreeFile(): TorrentTreeFile =
+    TorrentTreeFile(index, path, sizeBytes, progressBytes)

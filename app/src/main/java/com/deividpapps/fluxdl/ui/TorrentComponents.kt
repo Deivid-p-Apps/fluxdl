@@ -3,12 +3,19 @@ package com.deividpapps.fluxdl.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,11 +26,18 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,9 +48,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -45,16 +61,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.core.TorrentFileInfo
 import com.deividpapps.fluxdl.core.TorrentPreview
 import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.AppSettings
+import com.deividpapps.fluxdl.data.IdentityVersion
+import com.deividpapps.fluxdl.data.TorrentCheckState
+import com.deividpapps.fluxdl.data.TorrentFileFilter
+import com.deividpapps.fluxdl.data.TorrentTreeResult
+import com.deividpapps.fluxdl.data.TorrentTreePublish
+import com.deividpapps.fluxdl.data.TorrentTreeStructure
+import com.deividpapps.fluxdl.data.buildTorrentTreeStructure
+import com.deividpapps.fluxdl.data.defaultExpandedFolders
+import com.deividpapps.fluxdl.data.engineSelection
+import com.deividpapps.fluxdl.data.torrentFilesStructureKey
+import com.deividpapps.fluxdl.data.torrentTreePublishDecision
+import com.deividpapps.fluxdl.data.torrentFileCanOpen
+import com.deividpapps.fluxdl.data.toTreeFile
+import com.deividpapps.fluxdl.data.toggleTorrentTreeRow
 import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.selectionTotalBytes
@@ -62,6 +99,8 @@ import com.deividpapps.fluxdl.data.torrentErrorText
 import com.deividpapps.fluxdl.service.TorrentRuntime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -207,6 +246,507 @@ fun TorrentSettingsCard(settings: AppSettings, vm: FluxViewModel) {
 }
 
 /**
+ * Barra de progresso do torrent com contraste provado (teste
+ * TorrentContrastTest, regra AGENTS.md >= 4,5:1): o trilho é
+ * borda sólida onSurfaceVariant sobre o cartão (8,1:1 escuro /
+ * 6,3:1 claro) com interior transparente (= cartão), e o
+ * preenchimento primary contrasta com esse interior (5,7:1 a
+ * 9,6:1 nos 4 accents/temas). Trilho preenchido com alpha
+ * (precedente antigo) dava 4,3:1/2,9:1 e primary x trilho
+ * ~1,5:1 — nenhum trilho sólido satisfaz os dois pares com
+ * primary pastel/escuro, por isso o trilho é contorno.
+ * O % em texto ao lado é o sinal não-cromático.
+ */
+@Composable
+fun TorrentProgressBar(
+    fraction: Float,
+    modifier: Modifier = Modifier
+) {
+    val clamped = fraction.coerceIn(0f, 1f)
+    Box(
+        modifier
+            .height(8.dp)
+            .border(
+                BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.onSurfaceVariant
+                ),
+                MaterialTheme.shapes.extraSmall
+            )
+            .semantics {
+                progressBarRangeInfo =
+                    ProgressBarRangeInfo(clamped, 0f..1f)
+            }
+    ) {
+        if (clamped > 0f) {
+            Box(
+                Modifier
+                    .fillMaxWidth(clamped)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
+    }
+}
+
+/**
+ * Cache da árvore entre polls. Estrutura/progresso só são
+ * tocados em Dispatchers.Default (sob synchronized); os
+ * campos de toggle são a fila serializada dos toques:
+ * seleção/expansão novas são calculadas fora da main (copiar
+ * o conjunto inteiro no toque travava com milhares de
+ * arquivos) e publicadas em ordem, cada uma sobre a
+ * anterior ainda não refletida na composição (pending).
+ */
+private class TorrentTreeHolder {
+    var lastFiles: List<TorrentFileInfo>? = null
+    // Chave forte (SHA-256): Int de hashCode colidia crafted.
+    var structureKey: String? = null
+    var structure: TorrentTreeStructure? = null
+    var defaultExpanded: Set<String> = emptySet()
+    var allIndices: Set<Int> = emptySet()
+    var progressByIndex: Map<Int, Long> = emptyMap()
+    var expandedInitialized: Boolean = false
+    val toggleMutex = Mutex()
+    var latestSelection: Set<Int> = emptySet()
+    var pendingSelection: Set<Int>? = null
+    var pendingExpanded: Set<String>? = null
+}
+
+/**
+ * Árvore de pastas/arquivos única da prévia e do detalhe:
+ * checkbox tri-state (pasta parcial), expandir/recolher, busca
+ * sem acento, filtro concluído/pendente, progresso por linha e
+ * teto de linhas declarado. Regra pura em `TorrentDetailPolicy`;
+ * aqui só exibição (LazyColumn, nada de O(n²) na composição).
+ * [treeKey] identifica o torrent/prévia para o estado de
+ * expansão não resetar a cada poll de progresso.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TorrentFileTree(
+    files: List<TorrentFileInfo>,
+    selection: Set<Int>,
+    onSelectionChange: (Set<Int>) -> Unit,
+    treeKey: Any,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    showProgress: Boolean = true,
+    maxHeight: androidx.compose.ui.unit.Dp = 340.dp,
+    onOpenFile: ((TorrentFileInfo) -> Unit)? = null,
+    // Seleção confirmada pelo motor (zero-byte só abre se o
+    // motor o tem selecionado; marcação local não aplicada não
+    // prova arquivo em disco). Null = usa [selection].
+    engineSelection: Set<Int>? = null
+) {
+    var query by remember(treeKey) { mutableStateOf("") }
+    // Debounce: digitar não reconstrói linhas a cada tecla.
+    // Chaves de efeito por identidade/versão (O(1)): lista,
+    // conjunto ou string longa como chave fariam o Compose
+    // comparar com equals O(n) na main a cada recomposição.
+    val queryVersion = remember(treeKey) { IdentityVersion() }
+    val queryEffectKey = queryVersion.versionFor(query)
+    var debouncedQuery by remember(treeKey) { mutableStateOf("") }
+    LaunchedEffect(queryEffectKey) {
+        val queryAtStart = query
+        kotlinx.coroutines.delay(250L)
+        debouncedQuery = queryAtStart
+    }
+    var filter by remember(treeKey) {
+        mutableStateOf(TorrentFileFilter.ALL)
+    }
+    var expanded by remember(treeKey) {
+        mutableStateOf<Set<String>>(
+            emptySet(), referentialEqualityPolicy()
+        )
+    }
+    var result by remember(treeKey) {
+        mutableStateOf<TorrentTreeResult?>(
+            null, referentialEqualityPolicy()
+        )
+    }
+    // Índices de "selecionar todos" memoizados fora da main:
+    // o toque é O(1), sem map/toSet por clique.
+    var allIndices by remember(treeKey) {
+        mutableStateOf<Set<Int>?>(
+            null, referentialEqualityPolicy()
+        )
+    }
+    // Derivados O(n) TODOS fora da main thread, num efeito só:
+    // chave de estrutura, estrutura, expansão padrão, mapa de
+    // progresso e linhas. A composição não faz fold/filter por
+    // recomposição nem por poll; cache por identidade da lista
+    // evita recalcular estrutura/progresso quando só seleção,
+    // expansão, busca ou filtro mudam. Resultado anterior fica
+    // na tela enquanto o novo calcula (sem piscar).
+    val holder = remember(treeKey) { TorrentTreeHolder() }
+    val scope = rememberCoroutineScope()
+    // Composição só registra referências (O(1)): pending que
+    // já virou a seleção atual sai da fila.
+    if (holder.pendingSelection === selection) {
+        holder.pendingSelection = null
+    }
+    holder.latestSelection = selection
+    if (holder.pendingExpanded === expanded) {
+        holder.pendingExpanded = null
+    }
+    // Toque (checkbox pasta/arquivo, selecionar todos/nenhum,
+    // expandir/recolher): cálculo fora da main, serializado
+    // pela fila — o toque em si não copia conjunto nenhum.
+    fun enqueueSelection(transform: (Set<Int>) -> Set<Int>) {
+        scope.launch {
+            val next = holder.toggleMutex.withLock {
+                val base = holder.pendingSelection
+                    ?: holder.latestSelection
+                val computed = withContext(Dispatchers.Default) {
+                    transform(base)
+                }
+                holder.pendingSelection = computed
+                computed
+            }
+            onSelectionChange(next)
+        }
+    }
+    fun enqueueExpanded(transform: (Set<String>) -> Set<String>) {
+        scope.launch {
+            val next = holder.toggleMutex.withLock {
+                val base = holder.pendingExpanded ?: expanded
+                val computed = withContext(Dispatchers.Default) {
+                    transform(base)
+                }
+                holder.pendingExpanded = computed
+                computed
+            }
+            expanded = next
+        }
+    }
+    val treeVersion = remember(treeKey) { IdentityVersion() }
+    val treeEffectKey = treeVersion.versionFor(
+        files, selection, expanded, debouncedQuery, filter
+    )
+    LaunchedEffect(treeEffectKey) {
+        val snapshot = files
+        val sel = selection
+        val exp = expanded
+        val q = debouncedQuery
+        val f = filter
+        val computed = withContext(Dispatchers.Default) {
+            // Efeito cancelado pode terminar o bloco: o lock
+            // serializa o cache entre gerações.
+            synchronized(holder) {
+            if (holder.lastFiles !== snapshot) {
+                val structureKey = torrentFilesStructureKey(snapshot)
+                if (structureKey != holder.structureKey ||
+                    holder.structure == null
+                ) {
+                    val treeFiles = snapshot.map { it.toTreeFile() }
+                    holder.structure = buildTorrentTreeStructure(treeFiles)
+                    holder.defaultExpanded =
+                        defaultExpandedFolders(treeFiles)
+                    holder.allIndices =
+                        snapshot.map { it.index }.toSet()
+                    holder.structureKey = structureKey
+                }
+                holder.progressByIndex =
+                    snapshot.associate { it.index to it.progressBytes }
+                holder.lastFiles = snapshot
+            }
+            val structure = holder.structure
+            val rows = structure?.rows(
+                holder.progressByIndex, sel, exp, q, f
+            )
+            Triple(
+                rows, holder.defaultExpanded,
+                (structure?.fileCount ?: 0) to holder.allIndices
+            )
+            }
+        }
+        // Resultado calculado é SEMPRE publicado (regressão do
+        // spinner eterno no torrent só-raiz, cuja expansão
+        // padrão é vazia e não religa o efeito). A expansão
+        // padrão entra junto quando é a primeira abertura.
+        if (computed.first != null) result = computed.first
+        allIndices = computed.third.second
+        val decision = torrentTreePublishDecision(
+            expandedInitialized = holder.expandedInitialized,
+            fileCount = computed.third.first,
+            expanded = expanded,
+            defaultExpanded = computed.second
+        )
+        if (computed.third.first > 0) {
+            holder.expandedInitialized = true
+        }
+        if (decision == TorrentTreePublish.PUBLISH_AND_EXPAND) {
+            expanded = computed.second
+        }
+    }
+    val filtering = debouncedQuery.isNotBlank() ||
+        filter != TorrentFileFilter.ALL
+
+    Column(modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            enabled = enabled,
+            leadingIcon = {
+                Icon(Icons.Filled.Search, contentDescription = null)
+            },
+            placeholder = {
+                Text(stringResource(R.string.torrent_files_search_hint))
+            },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        // FlowRow: 320dp/fonte grande quebram linha sem estourar.
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = filter == TorrentFileFilter.ALL,
+                onClick = { filter = TorrentFileFilter.ALL },
+                enabled = enabled,
+                label = { Text(stringResource(R.string.torrent_filter_all)) },
+                modifier = Modifier.heightIn(min = 48.dp)
+            )
+            FilterChip(
+                selected = filter == TorrentFileFilter.DONE,
+                onClick = { filter = TorrentFileFilter.DONE },
+                enabled = enabled,
+                label = { Text(stringResource(R.string.torrent_filter_done)) },
+                modifier = Modifier.heightIn(min = 48.dp)
+            )
+            FilterChip(
+                selected = filter == TorrentFileFilter.PENDING,
+                onClick = { filter = TorrentFileFilter.PENDING },
+                enabled = enabled,
+                label = {
+                    Text(stringResource(R.string.torrent_filter_pending))
+                },
+                modifier = Modifier.heightIn(min = 48.dp)
+            )
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(
+                onClick = {
+                    // Memoizado fora da main (ver allIndices);
+                    // entra na mesma fila dos toggles para um
+                    // toque anterior não sobrescrever depois.
+                    allIndices?.let { all ->
+                        enqueueSelection { all }
+                    }
+                },
+                enabled = enabled && allIndices != null,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) { Text(stringResource(R.string.torrent_select_all)) }
+            TextButton(
+                onClick = { enqueueSelection { emptySet() } },
+                enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) { Text(stringResource(R.string.torrent_select_none)) }
+        }
+        val currentResult = result
+        if (currentResult == null) {
+            Row(
+                Modifier.padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    stringResource(R.string.torrent_files_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else if (currentResult.matchedFiles == 0) {
+            Text(
+                stringResource(R.string.torrent_files_no_match),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 8.dp)
+            )
+        } else {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
+                items(currentResult.rows, key = { it.key }) { row ->
+                    val indent = (row.depth.coerceAtMost(6) * 16).dp
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(start = indent)
+                            .heightIn(min = 48.dp)
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val checkDesc = stringResource(
+                            if (row.isFolder) {
+                                R.string.torrent_select_folder
+                            } else {
+                                R.string.torrent_select_file
+                            },
+                            row.name
+                        )
+                        TriStateCheckbox(
+                            state = when (row.checkState) {
+                                TorrentCheckState.ON -> ToggleableState.On
+                                TorrentCheckState.OFF -> ToggleableState.Off
+                                TorrentCheckState.PARTIAL ->
+                                    ToggleableState.Indeterminate
+                            },
+                            onClick = if (enabled) {
+                                {
+                                    // Fora da main e serializado:
+                                    // copiar a seleção inteira no
+                                    // toque travava pasta grande.
+                                    enqueueSelection { base ->
+                                        toggleTorrentTreeRow(base, row)
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier.size(48.dp)
+                                .semantics { contentDescription = checkDesc }
+                        )
+                        Icon(
+                            if (row.isFolder) {
+                                Icons.Filled.Folder
+                            } else {
+                                Icons.Filled.Description
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                row.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (row.isFolder) {
+                                    pluralStringResource(
+                                        R.plurals.torrent_folder_meta,
+                                        row.fileCount,
+                                        row.fileCount,
+                                        formatBytes(row.sizeBytes)
+                                    )
+                                } else if (showProgress) {
+                                    stringResource(
+                                        R.string.torrent_file_meta,
+                                        formatBytes(row.progressBytes),
+                                        formatBytes(row.sizeBytes),
+                                        row.percent.toInt()
+                                    )
+                                } else {
+                                    formatBytes(row.sizeBytes)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme
+                                    .colorScheme.onSurfaceVariant
+                            )
+                            if (showProgress && row.sizeBytes > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                TorrentProgressBar(
+                                    fraction = row.percent / 100f,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                        if (row.isFolder) {
+                            val expandDesc = stringResource(
+                                if (row.expanded) {
+                                    R.string.torrent_collapse_folder
+                                } else {
+                                    R.string.torrent_expand_folder
+                                },
+                                row.name
+                            )
+                            IconButton(
+                                enabled = !filtering,
+                                onClick = {
+                                    enqueueExpanded { base ->
+                                        if (row.path in base) {
+                                            base - row.path
+                                        } else {
+                                            base + row.path
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(48.dp)
+                                    .semantics {
+                                        contentDescription = expandDesc
+                                    }
+                            ) {
+                                Icon(
+                                    if (row.expanded) {
+                                        Icons.Filled.ExpandLess
+                                    } else {
+                                        Icons.Filled.ExpandMore
+                                    },
+                                    contentDescription = null
+                                )
+                            }
+                        } else {
+                            // Abrir nasce da LINHA atual (progresso
+                            // do poll mais recente), nunca de mapa
+                            // congelado na construção da estrutura:
+                            // arquivo que conclui com o detalhe
+                            // aberto ganha o botão sem sair da tela.
+                            val fileIndex = row.fileIndex
+                            if (fileIndex != null && onOpenFile != null &&
+                                torrentFileCanOpen(
+                                    row.sizeBytes, row.progressBytes,
+                                    selected = fileIndex in
+                                        (engineSelection ?: selection)
+                                )
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        onOpenFile(
+                                            TorrentFileInfo(
+                                                index = fileIndex,
+                                                path = row.path,
+                                                sizeBytes = row.sizeBytes,
+                                                progressBytes =
+                                                    row.progressBytes,
+                                                selected = fileIndex in
+                                                    (engineSelection
+                                                        ?: selection)
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text(
+                                        stringResource(
+                                            R.string.torrent_open_file_action
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (currentResult.totalRows > currentResult.rows.size) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stringResource(
+                        R.string.torrent_tree_capped,
+                        currentResult.rows.size, currentResult.totalRows
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+/**
  * Prévia de arquivos do fluxo único de adicionar: [source] é o
  * magnet/infohash do campo único e [bytes] o .torrent aberto.
  * Metadados só são buscados no toque explícito em Ver arquivos
@@ -232,10 +772,14 @@ fun TorrentPreviewSection(
     // Prévia/seleção/erro pertencem à fonte atual: trocar o magnet
     // no campo descarta a prévia velha em vez de baixar outro item.
     var preview by remember(source, bytes) {
-        mutableStateOf<TorrentPreview?>(null)
+        mutableStateOf<TorrentPreview?>(
+            null, referentialEqualityPolicy()
+        )
     }
     var selected by remember(source, bytes) {
-        mutableStateOf<Set<Int>>(emptySet())
+        mutableStateOf<Set<Int>>(
+            emptySet(), referentialEqualityPolicy()
+        )
     }
     var resolvedBytes by remember(source, bytes) { mutableStateOf(bytes) }
     // Busy FORA do remember(source, bytes): trocar a fonte no meio de
@@ -264,22 +808,33 @@ fun TorrentPreviewSection(
 
     fun startAdd(result: TorrentPreview, startPaused: Boolean) {
         if (busy) return
-        val needed = selectionTotalBytes(result.files, selected)
-        val available = runCatching {
-            android.os.StatFs(TorrentRuntime.outputDir(context).absolutePath)
-                .availableBytes
-        }.getOrDefault(Long.MAX_VALUE)
-        if (needed > available) {
-            onError(noSpaceMsg)
-            return
-        }
+        // Busy liga ANTES do trabalho O(n): total da seleção,
+        // ordenação e StatFs rodam fora da main thread; o toque
+        // não trava nem aceita segundo toque no meio.
         setBusy(true)
         val gen = ++generation
         val srcAtStart = source.trim()
         val dataAtStart = resolvedBytes
-        val selectionAtStart = selected.sorted()
+        val selectedAtStart = selected
         scope.launch {
             try {
+                val (needed, selectionAtStart) =
+                    withContext(Dispatchers.Default) {
+                        selectionTotalBytes(
+                            result.files, selectedAtStart
+                        ) to selectedAtStart.sorted()
+                    }
+                val available = withContext(Dispatchers.IO) {
+                    runCatching {
+                        android.os.StatFs(
+                            TorrentRuntime.outputDir(context).absolutePath
+                        ).availableBytes
+                    }.getOrDefault(Long.MAX_VALUE)
+                }
+                if (needed > available) {
+                    if (gen == generation) onError(noSpaceMsg)
+                    return@launch
+                }
                 TorrentRuntime.add(
                     context, srcAtStart, dataAtStart,
                     selectionAtStart, startPaused = startPaused
@@ -344,14 +899,18 @@ fun TorrentPreviewSection(
                 // Geração/fonte trocou durante a busca: resultado
                 // velho fora (campo fica desabilitado em busy, isto
                 // é a segunda trava).
+                // Seleção inicial derivada fora da main (O(n)).
+                val initialSelection = withContext(Dispatchers.Default) {
+                    result.files.filter { it.selected }
+                        .map { it.index }.toSet()
+                        .ifEmpty { result.files.map { it.index }.toSet() }
+                }
                 if (gen == generation &&
                     currentSource.trim() == srcAtStart
                 ) {
                     onClearError()
                     preview = result
-                    selected = result.files.filter { it.selected }
-                        .map { it.index }.toSet()
-                        .ifEmpty { result.files.map { it.index }.toSet() }
+                    selected = initialSelection
                     if (result.torrentBytes.isNotEmpty()) {
                         resolvedBytes = result.torrentBytes
                     }
@@ -423,6 +982,26 @@ fun TorrentPreviewSection(
             }
         }
         preview?.let { result ->
+            // Total da seleção calculado FORA da main thread
+            // (remember executava o fold O(n) na composição a
+            // cada mudança de seleção). Null = calculando;
+            // o anterior fica até o novo publicar.
+            var selectedTotal by remember(result.infoHash) {
+                mutableStateOf<Long?>(null)
+            }
+            val totalVersion = remember(result.infoHash) {
+                IdentityVersion()
+            }
+            val totalEffectKey = totalVersion.versionFor(
+                result.files, selected
+            )
+            LaunchedEffect(totalEffectKey) {
+                val filesAtStart = result.files
+                val selectedAtStart = selected
+                selectedTotal = withContext(Dispatchers.Default) {
+                    selectionTotalBytes(filesAtStart, selectedAtStart)
+                }
+            }
             Spacer(Modifier.height(16.dp))
             Text(
                 result.name,
@@ -435,60 +1014,21 @@ fun TorrentPreviewSection(
                 stringResource(R.string.torrent_select_files) + " • " +
                     stringResource(
                         R.string.torrent_selected_total,
-                        formatBytes(selectionTotalBytes(result.files, selected)),
+                        selectedTotal?.let { formatBytes(it) } ?: "—",
                         formatBytes(result.totalBytes)
                     ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row {
-                TextButton(
-                    onClick = { selected = result.files.map { it.index }.toSet() },
-                    enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) { Text(stringResource(R.string.torrent_select_all)) }
-                TextButton(
-                    onClick = { selected = emptySet() },
-                    enabled = !busy,
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) { Text(stringResource(R.string.torrent_select_none)) }
-            }
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
-                items(result.files, key = { it.index }) { file ->
-                    Row(
-                        Modifier.fillMaxWidth().toggleable(
-                            value = file.index in selected,
-                            enabled = !busy,
-                            role = Role.Checkbox
-                        ) { checked ->
-                            selected = if (checked) {
-                                selected + file.index
-                            } else {
-                                selected - file.index
-                            }
-                        }.heightIn(min = 48.dp).padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = file.index in selected,
-                            onCheckedChange = null
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                file.path,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                formatBytes(file.sizeBytes),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
+            TorrentFileTree(
+                files = result.files,
+                selection = selected,
+                onSelectionChange = { selected = it },
+                treeKey = result.infoHash,
+                enabled = !busy,
+                showProgress = false,
+                maxHeight = 300.dp
+            )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton(
@@ -519,9 +1059,12 @@ fun TorrentPreviewSection(
 }
 
 /**
- * Arquivos do torrent no detalhe único: seleção com aplicar e
- * abrir arquivo concluído. Seleção local não reseta a cada poll:
- * null = segue o motor; toque fixa a escolha.
+ * Arquivos do torrent no detalhe único: mesma árvore da prévia,
+ * seleção local com aplicar via `only_files` (sem pausar — ver
+ * motor Rust) e abrir arquivo concluído. Seleção local não
+ * reseta a cada poll: null = segue o motor; toque fixa a escolha
+ * e ela só limpa quando o motor confirma a mesma seleção (falha
+ * mantém a escolha para tentar de novo, com o erro no banner).
  */
 @Composable
 fun TorrentFilesSection(
@@ -530,11 +1073,50 @@ fun TorrentFilesSection(
     onFeedback: (String) -> Unit
 ) {
     val context = LocalContext.current
-    var selectionOverride by remember(torrent.id) {
-        mutableStateOf<Set<Int>?>(null)
+    // Chave id + infoHash: id reciclado para outro torrent nunca
+    // herda seleção/expansão do anterior.
+    val torrentKey = "${torrent.id}:${torrent.infoHash.lowercase()}"
+    var selectionOverride by remember(torrentKey) {
+        mutableStateOf<Set<Int>?>(
+            null, referentialEqualityPolicy()
+        )
     }
-    val selection = selectionOverride
-        ?: torrent.files.filter { it.selected }.map { it.index }.toSet()
+    // Seleção do motor derivada fora da main thread a cada poll.
+    // Semente é null (carregando): semear com engineSelection()
+    // varria todos os arquivos na main no primeiro frame.
+    var engineSelection by remember(torrentKey) {
+        mutableStateOf<Set<Int>?>(
+            null, referentialEqualityPolicy()
+        )
+    }
+    val filesVersion = remember(torrentKey) { IdentityVersion() }
+    val filesEffectKey = filesVersion.versionFor(torrent.files)
+    LaunchedEffect(filesEffectKey) {
+        val snapshot = torrent
+        engineSelection = withContext(Dispatchers.Default) {
+            snapshot.engineSelection()
+        }
+    }
+    // Motor confirmou a mesma seleção: a local limpa (como o
+    // comentário promete) e a tela volta a seguir o motor — um
+    // update externo posterior não fica mascarado pelo override.
+    // Igualdade de conjuntos é O(n): fora da main, junto do
+    // cálculo de "pendente" (composição não compara sets).
+    var pending by remember(torrentKey) { mutableStateOf(false) }
+    val pendingVersion = remember(torrentKey) { IdentityVersion() }
+    val pendingEffectKey = pendingVersion.versionFor(
+        selectionOverride, engineSelection
+    )
+    LaunchedEffect(pendingEffectKey) {
+        val overrideAtStart = selectionOverride
+        val engineAtStart = engineSelection
+        val confirmed = withContext(Dispatchers.Default) {
+            overrideAtStart != null &&
+                overrideAtStart == engineAtStart
+        }
+        pending = overrideAtStart != null && !confirmed
+        if (confirmed) selectionOverride = null
+    }
     val selectionMsg = stringResource(R.string.torrent_selection_applied)
 
     if (torrent.files.isEmpty()) {
@@ -545,74 +1127,61 @@ fun TorrentFilesSection(
         )
         return
     }
-    Row {
-        TextButton(
-            onClick = {
-                selectionOverride = torrent.files.map { it.index }.toSet()
-            },
-            modifier = Modifier.heightIn(min = 48.dp)
-        ) { Text(stringResource(R.string.torrent_select_all)) }
-        TextButton(
-            onClick = { selectionOverride = emptySet() },
-            modifier = Modifier.heightIn(min = 48.dp)
-        ) { Text(stringResource(R.string.torrent_select_none)) }
-    }
-    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-        items(torrent.files, key = { it.index }) { file ->
-            Row(
-                Modifier.fillMaxWidth().toggleable(
-                    value = file.index in selection,
-                    role = Role.Checkbox
-                ) { checked ->
-                    selectionOverride = if (checked) {
-                        selection + file.index
-                    } else {
-                        selection - file.index
-                    }
-                }.heightIn(min = 48.dp).padding(vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = file.index in selection,
-                    onCheckedChange = null
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        file.path,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        formatBytes(file.progressBytes) + " / " +
-                            formatBytes(file.sizeBytes),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (file.sizeBytes > 0 && file.progressBytes >= file.sizeBytes) {
-                    TextButton(
-                        onClick = {
-                            openTorrentFile(
-                                context, torrent.outputFolder, file.path,
-                                onFeedback
-                            )
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text(stringResource(R.string.torrent_open_file_action))
-                    }
-                }
-            }
+    val engineSel = engineSelection
+    if (engineSel == null && selectionOverride == null) {
+        Row(
+            Modifier.padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CircularProgressIndicator(Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                stringResource(R.string.torrent_files_loading),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
+        return
+    }
+    val selection = selectionOverride ?: engineSel.orEmpty()
+    TorrentFileTree(
+        files = torrent.files,
+        selection = selection,
+        onSelectionChange = { selectionOverride = it },
+        treeKey = torrentKey,
+        maxHeight = 380.dp,
+        engineSelection = engineSel,
+        onOpenFile = { file ->
+            openTorrentFile(context, torrent.outputFolder, file.path, onFeedback)
+        }
+    )
+    Spacer(Modifier.height(8.dp))
+    Text(
+        stringResource(R.string.torrent_apply_note),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    if (selection.isEmpty()) {
+        Spacer(Modifier.height(4.dp))
+        Text(
+            stringResource(R.string.torrent_select_at_least_one),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+    } else if (pending) {
+        Spacer(Modifier.height(4.dp))
+        Text(
+            stringResource(R.string.torrent_selection_pending),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
     Spacer(Modifier.height(8.dp))
     Button(
         onClick = {
-            vm.updateTorrentFiles(torrent.id, selection.sorted(), selectionMsg)
-            selectionOverride = null
+            vm.updateTorrentFiles(torrent.id, selection, selectionMsg)
         },
-        enabled = selection.isNotEmpty(),
+        enabled = selection.isNotEmpty() && pending,
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
     ) {
         Text(stringResource(R.string.torrent_apply_selection))

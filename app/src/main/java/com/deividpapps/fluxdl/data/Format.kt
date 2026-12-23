@@ -308,7 +308,7 @@ fun outputUriUnderTree(outputUri: String?, treeUri: String?): Boolean {
     return true
 }
 
-private val LOG_LINE_REGEX = Regex("""^\[(\d+)]\s?(.*)$""")
+private val LOG_LINE_REGEX by lazy { Regex("""^\[([0-9]+)\][ \t]?(.*)$""") }
 
 /** Log do motor com hora legível em vez de epoch cru `[1734...]`. */
 fun formatLogText(logText: String): String =

@@ -4,6 +4,15 @@ import java.net.URI
 import java.util.Locale
 import kotlin.math.ceil
 
+// Preguiçoso (nunca no <clinit>): regex inválido no ICU do
+// Android já derrubou o app via ExceptionInInitializerError.
+private val ISO8601_DURATION_REGEX by lazy {
+    Regex(
+        """^P(?:([0-9]+(?:\.[0-9]+)?)D)?(?:T(?:([0-9]+(?:\.[0-9]+)?)H)?""" +
+            """(?:([0-9]+(?:\.[0-9]+)?)M)?(?:([0-9]+(?:\.[0-9]+)?)S)?)?$"""
+    )
+}
+
 /**
  * Parser DASH (.mpd) puro (JVM, sem android.*): manifesto estático
  * (VOD), AdaptationSet de vídeo/áudio, Representation com qualidade,
@@ -321,9 +330,6 @@ fun dashQualityLabel(quality: DashQuality): String {
     }
     return parts.joinToString(" • ").ifBlank { "Qualidade única" }
 }
-
-/** Id de download DASH na lista unificada (roteia ações no ViewModel). */
-fun isDashDownloadId(id: String): Boolean = id.startsWith("dash-")
 
 // ---------------------------------------------------------------------
 // XML mínimo e estrito (sem DOCTYPE/entidade externa, com tetos)
@@ -1782,10 +1788,7 @@ private fun buildFromList(
  */
 internal fun parseIso8601Duration(raw: String): Double? {
     val text = raw.trim()
-    val match = Regex(
-        """^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?""" +
-            """(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$"""
-    ).matchEntire(text) ?: return null
+    val match = ISO8601_DURATION_REGEX.matchEntire(text) ?: return null
     val days = match.groupValues[1].toDoubleOrNull() ?: 0.0
     val hours = match.groupValues[2].toDoubleOrNull() ?: 0.0
     val minutes = match.groupValues[3].toDoubleOrNull() ?: 0.0

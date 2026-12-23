@@ -15,37 +15,46 @@ enum class UserAction {
     ADD, PROBE, OPEN_FILE, FILTER, SETTINGS, BACKUP
 }
 
-// Regex compiladas uma vez (arquivo), não a cada erro exibido.
-private val WAIT_REGEX = Regex("""aguardando (\d+)s para tentar de novo""")
-private val HTTP_CODE_REGEX = Regex("""\bhttp[/ ]?(\d{3})\b""")
+// Fronteira de palavra é lookaround ASCII explícito
+// (?<![A-Za-z0-9_]) / (?![A-Za-z0-9_]): a fronteira do ICU é
+// Unicode e a da JVM é ASCII — a mesma palavra acentuada casava
+// diferente nos dois motores. Lookbehind fixo de 1 classe é
+// suportado igual nos dois (trava em RegexIcuAuditTest).
+// Regex preguiçosas: compilam uma vez no primeiro uso e nunca
+// envenenam o <clinit> (regex inválido no ICU do Android já
+// derrubou pause/detalhe de download comum — QA 23/12).
+private val WAIT_REGEX by lazy { Regex("""aguardando ([0-9]+)s para tentar de novo""") }
+private val HTTP_CODE_REGEX by lazy { Regex("""(?<![A-Za-z0-9_])http[/ ]?([0-9]{3})(?![A-Za-z0-9_])""") }
 // Só erro HTTP de verdade (4xx/5xx): "código 123" de outro contexto
 // não é resposta de servidor e não pode virar "servidor respondeu (123)".
-private val STATUS_CODE_REGEX =
-    Regex("""\b(?:status|código|codigo)[: ]+([45]\d{2})\b""")
-private val DOTTED_NAME_REGEX = Regex("""\b[a-z]+(\.[a-z]+){2,}\b""")
-private val SNAKE_CASE_REGEX = Regex("""^[A-Za-z]+(_[A-Za-z]+)+""")
-private val LONG_ALNUM_REGEX = Regex("""[A-Za-z0-9]{16,}""")
-private val WORD_REGEX = Regex("""[a-zà-ÿ]+""")
-private val LONG_DIGITS_REGEX = Regex("""\d{4,}""")
-private val IPV4_REGEX = Regex("""\b\d{1,3}(\.\d{1,3}){3}\b""")
+private val STATUS_CODE_REGEX by lazy {
+    Regex("""(?<![A-Za-z0-9_])(?:status|código|codigo)[: ]+([45][0-9]{2})(?![A-Za-z0-9_])""")
+}
+private val DOTTED_NAME_REGEX by lazy { Regex("""(?<![A-Za-z0-9_])[a-z]+(\.[a-z]+){2,}(?![A-Za-z0-9_])""") }
+private val SNAKE_CASE_REGEX by lazy { Regex("""^[A-Za-z]+(_[A-Za-z]+)+""") }
+private val LONG_ALNUM_REGEX by lazy { Regex("""[A-Za-z0-9]{16,}""") }
+private val WORD_REGEX by lazy { Regex("""[a-zà-ÿ]+""") }
+private val LONG_DIGITS_REGEX by lazy { Regex("""[0-9]{4,}""") }
+private val IPV4_REGEX by lazy { Regex("""(?<![A-Za-z0-9_])[0-9]{1,3}(\.[0-9]{1,3}){3}(?![A-Za-z0-9_])""") }
 // Host (exemplo.com, sub.exemplo.com.br) e arquivo (relatorio.pdf):
 // palavra.palavra sem espaço nunca é frase humana.
-private val HOST_OR_FILE_REGEX =
-    Regex("""\b[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+\b""")
-private val SENSITIVE_WORD_REGEX = Regex(
-    """\b(senhas?|password|pin|código|codigo|verificação|verificacao|""" +
+private val HOST_OR_FILE_REGEX by lazy {
+    Regex("""(?<![A-Za-z0-9_])[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+(?![A-Za-z0-9_])""")
+}
+private val SENSITIVE_WORD_REGEX by lazy { Regex(
+    """(?<![A-Za-z0-9_])(senhas?|password|pin|código|codigo|verificação|verificacao|""" +
         """cpf|telefone|e-mail|email|segredos?|chaves?|""" +
         """cartão|cartao|cartões|cartoes|cookies?|""" +
         """autorização|autorizacao|authorization|sessão|sessao|sessões|sessoes|""" +
-        """login|bearer)\b"""
-)
+        """login|bearer)(?![A-Za-z0-9_])"""
+) }
 // Dado pessoal nomeado pelo dono: "nome/endereço/conta do usuário é…".
 // "endereço" sozinho NÃO barra (mensagem própria: "endereço não
 // permitido", "Confira o endereço") — só a frase com dono.
-private val SENSITIVE_OWNER_REGEX = Regex(
-    """\b(nome|endereço|endereco|conta)\s+(do|da|de)\s+""" +
-        """(usuário|usuario|usuária|usuaria|cliente|titular)\b"""
-)
+private val SENSITIVE_OWNER_REGEX by lazy { Regex(
+    """(?<![A-Za-z0-9_])(nome|endereço|endereco|conta)[ \t\n\f\r]+(do|da|de)[ \t\n\f\r]+""" +
+        """(usuário|usuario|usuária|usuaria|cliente|titular)(?![A-Za-z0-9_])"""
+) }
 // Mensagens próprias do store de filtros que contêm palavra/forma que o
 // sanitize barraria em texto desconhecido ("usuário/senha", EasyList/hosts)
 // ou números dinâmicos de 4+ dígitos (contagens). Só passam por template
@@ -55,30 +64,30 @@ private val OWN_STORE_EXACT = setOf(
     "Nenhuma regra suportada encontrada. Confira se o link " +
         "é de uma lista de filtros (EasyList/hosts)."
 )
-private val OWN_STORE_TEMPLATES = listOf(
+private val OWN_STORE_TEMPLATES by lazy { listOf(
     Regex(
         """^A lista nova tem muito menos regras que a salva """ +
-            """\(\d+ contra \d+\); a salva foi mantida\. """ +
+            """\([0-9]+ contra [0-9]+\); a salva foi mantida\. """ +
             """Se a redução for intencional, remova a lista e """ +
             """instale de novo\.$"""
     ),
     Regex(
         """^O conteúdo baixado quase não tem regras suportadas """ +
-            """\(\d+ em \d+ linhas\); não parece uma lista de """ +
+            """\([0-9]+ em [0-9]+ linhas\); não parece uma lista de """ +
             """filtros de bloqueio\.$"""
     ),
     Regex(
-        """^Download incompleto da lista \(\d+ de \d+ bytes\); """ +
+        """^Download incompleto da lista \([0-9]+ de [0-9]+ bytes\); """ +
             """a lista salva foi mantida\.$"""
     )
-)
+ ) }
 
 // Mensagens próprias do HLS (parser/motor): contagem de segmentos de
 // 4+ dígitos e "Mb/s" cairiam nas barreiras genéricas. Só passam por
 // template ancorado exato; qualquer dado a mais cai no fallback.
-private val OWN_HLS_TEMPLATES = listOf(
+private val OWN_HLS_TEMPLATES by lazy { listOf(
     Regex(
-        """^Vídeo HLS em partes: segmento \d+ de \d+""" +
+        """^Vídeo HLS em partes: segmento [0-9]+ de [0-9]+""" +
             """( • [A-Za-zÀ-ÿ0-9×.,+ /-]{1,40}){1,4}$"""
     ),
     Regex(
@@ -87,20 +96,20 @@ private val OWN_HLS_TEMPLATES = listOf(
             """ou outra qualidade\.$"""
     ),
     Regex(
-        """^O servidor recusou um pedaço do vídeo \(\d{3}\)\. O link """ +
+        """^O servidor recusou um pedaço do vídeo \([0-9]{3}\)\. O link """ +
             """pode ter expirado ou exigir login; exclua este item e """ +
             """baixe de novo pela página\.$"""
     ),
     Regex(
-        """^Um pedaço do vídeo não existe mais no servidor \(\d{3}\)\. """ +
+        """^Um pedaço do vídeo não existe mais no servidor \([0-9]{3}\)\. """ +
             """Exclua este item e baixe de novo pela página\.$"""
     ),
     Regex(
-        """^O servidor falhou ao entregar um pedaço do vídeo \(\d{3}\)\. """ +
+        """^O servidor falhou ao entregar um pedaço do vídeo \([0-9]{3}\)\. """ +
             """Toque em tentar de novo em instantes\.$"""
     ),
     Regex(
-        """^O servidor respondeu com erro \(\d{3}\) num pedaço do """ +
+        """^O servidor respondeu com erro \([0-9]{3}\) num pedaço do """ +
             """vídeo\. Toque em tentar de novo\.$"""
     ),
     Regex(
@@ -108,7 +117,7 @@ private val OWN_HLS_TEMPLATES = listOf(
             """vídeo HLS ainda não baixa pelo proxy, para não vazar """ +
             """fora dele\. Desligue o proxy e retome\.$"""
     )
-)
+ ) }
 
 // Mensagens próprias do HLS com "chave" (palavra sensível genérica)
 // ou longas: só passam exatas, qualquer dado a mais cai no fallback.

@@ -5,6 +5,9 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
+// Classe explícita: \s é Unicode no ICU e ASCII na JVM.
+private val WHITESPACE_REGEX by lazy { Regex("[ \\t\\n\\f\\r\u00A0]+") }
+
 /**
  * Filtros do bloqueador de anúncios: parser puro (JVM, sem android.*) de um
  * subconjunto honesto do formato EasyList/Adblock e snapshot imutável de
@@ -527,7 +530,7 @@ private fun parseFilterLine(rawLine: String): ParsedRule {
     if (!exception) {
         // Formato hosts: 0.0.0.0 dominio [dominio...] [# comentário]
         val tokens = rest.substringBefore('#').trim()
-            .split(Regex("\\s+")).filter { it.isNotEmpty() }
+            .split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         if (tokens.size >= 2 &&
             (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1" ||
                 tokens[0] == "::1" || tokens[0] == "::")
@@ -559,7 +562,7 @@ private fun extraHostsDomains(rawLine: String): List<String> {
         return emptyList()
     }
     val tokens = line.substringBefore('#').trim()
-        .split(Regex("\\s+")).filter { it.isNotEmpty() }
+        .split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
     if (tokens.size < 3) return emptyList()
     if (tokens[0] !in setOf("0.0.0.0", "127.0.0.1", "::1", "::")) {
         return emptyList()

@@ -3,6 +3,13 @@ package com.deividpapps.fluxdl.data
 import java.net.URLDecoder
 import java.util.Locale
 
+// Preguiçosos (nunca no <clinit>): ver ErrorText.
+private val PHONE_REGEX by lazy { Regex("\\+?[0-9]{5,15}") }
+private val PACKAGE_ID_REGEX by lazy {
+    Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
+}
+private val SCHEME_NAME_REGEX by lazy { Regex("[a-z][a-z0-9+.-]*") }
+
 /**
  * Destino resumido e avisos de uma confirmação do navegador (puro/JVM).
  *
@@ -208,10 +215,10 @@ private fun externalDestinationText(url: String, scheme: String): String {
             ""
         }
         when {
-            key == "phone" && value.matches(Regex("\\+?[0-9]{5,15}")) ->
+            key == "phone" && value.matches(PHONE_REGEX) ->
                 value
             key == "id" && value.matches(
-                Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
+                PACKAGE_ID_REGEX
             ) -> value
             else -> null
         }
@@ -266,10 +273,10 @@ fun parseBrowserIntentUrl(url: String): BrowserIntentTarget? {
         }
         when (key) {
             "package" -> packageName = value.takeIf {
-                it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))
+                it.matches(PACKAGE_ID_REGEX)
             }
             "scheme" -> innerScheme = value.lowercase(Locale.ROOT)
-                .takeIf { it.matches(Regex("[a-z][a-z0-9+.-]*")) }
+                .takeIf { it.matches(SCHEME_NAME_REGEX) }
             "action" -> action = value.take(80)
             "component" -> component = true
             "S.browser_fallback_url" -> fallback =

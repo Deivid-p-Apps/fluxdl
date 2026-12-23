@@ -5,6 +5,9 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 
+// Classe explícita: \s é Unicode no ICU e ASCII na JVM.
+private val WHITESPACE_REGEX by lazy { Regex("[ \\t\\n\\f\\r\u00A0]+") }
+
 /**
  * Favoritos/atalhos do navegador (lógica pura, testável em JVM).
  *
@@ -431,7 +434,7 @@ private fun stripLooseUserinfo(text: String): String {
             if ('.' in chosenHost) {
                 if (". " in rest) break
                 val wordsAfterHost = rest.trim()
-                    .split(Regex("\\s+"))
+                    .split(WHITESPACE_REGEX)
                     .count { it.isNotEmpty() }
                 if (wordsAfterHost > 2) break
             }
@@ -464,7 +467,7 @@ fun sanitizeFavoriteName(name: String, url: String): String {
     val collapsed = stripLooseUserinfo(
         sanitizeBrowserTitle(name.take(512))
     )
-        .replace(Regex("\\s+"), " ")
+        .replace(WHITESPACE_REGEX, " ")
         .trim()
         .take(BROWSER_FAVORITE_NAME_MAX)
         .trim()

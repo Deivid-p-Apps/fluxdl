@@ -916,10 +916,12 @@ class FluxViewModel(
 
     fun updateTorrentFiles(
         id: Long,
-        onlyFiles: List<Int>,
+        onlyFiles: Set<Int>,
         appliedMessage: String
     ) = torrentIo(UserAction.ADD, appliedMessage) { ctx ->
-        TorrentRuntime.updateOnlyFiles(ctx, id, onlyFiles)
+        // Ordenação fora da main (torrentIo roda em IO): o
+        // toque em Aplicar não ordena milhares de índices.
+        TorrentRuntime.updateOnlyFiles(ctx, id, onlyFiles.sorted())
     }
 
     fun pauseSelected(nothingMessage: String, pausedVerb: String) {

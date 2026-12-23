@@ -4,6 +4,17 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 
+private val URL_IN_TITLE_REGEX by lazy {
+    // Negação explícita: \S é Unicode no ICU e ASCII na JVM.
+    // Caixa por classe ASCII explícita, sem IGNORE_CASE: no ICU
+    // ele dobra Unicode (ſ casa com s) e na JVM é ASCII — o
+    // mesmo padrão casaria textos diferentes nos dois motores.
+    Regex(
+        "[Hh][Tt][Tt][Pp][Ss]?://[^ \\t\\n\\f\\r\u00A0\u1680" +
+            "\u2000-\u200A\u202F\u205F\u3000]+"
+    )
+}
+
 /**
  * Lógica pura do navegador interno (testável em JVM, sem android.*).
  *
@@ -86,8 +97,12 @@ val BROWSER_DOWNLOADABLE_EXTENSIONS: Set<String> = setOf(
     "txt", "csv", "md", "epub", "dmg", "iso", "img", "bin", "exe"
 )
 
-private val SCHEME_REGEX = Regex("^(https?)://", RegexOption.IGNORE_CASE)
-private val HOST_CANDIDATE_REGEX = Regex("^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$")
+// Classe ASCII explícita em vez de IGNORE_CASE (ICU dobra
+// Unicode: ſ casaria com s no Android e não no teste JVM).
+private val SCHEME_REGEX by lazy {
+    Regex("^([Hh][Tt][Tt][Pp][Ss]?)://")
+}
+private val HOST_CANDIDATE_REGEX by lazy { Regex("^[A-Za-z0-9._-]+(?::[0-9]{1,5})?$") }
 
 private fun indexOfIgnoreCase(haystack: String, needle: String): Int {
     if (needle.isEmpty()) return 0
@@ -308,7 +323,7 @@ fun buildBrowserHeaders(
 fun headersToText(headers: Map<String, String>): String =
     headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
 
-private val HEADER_NAME_REGEX = Regex("^[A-Za-z0-9!#\$%&'*+.^_`|~-]+\$")
+private val HEADER_NAME_REGEX by lazy { Regex("^[A-Za-z0-9!#\$%&'*+.^_`|~-]+\$") }
 
 /** Nome de header HTTP válido (token RFC 7230, sem ':' nem espaços). */
 fun isValidHeaderName(name: String): Boolean =
@@ -1211,7 +1226,7 @@ fun sanitizeBrowserHistoryUrl(raw: String): String {
  * sanitizada no lugar, sem apagar o resto do título.
  */
 fun sanitizeBrowserTitle(title: String): String =
-    Regex("https?://\\S+", RegexOption.IGNORE_CASE).replace(title) { match ->
+    URL_IN_TITLE_REGEX.replace(title) { match ->
         sanitizeBrowserHistoryUrl(match.value)
     }
 
@@ -1473,7 +1488,7 @@ enum class BrowserSchemeKind {
     BLOCKED
 }
 
-private val SCHEME_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
+private val SCHEME_PREFIX_REGEX by lazy { Regex("^([A-Za-z][A-Za-z0-9+.-]*):") }
 
 /** Esquema em minúsculas de qualquer URL, ou null se não houver. */
 fun rawSchemeFromUrl(url: String): String? =

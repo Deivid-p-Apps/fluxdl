@@ -3,6 +3,11 @@ package com.deividpapps.fluxdl.data
 import java.net.URI
 import java.util.Locale
 
+// Preguiçoso (nunca no <clinit>): ver HLS_VARIABLE_PATTERN.
+private val HLS_BYTES_RANGE_REGEX by lazy {
+    Regex("""bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)""")
+}
+
 /**
  * Parser HLS puro (JVM, sem android.*): master playlist (variantes e
  * renditions de áudio) e media playlist (segmentos, chave AES-128,
@@ -337,9 +342,6 @@ fun hlsPruneUnusedPieces(
         initRemap = initRemap
     )
 }
-
-/** Id de download HLS na lista unificada (roteia ações no ViewModel). */
-fun isHlsDownloadId(id: String): Boolean = id.startsWith("hls-")
 
 /** Estimativa honesta de tamanho: bitrate × duração (rotulada ≈). */
 fun hlsEstimatedBytes(bandwidthBps: Long, durationSeconds: Double): Long {
@@ -683,7 +685,7 @@ fun hlsContentRangeMatches(
     if (!hlsByteRangeSane(range)) return false
     val value = header?.trim() ?: return false
     // bytes INICIO-FIM/TOTAL (TOTAL pode ser *)
-    val match = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""")
+    val match = HLS_BYTES_RANGE_REGEX
         .matchEntire(value) ?: return false
     val start = match.groupValues[1].toLongOrNull() ?: return false
     val end = match.groupValues[2].toLongOrNull() ?: return false
@@ -878,7 +880,13 @@ fun parseHlsPlaylist(text: String, baseUrl: String): HlsParsedPlaylist {
     }
 }
 
-private val HLS_VARIABLE_PATTERN = Regex("""\{\$([A-Za-z0-9_-]+)}""")
+// Preguiçosa: regex de topo nunca envenena o <clinit> da classe
+// (foi o crash do Edge: } sem escape é válido na JVM e inválido
+// no ICU do Android; ExceptionInInitializerError derrubava até
+// pause/detalhe de download HTTP comum).
+private val HLS_VARIABLE_PATTERN by lazy {
+    Regex("""\{\$([A-Za-z0-9_-]+)\}""")
+}
 
 /**
  * Orçamento de expansão de variáveis da playlist inteira: soma dos

@@ -6,7 +6,10 @@ import android.util.Log
 import com.deividpapps.fluxdl.core.TorrentEngine
 import com.deividpapps.fluxdl.core.TorrentPreview
 import com.deividpapps.fluxdl.core.TorrentSnapshot
+import com.deividpapps.fluxdl.data.TorrentActivityState
 import com.deividpapps.fluxdl.data.isTorrentActive
+import com.deividpapps.fluxdl.data.torrentNotificationPeers
+import com.deividpapps.fluxdl.data.updateTorrentActivity
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +52,11 @@ object TorrentRuntime {
     val loadError: StateFlow<String?> = _loadError.asStateFlow()
 
     private val refreshLock = Any()
+
+    // Tempo ativo/semeando medido nesta sessão do app (a librqbit
+    // não expõe): chave id+infoHash, episódio novo não herda.
+    private val activity =
+        mutableMapOf<String, TorrentActivityState>()
 
     private val _hasActive = MutableStateFlow(false)
     /** Torrent baixando/semeando: FGS/job não podem encerrar. */
@@ -105,7 +113,23 @@ object TorrentRuntime {
         // lista velha sobre a nova nem oscilar o hasActive.
         synchronized(refreshLock) {
             runCatching { current.list(includeFiles = screenVisible) }
-                .onSuccess { list ->
+                .onSuccess { rawList ->
+                    val nowMs = System.currentTimeMillis()
+                    val seenKeys = rawList.map {
+                        "${it.id}:${it.infoHash.lowercase()}"
+                    }.toSet()
+                    activity.keys.retainAll(seenKeys)
+                    val list = rawList.map { snap ->
+                        val key = "${snap.id}:${snap.infoHash.lowercase()}"
+                        val state = updateTorrentActivity(
+                            activity[key], snap.status, nowMs
+                        )
+                        activity[key] = state
+                        snap.copy(
+                            activeSeconds = state.activeSeconds,
+                            seedingSeconds = state.seedingSeconds
+                        )
+                    }
                     _snapshots.value = list
                     _loadError.value = null
                     val active = list.any { isTorrentActive(it.status) }
@@ -134,8 +158,11 @@ object TorrentRuntime {
         val first = active.first()
         val speed = active.sumOf { it.downloadBps + it.uploadBps }
         return if (active.size == 1) {
+            // INITIALIZING sem stats.live: "peers —", não zero.
             "${first.name} • ${com.deividpapps.fluxdl.data.formatSpeed(speed)}" +
-                " • ${first.peersLive} peers"
+                " • " + torrentNotificationPeers(
+                    first.peersLive, first.fetchedBytes
+                )
         } else {
             "${active.size} torrents • " +
                 com.deividpapps.fluxdl.data.formatSpeed(speed)

@@ -48,8 +48,9 @@ private val EXTENSION_MIME = mapOf(
     "html" to "text/html", "md" to "text/markdown", "epub" to "application/epub+zip"
 )
 
-private val MIME_REGEX =
+private val MIME_REGEX by lazy {
     Regex("^([a-z0-9][a-z0-9!#&^_.+-]*)/(\\*|[a-z0-9][a-z0-9!#&^_.+-]*)$")
+}
 
 /**
  * Interpreta o `accept` do input de arquivo: mime válido passa (minúsculo,
