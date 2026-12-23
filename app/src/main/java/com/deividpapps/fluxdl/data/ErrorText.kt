@@ -73,6 +73,72 @@ private val OWN_STORE_TEMPLATES = listOf(
     )
 )
 
+// Mensagens próprias do HLS (parser/motor): contagem de segmentos de
+// 4+ dígitos e "Mb/s" cairiam nas barreiras genéricas. Só passam por
+// template ancorado exato; qualquer dado a mais cai no fallback.
+private val OWN_HLS_TEMPLATES = listOf(
+    Regex(
+        """^Vídeo HLS em partes: segmento \d+ de \d+""" +
+            """( • [A-Za-zÀ-ÿ0-9×.,+ /-]{1,40}){1,4}$"""
+    ),
+    Regex(
+        """^Esta playlist HLS está num formato que o FluxDL não """ +
+            """consegue baixar \([^()]{1,80}\)\. Tente outro link """ +
+            """ou outra qualidade\.$"""
+    ),
+    Regex(
+        """^O servidor recusou um pedaço do vídeo \(\d{3}\)\. O link """ +
+            """pode ter expirado ou exigir login; exclua este item e """ +
+            """baixe de novo pela página\.$"""
+    ),
+    Regex(
+        """^Um pedaço do vídeo não existe mais no servidor \(\d{3}\)\. """ +
+            """Exclua este item e baixe de novo pela página\.$"""
+    ),
+    Regex(
+        """^O servidor falhou ao entregar um pedaço do vídeo \(\d{3}\)\. """ +
+            """Toque em tentar de novo em instantes\.$"""
+    ),
+    Regex(
+        """^O servidor respondeu com erro \(\d{3}\) num pedaço do """ +
+            """vídeo\. Toque em tentar de novo\.$"""
+    ),
+    Regex(
+        """^Pausado porque o proxy foi ligado nas Configurações e o """ +
+            """vídeo HLS ainda não baixa pelo proxy, para não vazar """ +
+            """fora dele\. Desligue o proxy e retome\.$"""
+    )
+)
+
+// Mensagens próprias do HLS com "chave" (palavra sensível genérica)
+// ou longas: só passam exatas, qualquer dado a mais cai no fallback.
+private val OWN_HLS_EXACT = setOf(
+    "A chave deste vídeo HLS veio num tamanho que o FluxDL não " +
+        "reconhece. Tente outra qualidade.",
+    "A chave deste vídeo HLS se perdeu. Toque em tentar de novo " +
+        "para buscar os pedaços que faltam.",
+    "Um pedaço deste vídeo não abriu com a chave da playlist. " +
+        "Toque em tentar de novo; se repetir, pegue um link novo " +
+        "na página.",
+    "Esta playlist HLS troca de chave vezes demais para baixar " +
+        "com segurança.",
+    "Nesta qualidade o áudio vem separado do vídeo e o FluxDL " +
+        "ainda não junta as duas trilhas. Escolha outra qualidade.",
+    "Um pedaço deste vídeo veio inválido e foi descartado. Toque " +
+        "em tentar de novo para baixá-lo de novo.",
+    "A inicialização deste vídeo veio inválida e foi descartada. " +
+        "Toque em tentar de novo para baixá-la de novo.",
+    "O primeiro pedaço deste vídeo não parece vídeo (pode ser uma " +
+        "página de erro do servidor). Ele foi descartado; toque em " +
+        "tentar de novo e, se repetir, baixe de novo pela página.",
+    "O primeiro pedaço deste vídeo não parece vídeo (pode ser uma " +
+        "página de erro do servidor). Exclua este item e baixe de " +
+        "novo pela página.",
+    "Um pedaço do vídeo veio inválido (pode ser uma página de " +
+        "erro do servidor) e foi descartado. Toque em tentar de " +
+        "novo; se repetir, baixe de novo pela página."
+)
+
 private fun fallback(action: UserAction): String = when (action) {
     UserAction.PAUSE -> "Não foi possível pausar agora. Tente de novo."
     UserAction.RESUME -> "Não foi possível retomar agora. Tente de novo."
@@ -245,6 +311,10 @@ private fun humanizeEngineText(
     ) {
         return "Sem espaço livre no aparelho. Libere espaço e tente de novo."
     }
+    // Pausa HLS por proxy ligado: mensagem própria exata passa antes
+    // do caso genérico de proxy abaixo.
+    if (text in OWN_HLS_EXACT) return text
+    if (OWN_HLS_TEMPLATES.any { it.matches(text) }) return text
     if ("proxy" in lower) {
         return "Falha no proxy configurado. " +
             "Confira Configurações → Rede ou desligue o proxy."
@@ -300,11 +370,13 @@ private fun humanizeEngineText(
  * Barra: URL, caminho, token/chave, nome de classe, código técnico.
  */
 private fun sanitize(text: String): String? {
+    // Mensagem própria conhecida passa pelo template exato (mesmo
+    // longa); o resto enfrenta todas as barreiras abaixo.
+    if (text in OWN_HLS_EXACT) return text
     if (text.length > 180) return null
-    // Mensagem própria conhecida passa pelo template exato; o resto
-    // enfrenta todas as barreiras abaixo.
     if (text in OWN_STORE_EXACT) return text
     if (OWN_STORE_TEMPLATES.any { it.matches(text) }) return text
+    if (OWN_HLS_TEMPLATES.any { it.matches(text) }) return text
     val lower = text.lowercase()
     // Dado pessoal/segredo em PT-BR também vaza: "senha do usuário é…",
     // "código de verificação 123456", e-mail, CPF, telefone, PIN,

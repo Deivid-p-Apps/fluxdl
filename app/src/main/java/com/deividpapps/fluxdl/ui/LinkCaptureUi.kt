@@ -69,6 +69,7 @@ import com.deividpapps.fluxdl.data.CapturedLinkKind
 import com.deividpapps.fluxdl.data.MAX_IMPORT_LINKS
 import com.deividpapps.fluxdl.data.MAX_IMPORT_TEXT_CHARS
 import com.deividpapps.fluxdl.data.extractAllLinks
+import com.deividpapps.fluxdl.data.isExistingIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -223,7 +224,7 @@ fun ImportLinksSheet(
     val httpLinks = extraction.links.filter { it.kind == CapturedLinkKind.HTTP }
     val magnetLinks = extraction.links.filter { it.kind == CapturedLinkKind.MAGNET }
     val existingHttpHashes = httpLinks
-        .filter { it.dedupeKey in existingDedupeKeys }
+        .filter { it.isExistingIn(existingDedupeKeys) }
         .map { it.hash }.toSet()
     val deselected = deselectedHashes ?: existingHttpHashes
     val selectedHttp = httpLinks.filter { it.hash !in deselected }
@@ -447,7 +448,7 @@ fun ImportLinksSheet(
                 }
                 items(httpLinks, key = { it.dedupeKey }) { link ->
                     val checked = link.hash !in deselected
-                    val alreadyExists = link.dedupeKey in existingDedupeKeys
+                    val alreadyExists = link.isExistingIn(existingDedupeKeys)
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -513,7 +514,7 @@ fun ImportLinksSheet(
                 items(magnetLinks, key = { it.dedupeKey }) { link ->
                     // Mesmo dedupe do HTTP: magnet já na lista é
                     // marcado, não oferecido como se fosse novo.
-                    val alreadyExists = link.dedupeKey in existingDedupeKeys
+                    val alreadyExists = link.isExistingIn(existingDedupeKeys)
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -621,9 +622,10 @@ fun ExportLinksDialog(
     linkCount: Int,
     exportText: String,
     // Exportação é só de links HTTP (snapshot do torrent não traz
-    // magnet/trackers para reconstruir): quem fica fora é dito na
-    // tela, nunca omitido em silêncio.
+    // magnet/trackers e a fonte HLS guardada é só exibível, sem
+    // token): quem fica fora é dito na tela, nunca omitido.
     excludedTorrentCount: Int = 0,
+    excludedHlsCount: Int = 0,
     onDismiss: () -> Unit,
     onFeedback: (String) -> Unit
 ) {
@@ -643,6 +645,17 @@ fun ExportLinksDialog(
                         stringResource(
                             R.string.export_torrents_excluded,
                             excludedTorrentCount
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (excludedHlsCount > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(
+                            R.string.export_hls_excluded,
+                            excludedHlsCount
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

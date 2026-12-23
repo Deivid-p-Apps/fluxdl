@@ -115,3 +115,37 @@ torrents com o mesmo nome de arquivo na pasta Torrent podem colidir.
 No torrent, o IP do aparelho fica visível para peers, trackers e
 DHT; a tela avisa isso sempre e a prévia só busca metadados após
 toque explícito.
+
+## Vídeo HLS
+
+Vídeo transmitido em partes (HLS/.m3u8) baixa de verdade: na folha de
+vídeos do navegador (ou colando o link), escolha a qualidade
+(resolução/bitrate) e o FluxDL baixa os segmentos — com chave AES-128
+pública quando a playlist declara, init fMP4 e byte-range — e junta
+num arquivo tocável. É item da lista única (mesmo card/detalhe, chip
+HLS), com progresso por segmentos/bytes, pausar/retomar/cancelar/
+excluir, background/notificação compartilhados e retomada após morte
+do processo (segmentos prontos não rebaixam).
+
+Decisão de formato (honesta, nunca fingir MP4): o arquivo final é o
+formato real dos pedaços, declarado no download — segmentos TS viram
+`.ts` concatenado (abre em VLC/MX Player; o player padrão nem sempre
+abre), fMP4 (EXT-X-MAP) vira `.mp4` fragmentado, AAC/MP3 puros viram
+`.aac`/`.mp3`. Remux TS→MP4 via MediaExtractor/MediaMuxer foi
+descartado neste ciclo: depende do codec (H.264/AAC ok, HEVC/AC-3
+falham por aparelho), exige reescrever timestamps/B-frames e, sem
+aparelho para provar, entregaria MP4 quebrado com nome bonito;
+biblioteca de mux (ffmpeg) é pesada e de licença incompatível com o
+rumo F-Droid.
+
+Limites declarados: transmissão ao vivo (sem fim declarado), DRM
+(SAMPLE-AES/FairPlay/Widevine) e qualidade com áudio em trilha
+separada são recusados com explicação; legendas separadas não são
+baixadas; na importação em lote o .m3u8 baixa na melhor qualidade sem
+áudio separado; 1 conexão por vídeo HLS (até 2 ao mesmo tempo), sem o
+limite de velocidade/agendamento do motor HTTP; com proxy ligado nas
+Configurações o HLS recusa/pausa em vez de vazar fora do proxy
+(ressalva: ligar o proxy no meio pausa antes do próximo pedaço, mas
+o pedido já em voo naquele instante pode terminar fora do proxy).
+DASH (.mpd) ainda baixa só o manifesto (na importação em lote falha com
+explicação e o link fica preservado) — vídeo DASH é o próximo ciclo.

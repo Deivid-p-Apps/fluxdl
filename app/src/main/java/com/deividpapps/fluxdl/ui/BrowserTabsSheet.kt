@@ -388,20 +388,24 @@ private fun TabCard(
 
 /**
  * Folha de vídeos detectados (estilo 1DM): prévia tocável com VideoView
- * (headers/cookies/referer), baixar só por ação do usuário. HLS/DASH são
- * playlist/manifesto — o aviso diz que o motor baixa esse arquivo, não os
- * segmentos unidos.
+ * (headers/cookies/referer), baixar só por ação do usuário. HLS abre a
+ * escolha de qualidade e baixa os segmentos de verdade
+ * ([HlsQualityPicker]); DASH ainda é só o manifesto, declarado na
+ * folha (próximo ciclo).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun VideosSheet(
+    vm: FluxViewModel,
     videos: List<DetectedVideo>,
     headersFor: (DetectedVideo) -> Map<String, String>,
     onDismiss: () -> Unit,
     onClear: () -> Unit,
-    onDownload: (DetectedVideo) -> Unit
+    onDownload: (DetectedVideo) -> Unit,
+    onHlsAdded: () -> Unit
 ) {
     var preview by remember { mutableStateOf<DetectedVideo?>(null) }
+    var expandedHlsUrl by remember { mutableStateOf<String?>(null) }
     val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -495,7 +499,33 @@ internal fun VideosSheet(
                         headers = remember(video.url) { headersFor(video) },
                         isPreviewing = preview?.url == video.url,
                         onPreview = { preview = video },
-                        onDownload = { onDownload(video) }
+                        onDownload = { onDownload(video) },
+                        hlsExpanded = expandedHlsUrl == video.url,
+                        onToggleHls = {
+                            expandedHlsUrl =
+                                if (expandedHlsUrl == video.url) {
+                                    null
+                                } else {
+                                    video.url
+                                }
+                        },
+                        hlsPicker = {
+                            // Headers recapturados no toque (cookie
+                            // fresco), não os da composição da linha.
+                            HlsQualityPicker(
+                                vm = vm,
+                                url = video.url,
+                                pageUrl = video.pageUrl,
+                                headersProvider = { headersFor(video) },
+                                fileNameBase =
+                                    com.deividpapps.fluxdl.data
+                                        .hlsFileNameBase(
+                                            video.title, video.url
+                                        ),
+                                durationSeconds = video.durationSeconds,
+                                onAdded = onHlsAdded
+                            )
+                        }
                     )
                 }
             }
@@ -509,7 +539,10 @@ private fun VideoRow(
     headers: Map<String, String>,
     isPreviewing: Boolean,
     onPreview: () -> Unit,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    hlsExpanded: Boolean = false,
+    onToggleHls: () -> Unit = {},
+    hlsPicker: @Composable () -> Unit = {}
 ) {
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(
@@ -542,7 +575,13 @@ private fun VideoRow(
                 )
                 if (video.kind != DetectedMediaKind.VIDEO) {
                     Text(
-                        text = stringResource(R.string.browser_video_playlist_note),
+                        text = stringResource(
+                            if (video.kind == DetectedMediaKind.HLS) {
+                                R.string.browser_video_hls_note
+                            } else {
+                                R.string.browser_video_playlist_note
+                            }
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 3,
@@ -584,7 +623,13 @@ private fun VideoRow(
                 R.string.browser_download_named, video.displayTitle
             )
             Button(
-                onClick = onDownload,
+                onClick = {
+                    if (video.kind == DetectedMediaKind.HLS) {
+                        onToggleHls()
+                    } else {
+                        onDownload()
+                    }
+                },
                 modifier = Modifier.heightIn(min = 48.dp)
                     .semantics(mergeDescendants = true) {
                         contentDescription = downloadDescription
@@ -608,6 +653,10 @@ private fun VideoRow(
                     )
                 )
             }
+        }
+        if (video.kind == DetectedMediaKind.HLS && hlsExpanded) {
+            Spacer(Modifier.height(8.dp))
+            hlsPicker()
         }
     }
 }

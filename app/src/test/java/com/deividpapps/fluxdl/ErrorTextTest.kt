@@ -320,4 +320,38 @@ class ErrorTextTest {
         assertTrue(none, none.contains("Nenhum download foi retomado"))
         assertTrue(none, none.contains("2 falhas"))
     }
+
+    @Test
+    fun ownHlsMessagesStillPass() {
+        val progress =
+            "Vídeo HLS em partes: segmento 1234 de 5678 • 1280×720 • " +
+                "2,8 Mb/s • H.264 + AAC"
+        assertEquals(progress, humanizeEngineText(progress))
+        val invalid = "Esta playlist HLS está num formato que o FluxDL " +
+            "não consegue baixar (endereço fora de http/https na " +
+            "playlist). Tente outro link ou outra qualidade."
+        assertEquals(invalid, humanizeEngineText(invalid))
+        val refused = "O servidor recusou um pedaço do vídeo (403). " +
+            "O link pode ter expirado ou exigir login; exclua este " +
+            "item e baixe de novo pela página."
+        assertEquals(refused, humanizeEngineText(refused))
+        val proxyPaused = "Pausado porque o proxy foi ligado nas " +
+            "Configurações e o vídeo HLS ainda não baixa pelo proxy, " +
+            "para não vazar fora dele. Desligue o proxy e retome."
+        assertEquals(proxyPaused, humanizeEngineText(proxyPaused))
+        // Mensagens com "chave" passam exatas, sem cair no fallback.
+        val chavePerdida = "A chave deste vídeo HLS se perdeu. Toque " +
+            "em tentar de novo para buscar os pedaços que faltam."
+        assertEquals(chavePerdida, humanizeEngineText(chavePerdida))
+        val chaveTamanho = "A chave deste vídeo HLS veio num tamanho " +
+            "que o FluxDL não reconhece. Tente outra qualidade."
+        assertEquals(chaveTamanho, humanizeEngineText(chaveTamanho))
+        val naoAbriu = "Um pedaço deste vídeo não abriu com a chave " +
+            "da playlist. Toque em tentar de novo; se repetir, pegue " +
+            "um link novo na página."
+        assertEquals(naoAbriu, humanizeEngineText(naoAbriu))
+        // Template não é passe livre: dado a mais cai no fallback.
+        val poisoned = "$progress token=segredo123456"
+        assertFalse(humanizeEngineText(poisoned).contains("segredo"))
+    }
 }

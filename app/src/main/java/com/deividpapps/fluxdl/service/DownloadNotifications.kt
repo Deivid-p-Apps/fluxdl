@@ -53,12 +53,25 @@ object DownloadNotifications {
         context: Context,
         list: List<DownloadSnapshot>,
         showProgress: Boolean = true,
-        torrentSummary: String? = null
+        torrentSummary: String? = null,
+        hlsSummary: String? = null,
+        hlsActionId: String? = null,
+        hlsQueuedCount: Int = 0
     ): Notification {
         val actives = list.filter { it.status == "DOWNLOADING" || it.status == "VERIFYING" }
         val current = actives.maxByOrNull { it.speedBps } ?: actives.firstOrNull()
         val paused = list.filter { it.status == "PAUSED" }
-        val queued = list.count { it.status == "QUEUED" || it.status == "SCHEDULED" }
+        // Fila conta HTTP + HLS: HLS QUEUED não some nem finge ativo.
+        val queued = list.count {
+            it.status == "QUEUED" || it.status == "SCHEDULED"
+        } + hlsQueuedCount
+        val hlsQueuedSuffix = if (hlsQueuedCount > 0) {
+            " • " + context.getString(
+                R.string.notif_hls_queued, hlsQueuedCount
+            )
+        } else {
+            ""
+        }
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_download)
@@ -94,7 +107,8 @@ object DownloadNotifications {
                 }
                 builder.setContentText(
                     "${formatBytes(current.downloadedBytes)} / ${formatBytes(current.totalBytes)}" +
-                        " • ${formatSpeed(current.speedBps)} • ${formatDuration(current.etaSeconds)}"
+                        " • ${formatSpeed(current.speedBps)} • ${formatDuration(current.etaSeconds)}" +
+                        hlsQueuedSuffix
                 )
                 if (current.totalBytes > 0) {
                     builder.setProgress(100, pct, false)
@@ -106,13 +120,21 @@ object DownloadNotifications {
                 builder.setContentTitle(context.getString(R.string.notif_title_many, actives.size))
                 val totalSpeed = actives.sumOf { it.speedBps }
                 builder.setContentText(
-                    "${formatSpeed(totalSpeed)} • $queued ${context.getString(R.string.queued)}"
+                    "${formatSpeed(totalSpeed)} • $queued ${context.getString(R.string.queued)}" +
+                        hlsQueuedSuffix
                 )
                 builder.setProgress(0, 0, true)
             }
             torrentSummary != null && actives.isEmpty() -> {
                 builder.setContentTitle(context.getString(R.string.torrent))
                 builder.setContentText(torrentSummary)
+                builder.setProgress(0, 0, true)
+            }
+            hlsSummary != null && actives.isEmpty() -> {
+                builder.setContentTitle(
+                    context.getString(R.string.hls_video_title)
+                )
+                builder.setContentText(hlsSummary + hlsQueuedSuffix)
                 builder.setProgress(0, 0, true)
             }
             queued > 0 -> {
@@ -143,6 +165,17 @@ object DownloadNotifications {
                 actionPi(context, NotificationActionReceiver.ACTION_CANCEL, current.id)
             )
         }
+        // Só HLS ativo: pausar/cancelar também pela notificação.
+        if (showProgress && current == null && hlsActionId != null) {
+            builder.addAction(
+                0, context.getString(R.string.notif_action_pause),
+                actionPi(context, NotificationActionReceiver.ACTION_PAUSE, hlsActionId)
+            )
+            builder.addAction(
+                0, context.getString(R.string.notif_action_cancel),
+                actionPi(context, NotificationActionReceiver.ACTION_CANCEL, hlsActionId)
+            )
+        }
         if (showProgress) paused.firstOrNull()?.let { firstPaused ->
             builder.addAction(
                 0, context.getString(R.string.notif_action_resume),
@@ -156,13 +189,19 @@ object DownloadNotifications {
         context: Context,
         list: List<DownloadSnapshot>,
         showProgress: Boolean = true,
-        torrentSummary: String? = null
+        torrentSummary: String? = null,
+        hlsSummary: String? = null,
+        hlsActionId: String? = null,
+        hlsQueuedCount: Int = 0
     ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
             nm.notify(
                 DownloadForegroundService.NOTIF_ID,
-                build(context, list, showProgress, torrentSummary)
+                build(
+                    context, list, showProgress, torrentSummary,
+                    hlsSummary, hlsActionId, hlsQueuedCount
+                )
             )
         } catch (e: Exception) {
             // POST_NOTIFICATIONS negada não lança aqui (só não exibe);

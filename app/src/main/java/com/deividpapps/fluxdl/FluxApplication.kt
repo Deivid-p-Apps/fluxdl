@@ -3,6 +3,7 @@ package com.deividpapps.fluxdl
 import android.app.Application
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.service.DownloadRuntime
+import com.deividpapps.fluxdl.service.HlsRuntime
 import com.deividpapps.fluxdl.service.TorrentRuntime
 
 class FluxApplication : Application() {
@@ -17,5 +18,7 @@ class FluxApplication : Application() {
         // Torrent: só restaura se já houver sessão persistida (torrent
         // ativo sobrevive à morte do processo sem abrir a tela).
         TorrentRuntime.startIfPersisted(this)
+        // HLS: segmentos já baixados sobrevivem à morte do processo.
+        HlsRuntime.startIfPersisted(this)
     }
 }

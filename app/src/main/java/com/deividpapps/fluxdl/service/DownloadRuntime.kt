@@ -322,7 +322,8 @@ object DownloadRuntime {
             snapshot.status == "FAILED"
         if (!terminal) {
             if (engine == null) return
-            val anyPending = _snapshots.value.any { isPendingStatus(it.status) }
+            val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
+                HlsRuntime.hasActive.value
             val backgroundDue = if (anyPending) {
                 System.currentTimeMillis() - lastBackgroundEnsureMs >= 5_000
             } else {
@@ -498,10 +499,12 @@ object DownloadRuntime {
      */
     fun ensureBackground(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
-        // Torrent ativo também mantém o processo vivo (frente separada,
-        // mesmo mecanismo de background — sem duplicar FGS/job).
+        // Torrent/HLS ativos também mantêm o processo vivo (frentes
+        // separadas, mesmo mecanismo de background — sem duplicar
+        // FGS/job).
         val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
-            TorrentRuntime.hasActive.value
+            TorrentRuntime.hasActive.value ||
+            HlsRuntime.hasActive.value
         if (!anyPending) {
             if (backgroundEnsured) {
                 backgroundEnsured = false

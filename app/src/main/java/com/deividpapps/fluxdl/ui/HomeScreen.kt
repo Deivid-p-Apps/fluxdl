@@ -133,13 +133,18 @@ fun HomeScreen(
     val httpById = remember(state.downloads) {
         state.downloads.associateBy { it.id }
     }
+    val hlsById = remember(state.hlsDownloads) {
+        state.hlsDownloads.associateBy { it.id }
+    }
     val torrentById = remember(state.torrents) {
         state.torrents.associateBy { it.id }
     }
     // Loading único: tela cheia só enquanto nenhum dos motores
     // respondeu; com item na lista, restaurar torrent é uma linha
     // discreta (nunca esconde o que já está baixando).
-    if (state.loading && state.downloads.isEmpty() && state.torrents.isEmpty()) {
+    if (state.loading && state.downloads.isEmpty() && state.torrents.isEmpty() &&
+        state.hlsDownloads.isEmpty()
+    ) {
         Column(
             Modifier.fillMaxSize().padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -231,6 +236,17 @@ fun HomeScreen(
                                 vm.resumeTorrent(id, latestSeedMsg)
                             else -> Unit
                         }
+                    }
+                }
+                ItemKind.HLS -> {
+                    // vm.pause/resume/retry roteiam pelo id hls-.
+                    val id = item.key.removePrefix("hls:")
+                    when (primaryActionFor(item)) {
+                        PrimaryAction.PAUSE -> vm.pause(id)
+                        PrimaryAction.RESUME -> vm.resume(id)
+                        PrimaryAction.RETRY -> vm.retry(id)
+                        PrimaryAction.OPEN -> http?.let { latestOnOpenFile(it) }
+                        PrimaryAction.NONE -> Unit
                     }
                 }
             }
@@ -557,7 +573,8 @@ fun HomeScreen(
         }
 
         val list = state.filteredItems
-        val totalItems = state.downloads.size + state.torrents.size
+        val totalItems = state.downloads.size + state.torrents.size +
+            state.hlsDownloads.size
         if (totalItems == 0 && !state.loading && !state.torrentLoading) {
             EmptyState(
                 icon = Icons.Filled.Download,
@@ -594,10 +611,15 @@ fun HomeScreen(
                     UnifiedRowCard(
                         modifier = Modifier.animateItem(),
                         item = item,
-                        http = if (item.kind == ItemKind.HTTP) {
-                            httpById[item.key.removePrefix("http:")]
-                        } else {
-                            null
+                        // HLS reusa a anatomia HTTP do card (progresso
+                        // segmentado, abrir, cancelar); atualizar link
+                        // é escondido pelo tipo dentro do card.
+                        http = when (item.kind) {
+                            ItemKind.HTTP ->
+                                httpById[item.key.removePrefix("http:")]
+                            ItemKind.HLS ->
+                                hlsById[item.key.removePrefix("hls:")]
+                            ItemKind.TORRENT -> null
                         },
                         torrent = if (item.kind == ItemKind.TORRENT) {
                             torrentById[
@@ -717,6 +739,9 @@ fun HomeScreen(
                                             id, deleteFile, torrentDeletedMsg
                                         )
                                     }
+                            ItemKind.HLS -> vm.delete(
+                                target.key.removePrefix("hls:"), deleteFile
+                            )
                         }
                         deleteTarget.value = null
                     },
@@ -809,10 +834,10 @@ private fun UnifiedRowCard(
     val notSelectedLabel = stringResource(R.string.not_selected_item)
     val pinnedLabel = stringResource(R.string.pinned_item)
     val kindLabel = stringResource(
-        if (item.kind == ItemKind.TORRENT) {
-            R.string.torrent_kind
-        } else {
-            R.string.download_kind
+        when (item.kind) {
+            ItemKind.TORRENT -> R.string.torrent_kind
+            ItemKind.HLS -> R.string.hls_kind
+            ItemKind.HTTP -> R.string.download_kind
         }
     )
     val statusLabel = stringResource(statusResId(item.status))
@@ -989,10 +1014,14 @@ private fun UnifiedRowCard(
                             },
                             onClick = { menu = false; onTogglePin(item.key) }
                         )
-                        // Só HTTP: atualizar link / cancelar. Concluído
-                        // não mostra "Atualizar link" (reenfileirava e
-                        // baixava de novo por cima do arquivo pronto).
-                        if (http != null && item.status != "COMPLETED") {
+                        // Só HTTP: atualizar link. Concluído não mostra
+                        // (reenfileirava por cima do arquivo pronto) e
+                        // HLS não tem atualizar link (qualidade e
+                        // segmentos nascem da playlist). Cancelar vale
+                        // HTTP e HLS (vm.cancel roteia pelo id).
+                        if (http != null && item.kind == ItemKind.HTTP &&
+                            item.status != "COMPLETED"
+                        ) {
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.update_link)) },
                                 leadingIcon = { Icon(Icons.Filled.Link, null) },
@@ -1047,6 +1076,10 @@ private fun UnifiedRowCard(
                 if (item.kind == ItemKind.TORRENT) {
                     Spacer(Modifier.width(6.dp))
                     TorrentKindChip()
+                }
+                if (item.kind == ItemKind.HLS) {
+                    Spacer(Modifier.width(6.dp))
+                    HlsKindChip()
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(

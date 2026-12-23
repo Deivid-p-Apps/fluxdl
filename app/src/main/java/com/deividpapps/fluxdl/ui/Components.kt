@@ -196,6 +196,37 @@ fun TorrentKindChip() {
     }
 }
 
+/**
+ * Marca discreta do vídeo HLS no card/detalhe únicos (mesma anatomia
+ * do chip Torrent): o formato real (TS/MP4) vai na mensagem do item.
+ */
+@Composable
+fun HlsKindChip() {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        shape = RoundedCornerShape(50)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Movie,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = stringResource(R.string.hls_kind),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
 fun categoryIcon(category: DownloadCategory): ImageVector = when (category) {
     DownloadCategory.VIDEO -> Icons.Filled.Movie
     DownloadCategory.AUDIO -> Icons.Filled.MusicNote

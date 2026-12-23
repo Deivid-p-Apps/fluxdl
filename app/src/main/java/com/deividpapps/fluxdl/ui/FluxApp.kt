@@ -93,6 +93,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.CapturedLink
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.exportLinksText
+import com.deividpapps.fluxdl.data.isExistingIn
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.outputUriUnderTree
 import com.deividpapps.fluxdl.data.SettingsStore
@@ -222,6 +223,7 @@ fun FluxAppRoute(
         // não muda sob o usuário com downloads atualizando.
         var exportSnapshot by remember { mutableStateOf<String?>(null) }
         var exportExcludedTorrents by remember { mutableIntStateOf(0) }
+        var exportExcludedHls by remember { mutableIntStateOf(0) }
         // Magnet vindo da importação: mesma fila do pendingTorrent,
         // abre o fluxo único de novo download sem buscar metadados
         // até o usuário tocar em Ver arquivos.
@@ -589,21 +591,36 @@ fun FluxAppRoute(
                                 state.downloads.map { it.url }
                             )
                             if (text.isBlank()) {
-                                // Só torrent na lista: dizer que a
+                                // Só torrent/HLS na lista: dizer que a
                                 // exportação é só de link comum, não
-                                // fingir que não há download.
+                                // fingir que não há download nem omitir
+                                // o HLS em silêncio.
                                 feedback(
-                                    if (state.torrents.isNotEmpty()) {
-                                        resources.getString(
-                                            R.string.export_only_torrents
-                                        )
-                                    } else {
-                                        exportEmpty
+                                    when {
+                                        state.torrents.isNotEmpty() &&
+                                            state.hlsDownloads
+                                                .isNotEmpty() ->
+                                            resources.getString(
+                                                R.string
+                                                    .export_only_excluded
+                                            )
+                                        state.torrents.isNotEmpty() ->
+                                            resources.getString(
+                                                R.string
+                                                    .export_only_torrents
+                                            )
+                                        state.hlsDownloads.isNotEmpty() ->
+                                            resources.getString(
+                                                R.string.export_only_hls
+                                            )
+                                        else -> exportEmpty
                                     }
                                 )
                             } else {
                                 exportExcludedTorrents =
                                     state.torrents.size
+                                exportExcludedHls =
+                                    state.hlsDownloads.size
                                 exportSnapshot = text
                             }
                         }
@@ -835,7 +852,7 @@ fun FluxAppRoute(
             // Captura desligada só ESCONDE (condição de exibição);
             // consumir registraria sessão sem decisão do usuário.
             if (offer != null && !state.loading &&
-                offer.dedupeKey in existingKeys
+                offer.isExistingIn(existingKeys)
             ) {
                 onClipboardConsume()
             }
@@ -844,7 +861,7 @@ fun FluxAppRoute(
             drawerState.currentValue == DrawerValue.Closed &&
             drawerState.targetValue == DrawerValue.Closed &&
             state.settings.clipboardCapture &&
-            offer.dedupeKey !in existingKeys
+            !offer.isExistingIn(existingKeys)
         ) {
             Box(
                 Modifier.fillMaxSize()
@@ -891,7 +908,7 @@ fun FluxAppRoute(
                     showImport = false
                     screen = Screen.Home
                     val generation = importGeneration
-                    vm.addDownloadBatch(urls) { summary, failedUrls ->
+                    vm.addDownloadBatch(context, urls) { summary, failedUrls ->
                         if (!summary.isNullOrBlank()) feedback(summary)
                         val superseded = generation != importGeneration ||
                             showImport
@@ -945,6 +962,7 @@ fun FluxAppRoute(
                 linkCount = exportText.count { it == '\n' } + 1,
                 exportText = exportText,
                 excludedTorrentCount = exportExcludedTorrents,
+                excludedHlsCount = exportExcludedHls,
                 onDismiss = { exportSnapshot = null },
                 onFeedback = feedback
             )

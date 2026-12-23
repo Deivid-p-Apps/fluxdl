@@ -219,7 +219,8 @@ fun NewDownloadSheet(
     val probeChangedMsg = stringResource(R.string.probe_url_changed)
     val addFailedFmt = stringResource(R.string.add_failed)
     val invalidHeaderFmt = stringResource(R.string.invalid_header)
-    val isManifest = extensionFromUrl(url) == "m3u8" || extensionFromUrl(url) == "mpd"
+    val isHls = extensionFromUrl(url) == "m3u8"
+    val isDash = extensionFromUrl(url) == "mpd"
     // Fluxo único: magnet/infohash no campo ou .torrent aberto
     // roteia para a prévia do torrent dentro desta mesma folha.
     var torrentBytes by remember(initialUrl) { mutableStateOf<ByteArray?>(null) }
@@ -527,6 +528,9 @@ fun NewDownloadSheet(
         val trimmed = url.trim()
         // Magnet/infohash não sonda servidor HTTP: prévia é no toque.
         if (isTorrentMode) return@LaunchedEffect
+        // HLS tem fluxo próprio (qualidade/segmentos): sondar a
+        // playlist como arquivo só traria o tamanho do manifesto.
+        if (extensionFromUrl(trimmed) == "m3u8") return@LaunchedEffect
         if (trimmed.isEmpty() || trimmed == probedUrl) return@LaunchedEffect
         if (!isProbablyCompleteHttpUrl(trimmed)) return@LaunchedEffect
         if (trimmed != initialUrl.trim()) delay(600)
@@ -753,10 +757,16 @@ fun NewDownloadSheet(
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.torrent_open_file))
             }
-            if (isManifest) {
+            if (isHls || isDash) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = stringResource(R.string.hls_manifest_warning),
+                    text = stringResource(
+                        if (isHls) {
+                            R.string.hls_manifest_warning
+                        } else {
+                            R.string.dash_manifest_warning
+                        }
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -822,7 +832,7 @@ fun NewDownloadSheet(
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth()
             )
-            TextButton(
+            if (!isHls) TextButton(
                 enabled = !probing && url.isNotBlank(),
                 onClick = { scope.launch { probeNow(force = true) } },
                 modifier = Modifier.heightIn(min = 48.dp)
@@ -834,6 +844,26 @@ fun NewDownloadSheet(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.fetch_info))
+            }
+
+            if (isHls) {
+                Spacer(Modifier.height(12.dp))
+                // Qualidade + baixar de verdade; o nome acima é a base
+                // do arquivo final (extensão real vem dos pedaços).
+                // Cookie por host vem do AndroidCookieProvider no
+                // runtime, não de lambda crua da folha.
+                HlsQualityPicker(
+                    vm = vm,
+                    url = url.trim(),
+                    pageUrl = parseHeadersText(headersText)["Referer"]
+                        .orEmpty(),
+                    headersProvider = { parseHeadersText(headersText) },
+                    fileNameBase =
+                        com.deividpapps.fluxdl.data.hlsFileNameBase(
+                            fileName, url.trim()
+                        ),
+                    onAdded = onDismiss
+                )
             }
 
             Spacer(Modifier.height(8.dp))
@@ -874,6 +904,9 @@ fun NewDownloadSheet(
             }
             }
 
+            // Conexões/prioridade/agendamento são do motor HTTP e não
+            // valem para HLS; headers (avançado) valem e ficam.
+            if (!isHls) {
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             ExpandableHeader(
                 title = stringResource(R.string.options_section),
@@ -958,6 +991,8 @@ fun NewDownloadSheet(
               }
             }
 
+            }
+
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             ExpandableHeader(
                 title = stringResource(R.string.advanced),
@@ -1011,7 +1046,7 @@ fun NewDownloadSheet(
                 ) {
                     Text(stringResource(R.string.cancel))
                 }
-                Button(
+                if (!isHls) Button(
                     enabled = !adding && !probing,
                     onClick = {
                         val trimmed = url.trim()

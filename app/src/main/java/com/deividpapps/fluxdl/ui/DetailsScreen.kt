@@ -60,6 +60,8 @@ import com.deividpapps.fluxdl.data.httpItemKey
 import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
 import com.deividpapps.fluxdl.data.ratio
 import com.deividpapps.fluxdl.data.toUnified
+import com.deividpapps.fluxdl.data.hlsItemKey
+import com.deividpapps.fluxdl.data.toUnifiedHls
 import com.deividpapps.fluxdl.data.torrentItemKey
 import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
@@ -72,10 +74,11 @@ import com.deividpapps.fluxdl.data.maskSensitiveHeaders
 import org.json.JSONObject
 
 /**
- * Detalhe único da lista: mesma tela para HTTP e torrent, com
+ * Detalhe único da lista: mesma tela para HTTP, torrent e HLS, com
  * seções condicionais por tipo (segmentos/SHA/headers/URL no HTTP;
- * peers/seed/arquivos/ratio no torrent). [itemKey] é a chave da
- * lista única (http:<id> / torrent:<id>).
+ * peers/seed/arquivos/ratio no torrent; segmentos/formato no HLS,
+ * sem atualizar link). [itemKey] é a chave da lista única
+ * (http:<id> / torrent:<id> / hls:<id>).
  */
 @Composable
 fun DetailsScreen(
@@ -86,11 +89,20 @@ fun DetailsScreen(
     onBack: () -> Unit = {},
     onFeedback: (String) -> Unit = {}
 ) {
-    val httpItem = if (itemKey.startsWith("torrent:")) {
-        null
-    } else {
+    // Sem prefixo = id HTTP cru gravado por versão anterior.
+    val httpItem = if (!itemKey.startsWith("torrent:") &&
+        !itemKey.startsWith("hls:")
+    ) {
         val id = itemKey.removePrefix("http:")
         state.downloads.firstOrNull { it.id == id }
+    } else {
+        null
+    }
+    val hlsItem = if (itemKey.startsWith("hls:")) {
+        val id = itemKey.removePrefix("hls:")
+        state.hlsDownloads.firstOrNull { it.id == id }
+    } else {
+        null
     }
     val torrentItem = if (itemKey.startsWith("torrent:")) {
         val id = itemKey.removePrefix("torrent:").toLongOrNull()
@@ -100,6 +112,9 @@ fun DetailsScreen(
     }
     when {
         httpItem != null -> HttpDetails(state, vm, httpItem, onOpenFile, onBack)
+        hlsItem != null -> HttpDetails(
+            state, vm, hlsItem, onOpenFile, onBack, isHls = true
+        )
         torrentItem != null -> TorrentDetails(
             state, vm, torrentItem, onBack, onFeedback
         )
@@ -138,11 +153,14 @@ private fun HttpDetails(
     vm: FluxViewModel,
     item: UiDownload,
     onOpenFile: (UiDownload) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    isHls: Boolean = false
 ) {
     // Mapa de segmentos vivo enquanto baixa: carregar uma vez só
-    // congelava o mapa no instante em que a tela abriu.
+    // congelava o mapa no instante em que a tela abriu. HLS não tem
+    // mapa de chunks: o resumo de segmentos abaixo é a verdade dele.
     LaunchedEffect(item.id, item.status) {
+        if (isHls) return@LaunchedEffect
         vm.loadChunkMap(item.id)
         while (item.isActive) {
             kotlinx.coroutines.delay(1_000)
@@ -155,24 +173,37 @@ private fun HttpDetails(
     var deleteFile by remember { mutableStateOf(false) }
 
     UnifiedDetailLayout(
-        item = item.toUnified(),
+        item = if (isHls) item.toUnifiedHls() else item.toUnified(),
         segments = item.segmentsTotal,
         errorText = item.error?.let { humanizeEngineText(it) },
         infoText = item.message?.let { humanizeEngineText(it) },
         headerExtra = {
             Spacer(Modifier.height(8.dp))
             Text(
-                text = stringResource(
-                    R.string.current_connections,
-                    item.connectionsActive, item.connections
-                ),
+                text = if (isHls) {
+                    stringResource(
+                        R.string.segments_summary,
+                        item.segmentsDone, item.segmentsTotal
+                    )
+                } else {
+                    stringResource(
+                        R.string.current_connections,
+                        item.connectionsActive, item.connections
+                    )
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )
         },
         sections = {
             SectionCard(title = stringResource(R.string.connection_map)) {
-                SpeedLineGraph(state.histories[httpItemKey(item.id)].orEmpty(), Modifier.padding(bottom = 8.dp))
+                SpeedLineGraph(
+                    state.histories[
+                        if (isHls) hlsItemKey(item.id)
+                        else httpItemKey(item.id)
+                    ].orEmpty(),
+                    Modifier.padding(bottom = 8.dp)
+                )
                 // Só o mapa DESTE download (troca de tela não mostra o anterior).
                 val chunks = if (state.chunksOwnerId == item.id) {
                     state.chunks
@@ -261,22 +292,35 @@ private fun HttpDetails(
                     stringResource(R.string.folder),
                     folderDisplayName(item.outputUri, item.outputPath)
                 )
-                InfoRow(
-                    stringResource(R.string.connections),
-                    "${item.connections} (${if (item.supportsRanges) stringResource(R.string.ranges_yes) else stringResource(R.string.ranges_no)})"
-                )
-                InfoRow("ETag", item.etag ?: "—")
-                InfoRow("Last-Modified", item.lastModified ?: "—")
-                InfoRow("SHA-256", item.actualSha256 ?: item.expectedSha256 ?: "—")
-                InfoRow(
-                    stringResource(R.string.priority),
-                    when (item.priority) {
-                        1 -> stringResource(R.string.priority_high)
-                        -1 -> stringResource(R.string.priority_low)
-                        else -> stringResource(R.string.priority_normal)
-                    }
-                )
-                if (item.scheduledAtMs > 0) {
+                if (isHls) {
+                    // Formato/qualidade/duração vão no log abaixo;
+                    // ETag/SHA/prioridade são do motor HTTP e não
+                    // fingimos que existem aqui.
+                    InfoRow(
+                        stringResource(R.string.segments_summary_label),
+                        stringResource(
+                            R.string.segments_summary,
+                            item.segmentsDone, item.segmentsTotal
+                        )
+                    )
+                } else {
+                    InfoRow(
+                        stringResource(R.string.connections),
+                        "${item.connections} (${if (item.supportsRanges) stringResource(R.string.ranges_yes) else stringResource(R.string.ranges_no)})"
+                    )
+                    InfoRow("ETag", item.etag ?: "—")
+                    InfoRow("Last-Modified", item.lastModified ?: "—")
+                    InfoRow("SHA-256", item.actualSha256 ?: item.expectedSha256 ?: "—")
+                    InfoRow(
+                        stringResource(R.string.priority),
+                        when (item.priority) {
+                            1 -> stringResource(R.string.priority_high)
+                            -1 -> stringResource(R.string.priority_low)
+                            else -> stringResource(R.string.priority_normal)
+                        }
+                    )
+                }
+                if (!isHls && item.scheduledAtMs > 0) {
                     InfoRow(
                         stringResource(R.string.schedule),
                         java.text.DateFormat.getDateTimeInstance().format(item.scheduledAtMs)
@@ -352,7 +396,9 @@ private fun HttpDetails(
                 else -> Unit
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
+                // HLS sem atualizar link: qualidade/segmentos nascem
+                // da playlist; baixar de novo é pela página.
+                if (!isHls) FilledTonalButton(
                     onClick = { showUpdate = true },
                     // Concluído: atualizar o link reenfileirava e baixava
                     // de novo por cima do arquivo pronto.
@@ -415,7 +461,7 @@ private fun HttpDetails(
         dialogs = {
         // Se concluiu com o diálogo aberto, não confirma por cima do
         // arquivo pronto (o botão já desabilita em COMPLETED).
-        if (showUpdate && item.status != "COMPLETED") {
+        if (showUpdate && !isHls && item.status != "COMPLETED") {
             UpdateLinkDialog(
                 initialUrl = item.url,
                 onDismiss = { showUpdate = false },
@@ -713,6 +759,10 @@ private fun UnifiedDetailLayout(
                             if (item.kind == ItemKind.TORRENT) {
                                 Spacer(Modifier.width(6.dp))
                                 TorrentKindChip()
+                            }
+                            if (item.kind == ItemKind.HLS) {
+                                Spacer(Modifier.width(6.dp))
+                                HlsKindChip()
                             }
                         }
                     }

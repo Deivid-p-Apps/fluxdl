@@ -36,6 +36,7 @@ class BootReceiver : BroadcastReceiver() {
                 DownloadRuntime.resumeIncomplete(appContext, includePaused = true)
                 DownloadRuntime.ensureBackground(appContext, force = true)
                 TorrentRuntime.startIfPersisted(appContext).join()
+                HlsRuntime.startIfPersisted(appContext).join()
             } catch (e: Exception) {
                 Log.w(TAG, "retomada no boot falhou", e)
             } finally {
@@ -61,9 +62,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
             try {
                 DownloadRuntime.init(appContext)
                 val repo = DownloadRuntime.repository(appContext)
-                val result = when (action) {
-                    ACTION_PAUSE -> runCatching { repo.pause(id) }
-                    ACTION_RESUME -> runCatching { repo.resume(id) }
+                val isHls = com.deividpapps.fluxdl.data.isHlsDownloadId(id)
+                if (isHls) HlsRuntime.startIfPersisted(appContext).join()
+                val result = when {
+                    isHls && action == ACTION_PAUSE ->
+                        runCatching { HlsRuntime.pause(id) }
+                    isHls && action == ACTION_RESUME ->
+                        runCatching { HlsRuntime.resume(id) }
+                    isHls -> runCatching { HlsRuntime.cancel(id) }
+                    action == ACTION_PAUSE -> runCatching { repo.pause(id) }
+                    action == ACTION_RESUME -> runCatching { repo.resume(id) }
                     else -> runCatching { repo.cancel(id) }
                 }
                 result.onFailure { e ->

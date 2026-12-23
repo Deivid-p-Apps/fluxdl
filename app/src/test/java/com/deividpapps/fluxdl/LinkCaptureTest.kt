@@ -114,6 +114,14 @@ class LinkCaptureTest {
                 clip, true, emptySet(), emptySet(), setOf(offer.dedupeKey)
             )
         )
+        // HLS já em download: dedupe só pelo hash da fonte (sem URL
+        // com token guardada) também não reoferece.
+        assertNull(
+            clipboardOffer(
+                clip, true, emptySet(), emptySet(),
+                setOf("sha256:" + offer.hash)
+            )
+        )
         // Magnet também é oferecido.
         assertEquals(
             CapturedLinkKind.MAGNET,

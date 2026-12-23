@@ -784,8 +784,14 @@ private fun StorageSettings(
             // Destrutivo de verdade (apaga os ARQUIVOS concluídos):
             // nunca em um toque só, e nomeando quantos são.
             var showClearCompletedConfirm by rememberSaveable { mutableStateOf(false) }
-            val completedCount = state.downloads.count { it.isFinished } +
+            // Conta os TRÊS tipos: o ViewModel apaga também o HLS
+            // concluído com o arquivo — a confirmação nomeia cada um.
+            val completedHttp = state.downloads.count { it.isFinished }
+            val completedHls = state.hlsDownloads.count { it.isFinished }
+            val completedTorrents =
                 state.torrents.count { it.status == "FINISHED" }
+            val completedCount =
+                completedHttp + completedHls + completedTorrents
             val emptyMsg = stringResource(R.string.clear_completed_empty)
             OutlinedButton(
                 onClick = {
@@ -811,7 +817,10 @@ private fun StorageSettings(
                         Text(
                             stringResource(
                                 R.string.clear_completed_message,
-                                completedCount
+                                completedCount,
+                                completedHttp,
+                                completedHls,
+                                completedTorrents
                             )
                         )
                     },

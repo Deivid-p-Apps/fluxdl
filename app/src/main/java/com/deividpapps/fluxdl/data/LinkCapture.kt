@@ -369,15 +369,26 @@ fun clipboardOfferForLink(
     if (!enabled || link == null) return null
     if (link.hash in ignoredHashes) return null
     if (link.hash in sessionSeenHashes) return null
-    if (link.dedupeKey in existingDedupeKeys) return null
+    if (link.isExistingIn(existingDedupeKeys)) return null
     return link
 }
 
 /**
+ * Link já existe? Pela chave de dedupe ou pelo hash dela
+ * ("sha256:<hash>") — o HLS guarda só o hash da fonte, nunca a URL
+ * com token, e mesmo assim o clipboard não reoferece o m3u8.
+ */
+fun CapturedLink.isExistingIn(existingDedupeKeys: Set<String>): Boolean =
+    dedupeKey in existingDedupeKeys ||
+        ("sha256:" + hash) in existingDedupeKeys
+
+/**
  * Texto de exportação: um link http(s) por linha, deduplicado pela
  * mesma chave da importação (exportar e reimportar não duplica).
- * Magnet não entra: a lista exportada é a dos downloads HTTP; torrent
- * tem fluxo próprio. Quem chama confirma com o usuário antes, porque
+ * Magnet e HLS não entram: a lista exportada é a dos downloads HTTP;
+ * torrent tem fluxo próprio e a fonte HLS guardada é só exibível
+ * (sem token, não reconstrói o download). Quem chama declara os
+ * excluídos e confirma com o usuário antes, porque
  * link pode carregar token de acesso.
  */
 fun exportLinksText(urls: List<String>): String {

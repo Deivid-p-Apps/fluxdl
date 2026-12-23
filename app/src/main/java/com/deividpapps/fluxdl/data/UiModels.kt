@@ -30,7 +30,13 @@ data class UiDownload(
     val scheduledAtMs: Long,
     val segmentsTotal: Int,
     val segmentsDone: Int,
-    val logText: String
+    val logText: String,
+    /**
+     * SHA-256 das chaves de dedupe da fonte (HLS): permite ao
+     * clipboard/importação reconhecer o link já em download sem
+     * guardar a URL com token na projeção da UI.
+     */
+    val sourceDedupeHashes: List<String> = emptyList()
 ) {
     val category: DownloadCategory get() = categoryOf(fileName)
     val percent: Float

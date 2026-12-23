@@ -247,6 +247,7 @@ fun BrowserScreen(
     val addressFieldLabel = stringResource(R.string.browser_address_label)
     val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
     val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
+    val hlsAddedMsg = stringResource(R.string.hls_added)
     val dataClearedMsg = stringResource(R.string.settings_history_cleared)
     val permissionDeniedFmt =
         stringResource(R.string.browser_permission_denied)
@@ -3434,6 +3435,7 @@ fun BrowserScreen(
 
     if (visible && showVideos) {
         VideosSheet(
+            vm = vm,
             videos = detectedVideos,
             headersFor = { video ->
                 buildHeadersFor(
@@ -3464,6 +3466,10 @@ fun BrowserScreen(
                 ) {
                     showMessage(pendingLimitMsg)
                 }
+            },
+            onHlsAdded = {
+                showVideos = false
+                showMessage(hlsAddedMsg)
             }
         )
     }

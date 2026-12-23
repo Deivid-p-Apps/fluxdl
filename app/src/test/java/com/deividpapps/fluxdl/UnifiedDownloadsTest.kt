@@ -10,7 +10,10 @@ import com.deividpapps.fluxdl.data.UnifiedItem
 import com.deividpapps.fluxdl.data.applyUnifiedFilters
 import com.deividpapps.fluxdl.data.batchPlan
 import com.deividpapps.fluxdl.data.classifyNewDownloadInput
+import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.hlsItemKey
 import com.deividpapps.fluxdl.data.httpItemKey
+import com.deividpapps.fluxdl.data.toUnifiedHls
 import com.deividpapps.fluxdl.data.isPinnedKey
 import com.deividpapps.fluxdl.data.primaryActionFor
 import com.deividpapps.fluxdl.data.torrentItemKey
@@ -217,5 +220,66 @@ class UnifiedDownloadsTest {
             NewDownloadKind.UNKNOWN,
             classifyNewDownloadInput("magnet:?dn=sem-hash").kind
         )
+    }
+
+    @Test
+    fun hlsIsThirdKindInUnifiedList() {
+        val hls = UnifiedItem(
+            key = hlsItemKey("hls-abc"), kind = ItemKind.HLS,
+            name = "video.ts", status = "DOWNLOADING",
+            totalBytes = 3000, doneBytes = 1000, downloadBps = 500,
+            uploadBps = 0, etaSeconds = 4, createdAtMs = 70,
+            category = DownloadCategory.VIDEO,
+            searchText = "video.ts https://cdn.example.com/v/master.m3u8",
+            error = null
+        )
+        val all = mixed + hls
+        fun keys(filter: DownloadFilter) = applyUnifiedFilters(
+            all, filter, null, "", SortMode.RECENT
+        ).map { it.key }.toSet()
+        assertTrue("hls:hls-abc" in keys(DownloadFilter.ALL))
+        assertTrue("hls:hls-abc" in keys(DownloadFilter.DOWNLOADING))
+        // Filtro Torrent é só torrent; HLS não vaza para ele.
+        assertFalse("hls:hls-abc" in keys(DownloadFilter.TORRENT))
+        // Ação primária e lote iguais ao HTTP (pausar/retomar/abrir).
+        assertEquals(PrimaryAction.PAUSE, primaryActionFor(hls))
+        assertEquals(
+            PrimaryAction.OPEN,
+            primaryActionFor(hls.copy(status = "COMPLETED"))
+        )
+        assertEquals(
+            PrimaryAction.RETRY,
+            primaryActionFor(hls.copy(status = "FAILED"))
+        )
+        val plan = batchPlan(
+            listOf(hls, hls.copy(key = "hls:hls-def", status = "PAUSED")),
+            setOf("hls:hls-abc", "hls:hls-def")
+        )
+        assertEquals(listOf("hls:hls-abc"), plan.pauseKeys)
+        assertEquals(listOf("hls:hls-def"), plan.resumeKeys)
+        assertEquals(2, plan.deleteKeys.size)
+    }
+
+    @Test
+    fun hlsProjectionKeepsSegmentsIdentity() {
+        val download = UiDownload(
+            id = "hls-abc", url = "https://cdn.example.com/v/master.m3u8",
+            fileName = "video.ts", status = "DOWNLOADING",
+            totalBytes = 3000, downloadedBytes = 1000, speedBps = 500,
+            etaSeconds = 4, supportsRanges = true, etag = null,
+            lastModified = null, connections = 1, connectionsActive = 1,
+            priority = 0, perItemSpeedBps = 0, error = null,
+            message = "Vídeo HLS em partes: segmento 3 de 9",
+            outputUri = null, outputPath = null, expectedSha256 = null,
+            actualSha256 = null, headersJson = "{}", createdAtMs = 70,
+            scheduledAtMs = 0, segmentsTotal = 9, segmentsDone = 3,
+            logText = ""
+        )
+        val item = download.toUnifiedHls()
+        assertEquals("hls:hls-abc", item.key)
+        assertEquals(ItemKind.HLS, item.kind)
+        assertEquals(DownloadCategory.VIDEO, item.category)
+        assertTrue(item.isActive)
+        assertFalse(item.searchText.contains("token"))
     }
 }

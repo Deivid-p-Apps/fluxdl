@@ -51,7 +51,11 @@ class DownloadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val initial = DownloadNotifications.build(
             this, DownloadRuntime.snapshots.value,
-            DownloadRuntime.settingsStore?.current?.notifications ?: true
+            DownloadRuntime.settingsStore?.current?.notifications ?: true,
+            TorrentRuntime.notificationSummary(),
+            HlsRuntime.notificationSummary(),
+            HlsRuntime.notificationActionId(),
+            HlsRuntime.notificationQueuedCount()
         )
         if (!startForegroundCompat(initial)) {
             Log.w(TAG, "startForeground falhou nas duas tentativas; parando serviço")
@@ -64,9 +68,10 @@ class DownloadForegroundService : Service() {
                 DownloadRuntime.init(applicationContext)
                 combine(
                     DownloadRuntime.snapshots,
-                    TorrentRuntime.snapshots
-                ) { http, torrents -> http to torrents }
-                    .distinctUntilChangedBy { (list, torrents) ->
+                    TorrentRuntime.snapshots,
+                    HlsRuntime.downloads
+                ) { http, torrents, hls -> Triple(http, torrents, hls) }
+                    .distinctUntilChangedBy { (list, torrents, hls) ->
                         // Status + percentual: progresso atualiza a
                         // notificação sem postar a cada snapshot do motor.
                         list.map { snap ->
@@ -78,9 +83,11 @@ class DownloadForegroundService : Service() {
                             Triple(snap.id, snap.status, pct)
                         }.toSet() to torrents.map {
                             listOf(it.id, it.status, it.progressBytes, it.downloadBps / 1024, it.uploadBps / 1024, it.peersLive)
+                        }.toSet() to hls.map {
+                            listOf(it.id, it.status, it.segmentsDone)
                         }.toSet()
                     }
-                    .collect { (list, torrents) ->
+                    .collect { (list, torrents, hls) ->
                         // Decisão pelos dados do combine, nunca por
                         // StateFlow lido fora (valor velho parava o
                         // FGS com torrent ativo ou nunca parava).
@@ -88,7 +95,8 @@ class DownloadForegroundService : Service() {
                             torrents.none {
                                 com.deividpapps.fluxdl.data
                                     .isTorrentActive(it.status)
-                            }) {
+                            } &&
+                            hls.none { isPendingStatus(it.status) }) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         } else {
@@ -96,7 +104,10 @@ class DownloadForegroundService : Service() {
                                 applicationContext, list,
                                 DownloadRuntime.settingsStore?.current
                                     ?.notifications ?: true,
-                                TorrentRuntime.notificationSummary(torrents)
+                                TorrentRuntime.notificationSummary(torrents),
+                                HlsRuntime.notificationSummary(),
+                                HlsRuntime.notificationActionId(),
+                                HlsRuntime.notificationQueuedCount()
                             )
                         }
                     }

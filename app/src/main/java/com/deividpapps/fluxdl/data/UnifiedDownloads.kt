@@ -3,18 +3,22 @@ package com.deividpapps.fluxdl.data
 import java.util.Locale
 
 /**
- * Lista única: HTTP e torrent lado a lado na interface, motores
- * separados por dentro (Rust HTTP x librqbit). Aqui vive só a
+ * Lista única: HTTP, torrent e HLS lado a lado na interface, motores
+ * separados por dentro (Rust HTTP x librqbit x HlsRuntime Kotlin).
+ * Aqui vive só a
  * projeção comum que a lista/detalhe enxergam e as regras puras de
  * filtro, busca, ordenação e lote misto — testadas em JVM, sem
  * Android nem UniFFI. Quem executa continua sendo cada motor.
  */
 
-enum class ItemKind { HTTP, TORRENT }
+enum class ItemKind { HTTP, TORRENT, HLS }
 
 /** Chave única na lista/seleção: id HTTP e id torrent nunca colidem. */
 fun httpItemKey(id: String): String = "http:$id"
 fun torrentItemKey(id: Long): String = "torrent:$id"
+
+/** Id HLS já nasce "hls-<uuid>"; a chave só prefixa o tipo. */
+fun hlsItemKey(id: String): String = "hls:$id"
 
 /**
  * Projeção comum de um item da lista única. [status] é o status cru
@@ -135,7 +139,7 @@ fun isPinnedKey(pinnedIds: Set<String>, key: String): Boolean =
 enum class PrimaryAction { PAUSE, RESUME, RETRY, OPEN, NONE }
 
 fun primaryActionFor(item: UnifiedItem): PrimaryAction = when (item.kind) {
-    ItemKind.HTTP -> when (item.status) {
+    ItemKind.HTTP, ItemKind.HLS -> when (item.status) {
         "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" ->
             PrimaryAction.PAUSE
         "PAUSED" -> PrimaryAction.RESUME
@@ -156,7 +160,7 @@ fun primaryActionFor(item: UnifiedItem): PrimaryAction = when (item.kind) {
 
 /** Pode pausar neste estado? (lote não conta quem já está parado) */
 fun canPause(item: UnifiedItem): Boolean = when (item.kind) {
-    ItemKind.HTTP -> item.status in
+    ItemKind.HTTP, ItemKind.HLS -> item.status in
         setOf("QUEUED", "SCHEDULED", "DOWNLOADING", "VERIFYING")
     ItemKind.TORRENT -> item.status in
         setOf("LIVE", "INITIALIZING", "SEEDING")
@@ -168,14 +172,14 @@ fun canPause(item: UnifiedItem): Boolean = when (item.kind) {
  * aviso de cada um — semear continua sendo ação individual.
  */
 fun canResumeInBatch(item: UnifiedItem): Boolean = when (item.kind) {
-    ItemKind.HTTP -> item.status in setOf("PAUSED", "FAILED", "CANCELLED")
+    ItemKind.HTTP, ItemKind.HLS -> item.status in setOf("PAUSED", "FAILED", "CANCELLED")
     ItemKind.TORRENT -> item.status in setOf("PAUSED", "ERROR")
 }
 
 /**
  * Plano de lote misto: quais chaves pausar/retomar/excluir, já
  * filtradas por estado. Quem executa roteia pela chave
- * (http: -> motor HTTP, torrent: -> librqbit).
+ * (http: -> motor HTTP, torrent: -> librqbit, hls: -> HlsRuntime).
  */
 data class BatchPlan(
     val pauseKeys: List<String>,
@@ -235,6 +239,28 @@ fun isInfoHash(text: String): Boolean {
 fun UiDownload.toUnified(): UnifiedItem = UnifiedItem(
     key = httpItemKey(id),
     kind = ItemKind.HTTP,
+    name = fileName,
+    status = status,
+    totalBytes = totalBytes,
+    doneBytes = downloadedBytes,
+    downloadBps = if (isActive) speedBps else 0L,
+    uploadBps = 0L,
+    etaSeconds = etaSeconds,
+    createdAtMs = createdAtMs,
+    category = category,
+    searchText = "$fileName $url",
+    error = error ?: message
+)
+
+/**
+ * Projeção do download HLS para a lista única: mesmo card/detalhe do
+ * HTTP (o [UiDownload] do HlsRuntime já traz segmentos/progresso),
+ * tipo marcado para chip/roteamento. A URL aqui é a exibível (sem
+ * query/token), então a busca nunca expõe segredo.
+ */
+fun UiDownload.toUnifiedHls(): UnifiedItem = UnifiedItem(
+    key = hlsItemKey(id),
+    kind = ItemKind.HLS,
     name = fileName,
     status = status,
     totalBytes = totalBytes,

@@ -85,6 +85,7 @@ class DownloadJobService : JobService() {
         run.scope = jobScope
         jobScope.launch {
             try {
+                HlsRuntime.startIfPersisted(applicationContext).join()
                 val engine = DownloadRuntime.init(applicationContext)
                 if (engine == null) {
                     // Motor não subiu: pedir reagendamento com backoff em vez
@@ -95,7 +96,8 @@ class DownloadJobService : JobService() {
                 while (isActive) {
                     val list = DownloadRuntime.snapshots.value
                     if (list.none { isPendingStatus(it.status) } &&
-                            !TorrentRuntime.hasActive.value) {
+                            !TorrentRuntime.hasActive.value &&
+                            !HlsRuntime.hasActive.value) {
                         finish(run, wantsReschedule = false)
                         return@launch
                     }
@@ -170,14 +172,18 @@ class DownloadJobService : JobService() {
             list.joinToString("|") {
                 "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
                     "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
-            } + "#" + (TorrentRuntime.notificationSummary() ?: "")
+            } + "#" + (TorrentRuntime.notificationSummary() ?: "") +
+                "#" + (HlsRuntime.notificationSummary() ?: "")
         }
         if (signature == run.lastNotificationSignature) return true
         val notification = try {
             DownloadNotifications.build(
                 this, list,
                 showProgress,
-                TorrentRuntime.notificationSummary()
+                TorrentRuntime.notificationSummary(),
+                HlsRuntime.notificationSummary(),
+                HlsRuntime.notificationActionId(),
+                HlsRuntime.notificationQueuedCount()
             )
         } catch (e: Exception) {
             Log.w(TAG, "build da notificação falhou; usando mínima", e)
