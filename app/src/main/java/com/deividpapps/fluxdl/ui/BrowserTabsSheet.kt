@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -65,6 +66,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.text.KeyboardOptions
@@ -99,6 +102,9 @@ internal fun TabsGridSheet(
     tabs: List<BrowserTabState>,
     activeId: String,
     thumbnails: Map<String, Bitmap>,
+    // Pendências aguardando decisão por guia: badge no cartão da guia
+    // dona (guia de fundo com pendência não espera invisível).
+    pendingCounts: Map<String, Int> = emptyMap(),
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit,
     onClose: (String) -> Unit,
@@ -166,6 +172,7 @@ internal fun TabsGridSheet(
                             tab = tab,
                             selected = tab.id == activeId,
                             thumbnail = thumbnails[tab.id],
+                            pendingCount = pendingCounts[tab.id] ?: 0,
                             onSelect = { onSelect(tab.id) },
                             onClose = { onClose(tab.id) }
                         )
@@ -187,6 +194,7 @@ private fun TabCard(
     tab: BrowserTabState,
     selected: Boolean,
     thumbnail: Bitmap?,
+    pendingCount: Int = 0,
     onSelect: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -280,6 +288,28 @@ private fun TabCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (pendingCount > 0) {
+                    val pendingDescription = stringResource(
+                        R.string.browser_pending_badge_description,
+                        pendingCount
+                    )
+                    Badge(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .semantics {
+                                contentDescription = pendingDescription
+                            }
+                    ) {
+                        Text(
+                            if (pendingCount > 99) {
+                                "99+"
+                            } else {
+                                pendingCount.toString()
+                            }
                         )
                     }
                 }

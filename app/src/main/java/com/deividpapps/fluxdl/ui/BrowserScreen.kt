@@ -103,12 +103,24 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.AppSettings
 import com.deividpapps.fluxdl.data.BROWSER_MAX_TABS
-import com.deividpapps.fluxdl.data.BROWSER_USER_NAV_CHAIN_MS
+import com.deividpapps.fluxdl.data.BROWSER_PENDING_TTL_MS
+import com.deividpapps.fluxdl.data.BrowserDownloadDisposition
 import com.deividpapps.fluxdl.data.BrowserLiveSnapshot
-import com.deividpapps.fluxdl.data.BrowserPopupDisposition
+import com.deividpapps.fluxdl.data.BrowserPendingEnqueueAction
+import com.deividpapps.fluxdl.data.BrowserPendingKind
+import com.deividpapps.fluxdl.data.BrowserPopupLimiter
+import com.deividpapps.fluxdl.data.BrowserPopupOutcome
 import com.deividpapps.fluxdl.data.BrowserTabState
 import com.deividpapps.fluxdl.data.BrowserTabsState
-import com.deividpapps.fluxdl.data.browserPopupDisposition
+import com.deividpapps.fluxdl.data.browserDownloadDisposition
+import com.deividpapps.fluxdl.data.browserPendingCountsByTab
+import com.deividpapps.fluxdl.data.browserPendingDownloadEnqueueDecision
+import com.deividpapps.fluxdl.data.browserPopupOutcome
+import com.deividpapps.fluxdl.data.canEnqueueBrowserPending
+import com.deividpapps.fluxdl.data.frontBrowserPendingKind
+import com.deividpapps.fluxdl.data.isBrowserUserNavChainActive
+import com.deividpapps.fluxdl.data.pruneExpiredBrowserPendings
+import com.deividpapps.fluxdl.data.shouldStampUserNavigation
 import com.deividpapps.fluxdl.data.DetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideo
 import com.deividpapps.fluxdl.data.addDetectedVideos
@@ -144,6 +156,7 @@ import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.rawSchemeFromUrl
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 
 /**
@@ -153,9 +166,13 @@ import java.util.Locale
  * bloqueado na sub-requisição, popup sem gesto barrado, app externo só com
  * confirmação, contador de bloqueados no menu.
  *
- * Downloads nunca passam pelo WebView: interceptamos o pedido, montamos
- * User-Agent + Cookie + Referer e abrimos a folha de confirmação (que sonda
- * o servidor e obtém o nome real antes de enfileirar no motor Rust).
+ * Downloads nunca passam pelo WebView: interceptamos o pedido e abrimos
+ * a folha de confirmação (que sonda o servidor e obtém o nome real antes
+ * de enfileirar no motor Rust). Download automático/cross-host/popunder
+ * confirma ANTES da folha e de qualquer probe, e o Cookie só é
+ * recapturado no momento da confirmação — nada consome URL de uso único
+ * nem vaza Cookie/Referer pra destino não aprovado. Popup idem: destino
+ * capturado sem rede, decisão do usuário primeiro.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
@@ -183,6 +200,7 @@ fun BrowserScreen(
     val externalFailedMsg = stringResource(R.string.browser_external_failed)
     val addressFieldLabel = stringResource(R.string.browser_address_label)
     val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
+    val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
 
     val startUrl = remember(initialUrl) { normalizeBrowserInput(initialUrl.orEmpty()) }
     // Guias restauradas do processo anterior (URL/título/desktop por guia);
@@ -274,6 +292,8 @@ fun BrowserScreen(
     // Pendências em fila POR GUIA: diálogo/folha só aparece com o navegador
     // visível; oculto, espera (nunca vaza sobre a Home do app) e fechar a
     // guia dona limpa as dela. Uma guia não sobrescreve a pendência da outra.
+    // Fila com teto (por guia e global) e TTL: rajada de anúncio não lota
+    // a fila e pendência esquecida vence sozinha (badge some junto).
     var pendingDownloads by remember {
         mutableStateOf<List<PendingBrowserDownload>>(emptyList())
     }
@@ -283,6 +303,8 @@ fun BrowserScreen(
     var pendingCrossHosts by remember {
         mutableStateOf<List<PendingCrossHost>>(emptyList())
     }
+    // Teto global de WebViews de captura de popup vivas (todas as guias).
+    val popupLimiter = remember { BrowserPopupLimiter() }
     // Contador atômico: shouldInterceptRequest roda em thread de fundo e
     // bloquear dezenas de recursos não pode postar pra main a cada um. O
     // total agregado é lido quando o menu abre.
@@ -329,32 +351,172 @@ fun BrowserScreen(
     fun isTabAlive(tabId: String): Boolean =
         tabId !in closedTabIds && tabById(tabId) != null
 
-    fun enqueueDownload(download: PendingBrowserDownload) {
-        if (!isTabAlive(download.tabId)) return
-        if (pendingDownloads.any {
-                it.tabId == download.tabId && it.url == download.url
-            }
-        ) {
-            return
+    fun countBlocked() {
+        blockedCounter.incrementAndGet()
+    }
+
+    /**
+     * Um pendente por vez na guia ativa: o tipo cuja pendência mais
+     * antiga chegou primeiro é o da frente (diálogo OU folha); os outros
+     * esperam na fila. Null = nada pendente na guia ativa.
+     */
+    fun frontPendingKind(): BrowserPendingKind? {
+        val activeId = tabsState.activeId
+        return frontBrowserPendingKind(
+            crossHostOldestAtMs = pendingCrossHosts
+                .firstOrNull { it.tabId == activeId }?.enqueuedAtMs,
+            externalOldestAtMs = pendingExternals
+                .firstOrNull { it.tabId == activeId }?.enqueuedAtMs,
+            downloadOldestAtMs = pendingDownloads
+                .firstOrNull { it.tabId == activeId }?.enqueuedAtMs
+        )
+    }
+
+    /** Pendências por guia (badge da grade e da barra de guias). */
+    fun pendingCountsByTab(): Map<String, Int> = browserPendingCountsByTab(
+        pendingDownloads.map { it.tabId },
+        pendingExternals.map { it.tabId },
+        pendingCrossHosts.map { it.tabId }
+    )
+
+    /**
+     * Poda pendências vencidas (TTL). A da frente na guia ativa visível
+     * é protegida: TTL derruba quem espera, não o diálogo/folha que o
+     * usuário está vendo. Oculto ou em guia de fundo, vence normal.
+     */
+    fun pruneExpiredPendings(nowMs: Long = SystemClock.elapsedRealtime()) {
+        val front = if (liveState.snapshot().visible) {
+            frontPendingKind()
+        } else {
+            null
         }
-        pendingDownloads = pendingDownloads + download
+        val activeId = tabsState.activeId
+        val frontCross = if (front == BrowserPendingKind.CROSS_HOST) {
+            pendingCrossHosts.firstOrNull { it.tabId == activeId }
+        } else {
+            null
+        }
+        val frontExternal = if (front == BrowserPendingKind.EXTERNAL) {
+            pendingExternals.firstOrNull { it.tabId == activeId }
+        } else {
+            null
+        }
+        val frontDownload = if (front == BrowserPendingKind.DOWNLOAD) {
+            pendingDownloads.firstOrNull { it.tabId == activeId }
+        } else {
+            null
+        }
+        pendingCrossHosts = pruneExpiredBrowserPendings(
+            pendingCrossHosts, nowMs, { it.enqueuedAtMs }
+        ) { it === frontCross }
+        pendingExternals = pruneExpiredBrowserPendings(
+            pendingExternals, nowMs, { it.enqueuedAtMs }
+        ) { it === frontExternal }
+        pendingDownloads = pruneExpiredBrowserPendings(
+            pendingDownloads, nowMs, { it.enqueuedAtMs }
+        ) { it === frontDownload }
+    }
+
+    /**
+     * Enfileira download com poda + teto. True = entrou (ou já estava,
+     * dedupe); false = fila cheia/guia morta (quem chamou avisa ou conta
+     * como bloqueado, conforme foi ação do usuário ou da página). Fila
+     * cheia de automáticos não recusa ação explícita do usuário: o
+     * automático mais antigo é despejado (contado como bloqueado), nunca
+     * o que está exibido na frente.
+     */
+    fun enqueueDownload(download: PendingBrowserDownload): Boolean {
+        if (!isTabAlive(download.tabId)) return false
+        pruneExpiredPendings()
+        // A exibida na frente nunca é despejada debaixo do usuário.
+        val frontDownload = if (
+            liveState.snapshot().visible &&
+            frontPendingKind() == BrowserPendingKind.DOWNLOAD
+        ) {
+            pendingDownloads.firstOrNull { it.tabId == tabsState.activeId }
+        } else {
+            null
+        }
+        val decision = browserPendingDownloadEnqueueDecision(
+            pendings = pendingDownloads,
+            tabId = download.tabId,
+            url = download.url,
+            incomingNeedsConfirmation = download.needsConfirmation,
+            tabIdOf = { it.tabId },
+            urlOf = { it.url },
+            needsConfirmationOf = { it.needsConfirmation },
+            enqueuedAtMsOf = { it.enqueuedAtMs }
+        ) { it === frontDownload }
+        val stamped = download.copy(
+            enqueuedAtMs = SystemClock.elapsedRealtime()
+        )
+        return when (decision.action) {
+            BrowserPendingEnqueueAction.ENQUEUE -> {
+                pendingDownloads = pendingDownloads + stamped
+                true
+            }
+            BrowserPendingEnqueueAction.DEDUPE_KEEP -> true
+            BrowserPendingEnqueueAction.DEDUPE_UPGRADE -> {
+                // Ação explícita sobre URL que já esperava confirmação
+                // automática: confirma no lugar (folha direto), sem
+                // diálogo redundante.
+                val index = decision.index ?: return true
+                pendingDownloads = pendingDownloads.mapIndexed { i, pending ->
+                    if (i == index) {
+                        pending.copy(needsConfirmation = false)
+                    } else {
+                        pending
+                    }
+                }
+                true
+            }
+            BrowserPendingEnqueueAction.EVICT_AND_ENQUEUE -> {
+                val index = decision.index ?: return false
+                pendingDownloads = pendingDownloads.filterIndexed { i, _ ->
+                    i != index
+                } + stamped
+                countBlocked()
+                true
+            }
+            BrowserPendingEnqueueAction.REFUSE -> false
+        }
     }
 
     fun enqueueExternal(uri: Uri, tabId: String) {
         if (!isTabAlive(tabId)) return
+        pruneExpiredPendings()
         if (pendingExternals.any { it.tabId == tabId && it.uri == uri }) return
-        pendingExternals = pendingExternals + PendingExternal(uri, tabId)
+        if (!canEnqueueBrowserPending(
+                pendingExternals, tabId, { it.tabId }
+            )
+        ) {
+            countBlocked()
+            return
+        }
+        pendingExternals = pendingExternals + PendingExternal(
+            uri, tabId, SystemClock.elapsedRealtime()
+        )
     }
 
     fun enqueueCrossHost(pending: PendingCrossHost) {
         if (!isTabAlive(pending.tabId)) return
+        pruneExpiredPendings()
         if (pendingCrossHosts.any {
                 it.tabId == pending.tabId && it.url == pending.url
             }
         ) {
             return
         }
-        pendingCrossHosts = pendingCrossHosts + pending
+        if (!canEnqueueBrowserPending(
+                pendingCrossHosts, pending.tabId, { it.tabId }
+            )
+        ) {
+            countBlocked()
+            return
+        }
+        pendingCrossHosts = pendingCrossHosts + pending.copy(
+            enqueuedAtMs = SystemClock.elapsedRealtime()
+        )
     }
 
     /** Fecha pendências da guia (fechamento da dona limpa tudo dela). */
@@ -366,10 +528,6 @@ fun BrowserScreen(
 
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    }
-
-    fun countBlocked() {
-        blockedCounter.incrementAndGet()
     }
 
     fun clipboardTextOrNull(): String? = try {
@@ -609,14 +767,31 @@ fun BrowserScreen(
         if (tabId == tabsState.activeId) resumeTab(tabId)
     }
 
-    fun newTab(url: String? = null, refuseAtLimit: Boolean = false) {
+    /**
+     * Guia nova. [seedUserGesture] propaga gesto/decisão já tomados
+     * (popup mesmo-site com gesto, popup cross-host confirmado pelo
+     * usuário): a guia nasce com o carimbo de navegação do usuário, pra
+     * attachment SEM extensão nessa URL abrir a folha direto em vez de
+     * pedir uma segunda confirmação pelo que já foi decidido. O teto da
+     * cadeia continua contando desse carimbo — redirect não renova.
+     */
+    fun newTab(
+        url: String? = null,
+        refuseAtLimit: Boolean = false,
+        seedUserGesture: Boolean = false
+    ) {
         val id = "tab-" + System.nanoTime().toString(36)
         val tab = BrowserTabState(
             id = id,
             url = url.orEmpty(),
             showHome = url == null,
             webViewCreated = url != null,
-            desktopMode = tabsState.active.desktopMode
+            desktopMode = tabsState.active.desktopMode,
+            lastUserNavAtMs = if (seedUserGesture && url != null) {
+                SystemClock.elapsedRealtime()
+            } else {
+                0L
+            }
         )
         val next = openBrowserTab(tabsState, tab)
         if (next == null) {
@@ -632,7 +807,18 @@ fun BrowserScreen(
         keyboardController?.hide()
         tabsState = next
         syncAddressFor(tab)
-        holderFor(tab.id).lastUsedAtMs = SystemClock.elapsedRealtime()
+        val holder = holderFor(tab.id)
+        holder.lastUsedAtMs = SystemClock.elapsedRealtime()
+        if (seedUserGesture && url != null) {
+            // Holder novo nasce com página vazia e attachment pode não
+            // disparar onPageStarted: sem semear a URL decidida, o
+            // download julgaria contra host nenhum (cross-host) e
+            // reconfirmaria. A semente fica PENDENTE no snapshot (não
+            // em pageUrl, que o beginGeneration da factory zerava) e
+            // só vira página na geração que carregar essa mesma URL;
+            // onPageStarted/redirect atualizam por cima.
+            holder.seedPageUrl(url)
+        }
         enforceLiveWebViewLimit()
         showTabs = false
         showMenu = false
@@ -695,6 +881,27 @@ fun BrowserScreen(
             referer = ref
         )
     }
+
+    /**
+     * Headers da folha de download, montados no momento da confirmação:
+     * Cookie RECAPTURADO do CookieManager agora (cookie capturado no
+     * enqueue envelhece na fila e não vale), User-Agent/Referer guardados
+     * na pendência. Antes da confirmação nenhum Cookie é sequer lido pra
+     * montar header de destino não aprovado.
+     */
+    fun headersForConfirmedDownload(
+        download: PendingBrowserDownload
+    ): Map<String, String> = buildBrowserHeaders(
+        userAgent = download.userAgent
+            ?: holders[download.tabId]?.webView?.settings?.userAgentString,
+        cookie = try {
+            CookieManager.getInstance().getCookie(download.url)
+        } catch (_: Exception) {
+            null
+        },
+        referer = download.referer
+            ?.takeIf { it.isNotBlank() && it != download.url }
+    )
 
     /**
      * Vídeo detectado entra na lista da guia; anúncio/popunder nunca.
@@ -814,6 +1021,15 @@ fun BrowserScreen(
         scanDom(activeId, holders[activeId]?.webView, force = true)
     }
 
+    /**
+     * Download attachment pedido pelo WebView. A decisão vem ANTES de
+     * qualquer folha/probe: clique legítimo mesmo-site abre a folha
+     * direto; automático sem gesto, cross-host, popunder/anúncio, guia
+     * de fundo ou download de popup confirmam primeiro (diálogo nomeando
+     * host + arquivo) — sem consumir URL de uso único e sem enviar
+     * Cookie/Referer. Nenhum Cookie é capturado aqui: ele é recapturado
+     * na confirmação, quando a folha abre.
+     */
     fun onDownloadRequested(
         tabId: String,
         holder: WebViewHolder,
@@ -822,11 +1038,35 @@ fun BrowserScreen(
         userAgent: String?,
         contentDisposition: String?,
         mimeType: String? = null,
-        contentLength: Long = -1L
+        contentLength: Long = -1L,
+        fromPopup: Boolean = false,
+        hasGesture: Boolean = false
     ) {
         if (!holder.isCurrent(generation) || !isTabAlive(tabId)) return
-        if (!isHttpUrl(url)) {
-            toast(blobUnsupportedMsg)
+        // DownloadListener não informa gesto: a evidência é a cadeia de
+        // navegação iniciada pelo usuário (idade contada do gesto
+        // original; redirect não renova) ou o gesto explícito do popup.
+        val lastNav = tabById(tabId)?.lastUserNavAtMs ?: 0L
+        val recentUserGesture = hasGesture ||
+            isBrowserUserNavChainActive(
+                lastNav, SystemClock.elapsedRealtime()
+            )
+        val disposition = browserDownloadDisposition(
+            pageUrl = holder.pageUrl,
+            downloadUrl = url,
+            recentUserGesture = recentUserGesture,
+            fromPopup = fromPopup,
+            ownerPageVisible = liveState.snapshot().isPageVisible(tabId),
+            snapshot = AdBlockFilterStore.snapshot()
+        )
+        if (disposition == BrowserDownloadDisposition.BLOCK) {
+            // blob:/intent: do DownloadListener merece aviso, não
+            // contador silencioso; popunder barrado conta como bloqueado.
+            if (!isHttpUrl(url)) {
+                toast(blobUnsupportedMsg)
+            } else {
+                countBlocked()
+            }
             return
         }
         // Download de vídeo também aparece na lista de vídeos da página.
@@ -835,36 +1075,43 @@ fun BrowserScreen(
             contentLength.takeIf { it > 0 }
         )
         val dispositionName = fileNameFromContentDisposition(contentDisposition)
-        enqueueDownload(PendingBrowserDownload(
+        val enqueued = enqueueDownload(PendingBrowserDownload(
             url = url,
-            fileName = dispositionName ?: deriveDownloadFileName(url, contentDisposition),
-            headers = buildBrowserHeaders(
-                userAgent = userAgent ?: holder.webView?.settings?.userAgentString,
-                cookie = try {
-                    CookieManager.getInstance().getCookie(url)
-                } catch (_: Exception) {
-                    null
-                },
-                referer = holder.pageUrl
-                    .takeIf { it.isNotBlank() && it != url }
-            ),
+            fileName = dispositionName
+                ?: deriveDownloadFileName(url, contentDisposition),
+            userAgent = userAgent
+                ?: holder.webView?.settings?.userAgentString,
+            referer = holder.pageUrl
+                .takeIf { it.isNotBlank() && it != url },
             fileNameFromDisposition = dispositionName != null,
-            tabId = tabId
+            tabId = tabId,
+            needsConfirmation =
+                disposition == BrowserDownloadDisposition.PEND_CONFIRMATION
         ))
+        // Fila cheia: pedido da página é descartado e contado, sem toast
+        // (anúncio em rajada não vira spam de aviso).
+        if (!enqueued) countBlocked()
     }
 
     fun downloadCurrentUrl() {
         val url = tabsState.active.url
         when {
             !isHttpUrl(url) -> showLinks = true
-            else -> enqueueDownload(
-                PendingBrowserDownload(
-                    url = url,
-                    fileName = deriveDownloadFileName(url, null),
-                    headers = buildHeadersFor(url),
-                    tabId = tabsState.activeId
+            // Ação explícita do usuário no menu: já confirmado, folha
+            // direto (cookie recapturado ao abrir a folha).
+            else -> if (!enqueueDownload(
+                    PendingBrowserDownload(
+                        url = url,
+                        fileName = deriveDownloadFileName(url, null),
+                        userAgent = holders[tabsState.activeId]?.webView
+                            ?.settings?.userAgentString,
+                        referer = null,
+                        tabId = tabsState.activeId
+                    )
                 )
-            )
+            ) {
+                toast(pendingLimitMsg)
+            }
         }
     }
 
@@ -886,8 +1133,9 @@ fun BrowserScreen(
         val url = uri.toString()
         if (!holder.isCurrent(generation) || !isTabAlive(tabId)) return true
         val lastNav = tabById(tabId)?.lastUserNavAtMs ?: 0L
-        val inUserChain = lastNav > 0L &&
-            SystemClock.elapsedRealtime() - lastNav in 0..BROWSER_USER_NAV_CHAIN_MS
+        val inUserChain = isBrowserUserNavChainActive(
+            lastNav, SystemClock.elapsedRealtime()
+        )
         return when (
             decideBrowserNavigation(
                 currentPageUrl = holder.pageUrl,
@@ -900,8 +1148,14 @@ fun BrowserScreen(
             )
         ) {
             BrowserNavigationDecision.ALLOW -> {
-                if (isForMainFrame && (hasGesture || (isRedirect && inUserChain)) &&
-                    isHttpUrl(url)
+                // Só gesto real carimba: redirect dentro da cadeia NÃO
+                // renova o carimbo (cadeia autorrenovável manteria o
+                // gesto vivo pra attachment automático abrir folha+probe
+                // sem toque, redirecionando a cada poucos segundos). A
+                // idade da cadeia conta do gesto original.
+                if (shouldStampUserNavigation(
+                        isForMainFrame, hasGesture, isRedirect, url
+                    )
                 ) {
                     updateTab(tabId) {
                         it.copy(lastUserNavAtMs = SystemClock.elapsedRealtime())
@@ -932,8 +1186,10 @@ fun BrowserScreen(
     }
 
     /**
-     * Popup/janela nova: sem gesto é barrado (nem WebView é criada); mesmo
-     * site com gesto abre em guia nova; outro site confirma com o host
+     * Popup/janela nova: sem gesto é barrado (nem WebView é criada);
+     * URL baixável é download (folha/confirmação de download, sem guia
+     * vazia e sem confirmação dupla); página mesmo-site com gesto abre
+     * em guia nova com o gesto propagado; outro site confirma com o host
      * visível — o toque em "Download" é o gesto que o popunder usa.
      */
     fun handlePopupUrl(
@@ -944,23 +1200,39 @@ fun BrowserScreen(
         hasGesture: Boolean
     ) {
         if (!holder.isCurrent(generation) || !isTabAlive(tabId)) return
-        val decision = decideBrowserNavigation(
-            currentPageUrl = holder.pageUrl,
-            targetUrl = url,
-            isForMainFrame = true,
-            hasGesture = hasGesture,
-            isRedirect = false,
-            isPopup = true,
-            snapshot = AdBlockFilterStore.snapshot()
-        )
         // Estado VIVO, não o da composição que criou a WebView: popup de
         // guia de fundo/oculta vira pendência — nunca sequestra a guia que
         // o usuário está lendo nem abre guia escondida atrás da Home.
         val ownerPageVisible = liveState.snapshot().isPageVisible(tabId)
-        when (browserPopupDisposition(decision, ownerPageVisible)) {
-            BrowserPopupDisposition.OPEN_NEW_TAB ->
-                newTab(url, refuseAtLimit = true)
-            BrowserPopupDisposition.PEND_CONFIRMATION -> {
+        when (
+            browserPopupOutcome(
+                pageUrl = holder.pageUrl,
+                popupUrl = url,
+                hasGesture = hasGesture,
+                ownerPageVisible = ownerPageVisible,
+                snapshot = AdBlockFilterStore.snapshot()
+            )
+        ) {
+            BrowserPopupOutcome.DOWNLOAD_SHEET,
+            BrowserPopupOutcome.DOWNLOAD_CONFIRMATION ->
+                // Arquivo de popup entra na decisão de download JÁ, com
+                // gesto e fromPopup: mesmo-site abre a folha, cross-host
+                // confirma UMA vez (diálogo de download nomeando host e
+                // arquivo) — nada de guia nova vazia + segunda confirmação
+                // quando o DownloadListener disparasse lá dentro.
+                onDownloadRequested(
+                    tabId = tabId,
+                    holder = holder,
+                    generation = generation,
+                    url = url,
+                    userAgent = null,
+                    contentDisposition = null,
+                    fromPopup = true,
+                    hasGesture = hasGesture
+                )
+            BrowserPopupOutcome.NEW_TAB ->
+                newTab(url, refuseAtLimit = true, seedUserGesture = true)
+            BrowserPopupOutcome.POPUP_CONFIRMATION -> {
                 enqueueCrossHost(
                     PendingCrossHost(
                         url = url,
@@ -971,10 +1243,10 @@ fun BrowserScreen(
                     )
                 )
             }
-            BrowserPopupDisposition.PEND_EXTERNAL -> {
+            BrowserPopupOutcome.EXTERNAL_CONFIRMATION -> {
                 enqueueExternal(Uri.parse(url), tabId)
             }
-            BrowserPopupDisposition.BLOCK -> countBlocked()
+            BrowserPopupOutcome.BLOCK -> countBlocked()
         }
     }
 
@@ -1023,18 +1295,38 @@ fun BrowserScreen(
         // da composição que registrou o callback.
         val live = liveState.snapshot()
         val active = tabsState.active
+        // Um pendente por vez: voltar só dispensa o da FRENTE (o exibido).
+        // Download da frente é folha/diálogo com voltar próprio; pendência
+        // atrás da folha nunca é dispensada no escuro pelo voltar.
+        val front = if (live.visible && !showLinks && !showVideos &&
+            !showTabs && !showHistory && !showMenu
+        ) {
+            frontPendingKind()
+        } else {
+            null
+        }
         when {
-            // Pendência em fila só é "a da frente" com o navegador visível.
-            live.visible && pendingCrossHosts.any { it.tabId == active.id } -> {
+            front == BrowserPendingKind.CROSS_HOST -> {
                 pendingCrossHosts = pendingCrossHosts.filterNot {
                     it === pendingCrossHosts.first { p -> p.tabId == active.id }
                 }
                 countBlocked()
             }
-            live.visible && pendingExternals.any { it.tabId == active.id } ->
+            front == BrowserPendingKind.EXTERNAL ->
                 pendingExternals = pendingExternals.filterNot {
                     it === pendingExternals.first { p -> p.tabId == active.id }
                 }
+            front == BrowserPendingKind.DOWNLOAD -> {
+                // Confirmação de download da frente: voltar = recusar.
+                // Folha já confirmada tem voltar próprio (ModalBottomSheet)
+                // e não cai aqui porque o BackHandler dela é o mais recente.
+                val download = pendingDownloads
+                    .firstOrNull { it.tabId == active.id }
+                if (download?.needsConfirmation == true) {
+                    pendingDownloads = pendingDownloads - download
+                    countBlocked()
+                }
+            }
             showTabs -> showTabs = false
             showVideos -> showVideos = false
             showLinks -> showLinks = false
@@ -1110,6 +1402,46 @@ fun BrowserScreen(
         ) {
             updateActive { it.copy(webViewCreated = true) }
         }
+    }
+
+    // TTL das filas de pendência: dorme até o próximo vencimento e poda
+    // (a da frente exibida é protegida na poda). Sem pendência, sem timer.
+    // Chaves = listas + visibilidade + guia ativa: qualquer mudança
+    // recalcula o próximo vencimento.
+    LaunchedEffect(pendingDownloads, pendingExternals, pendingCrossHosts,
+        visible, activeTab.id) {
+        // A da frente exibida é protegida na poda: o próximo vencimento
+        // que importa é o das que ESPERAM (senão o timer acordaria no
+        // vencimento dela, não podaria nada e nunca mais acordaria pras
+        // de trás).
+        val front = if (visible) frontPendingKind() else null
+        val enqueuedAts = buildList {
+            pendingCrossHosts.forEach { pending ->
+                val isFront = front == BrowserPendingKind.CROSS_HOST &&
+                    pending === pendingCrossHosts
+                        .firstOrNull { it.tabId == activeTab.id }
+                if (!isFront) add(pending.enqueuedAtMs)
+            }
+            pendingExternals.forEach { pending ->
+                val isFront = front == BrowserPendingKind.EXTERNAL &&
+                    pending === pendingExternals
+                        .firstOrNull { it.tabId == activeTab.id }
+                if (!isFront) add(pending.enqueuedAtMs)
+            }
+            pendingDownloads.forEach { pending ->
+                val isFront = front == BrowserPendingKind.DOWNLOAD &&
+                    pending === pendingDownloads
+                        .firstOrNull { it.tabId == activeTab.id }
+                if (!isFront) add(pending.enqueuedAtMs)
+            }
+        }
+        if (enqueuedAts.isEmpty()) return@LaunchedEffect
+        val now = SystemClock.elapsedRealtime()
+        val nextExpiryInMs = enqueuedAts.minOf { it + BROWSER_PENDING_TTL_MS } - now
+        // Já vencida (ex.: voltou de oculto após o TTL): poda já, sem
+        // esperar outro ciclo.
+        if (nextExpiryInMs > 0L) delay(nextExpiryInMs)
+        pruneExpiredPendings()
     }
 
     // Um único voltar, previsível: diálogo -> sheet -> edição -> página ->
@@ -1339,7 +1671,13 @@ fun BrowserScreen(
                                 // Geração nova ANTES dos callbacks: eles
                                 // capturam o token e morrem com esta
                                 // WebView, mesmo se o holder reabrir depois.
-                                val generation = holder.beginGeneration()
+                                // O startUrl só casa com semente de decisão
+                                // propagada (popup confirmado): guia comum/
+                                // restaurada nasce sem pageUrl/pageHost até
+                                // o onPageStarted, como sempre.
+                                val startUrl = tabById(tabId)?.url
+                                    ?.takeIf { isHttpUrl(it) } ?: "about:blank"
+                                val generation = holder.beginGeneration(startUrl)
                                 createBrowserWebView(
                                     backgroundColor = browserBg.toArgb(),
                                     ctx = ctx,
@@ -1347,8 +1685,8 @@ fun BrowserScreen(
                                     generation = generation,
                                     desktopMode = tabById(tabId)?.desktopMode
                                         ?: settings.browserDesktopMode,
-                                    startUrl = tabById(tabId)?.url
-                                        ?.takeIf { isHttpUrl(it) } ?: "about:blank",
+                                    startUrl = startUrl,
+                                    popupLimiter = popupLimiter,
                                     callbacks = BrowserWebViewCallbacks(
                                         onNavigation = { uri, mainFrame, gesture, redirect ->
                                             handleNavigation(
@@ -1530,10 +1868,11 @@ fun BrowserScreen(
                                         pageSnapshotProvider = {
                                             holder.pageSnapshot()
                                         },
-                                        onDownload = { url, ua, disposition, mime, length ->
+                                        onDownload = { url, ua, disposition, mime, length, fromPopup, gesture ->
                                             onDownloadRequested(
                                                 tabId, holder, generation, url, ua,
-                                                disposition, mime, length
+                                                disposition, mime, length,
+                                                fromPopup, gesture
                                             )
                                         },
                                         onRendererGone = { dead ->
@@ -1807,12 +2146,26 @@ fun BrowserScreen(
                     modifier = Modifier.weight(1f),
                     onClick = { newTab() }
                 )
+                // Pendência em guia de FUNDO: ponto de alerta nas Guias
+                // (na grade, cada guia mostra seu contador). Sem isso a
+                // pendência esperava invisível até o usuário trocar de guia.
+                val backgroundPendingCount = pendingCountsByTab()
+                    .filterKeys { it != activeTab.id }.values.sum()
                 BottomNavItem(
                     icon = Icons.Filled.Tab,
                     label = stringResource(R.string.browser_tabs),
+                    accessibilityLabel = if (backgroundPendingCount > 0) {
+                        stringResource(
+                            R.string.browser_tabs_pending_description,
+                            backgroundPendingCount
+                        )
+                    } else {
+                        stringResource(R.string.browser_tabs)
+                    },
                     enabled = true,
                     selected = false,
                     badgeCount = tabsState.tabs.size,
+                    alertDot = backgroundPendingCount > 0,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         captureThumbnail(activeTab.id, force = true)
@@ -1832,10 +2185,25 @@ fun BrowserScreen(
         }
     }
 
+    // UM pendente por vez: só o da frente (mais antigo da guia ativa)
+    // aparece — diálogo de troca de site, app externo, confirmação de
+    // download e folha nunca empilham. Os demais esperam na fila (com
+    // badge na grade se forem de guia de fundo).
+    // Folha aberta pelo usuário (links/vídeos/guias/histórico/menu)
+    // também não empilha com pendente: ele espera a folha fechar.
+    val frontKind = if (visible && !showLinks && !showVideos && !showTabs &&
+        !showHistory && !showMenu
+    ) {
+        frontPendingKind()
+    } else {
+        null
+    }
+
     // Troca de site sem clique claro (redirect tardio/popunder): confirma
     // com o host visível antes de sair da página atual. Fila por guia e só
     // com o navegador visível: oculto, espera — nunca sobre a Home do app.
-    if (visible) pendingCrossHosts.firstOrNull { it.tabId == activeTab.id }?.let { pendingHost ->
+    if (frontKind == BrowserPendingKind.CROSS_HOST) {
+        pendingCrossHosts.firstOrNull { it.tabId == activeTab.id }?.let { pendingHost ->
         AlertDialog(
             onDismissRequest = {
                 pendingCrossHosts = pendingCrossHosts - pendingHost
@@ -1871,7 +2239,14 @@ fun BrowserScreen(
                         if (!isTabAlive(pendingHost.tabId)) {
                             countBlocked()
                         } else if (pendingHost.openInNewTab) {
-                            newTab(pendingHost.url, refuseAtLimit = true)
+                            // Confirmação explícita do usuário propaga pra
+                            // guia nova: attachment sem extensão nessa URL
+                            // não pede segunda confirmação.
+                            newTab(
+                                pendingHost.url,
+                                refuseAtLimit = true,
+                                seedUserGesture = true
+                            )
                         } else {
                             navigateTo(pendingHost.url, pendingHost.tabId)
                         }
@@ -1891,11 +2266,13 @@ fun BrowserScreen(
                 }
             }
         )
+        }
     }
 
     // App externo nunca abre sozinho: confirmação explícita do usuário,
     // na fila da guia dona e só com o navegador visível.
-    if (visible) pendingExternals.firstOrNull { it.tabId == activeTab.id }?.let { pendingExt ->
+    if (frontKind == BrowserPendingKind.EXTERNAL) {
+        pendingExternals.firstOrNull { it.tabId == activeTab.id }?.let { pendingExt ->
         val uri = pendingExt.uri
         val scheme = rawSchemeFromUrl(uri.toString()).orEmpty()
         AlertDialog(
@@ -1924,6 +2301,7 @@ fun BrowserScreen(
                 }
             }
         )
+        }
     }
 
     if (visible && showLinks) {
@@ -1936,17 +2314,21 @@ fun BrowserScreen(
             },
             onDownload = { link ->
                 showLinks = false
-                enqueueDownload(
-                    PendingBrowserDownload(
-                        url = link.url,
-                        fileName = link.fileName,
-                        headers = buildHeadersFor(
-                            link.url,
-                            referer = link.pageUrl.ifBlank { currentUrl }
-                        ),
-                        tabId = activeTab.id
+                // Toque explícito do usuário: já confirmado, folha direto.
+                // Cookie recapturado ao abrir a folha, não aqui.
+                if (!enqueueDownload(
+                        PendingBrowserDownload(
+                            url = link.url,
+                            fileName = link.fileName,
+                            userAgent = webViewHolder.webView
+                                ?.settings?.userAgentString,
+                            referer = link.pageUrl.ifBlank { currentUrl },
+                            tabId = activeTab.id
+                        )
                     )
-                )
+                ) {
+                    toast(pendingLimitMsg)
+                }
             }
         )
     }
@@ -1967,17 +2349,21 @@ fun BrowserScreen(
             },
             onDownload = { video ->
                 showVideos = false
-                enqueueDownload(
-                    PendingBrowserDownload(
-                        url = video.url,
-                        fileName = deriveDownloadFileName(video.url, null),
-                        headers = buildHeadersFor(
-                            video.url,
-                            referer = video.pageUrl.ifBlank { currentUrl }
-                        ),
-                        tabId = activeTab.id
+                // Toque explícito em Baixar (vídeo detectado/prévia):
+                // já confirmado, folha direto, sem confirmação extra.
+                if (!enqueueDownload(
+                        PendingBrowserDownload(
+                            url = video.url,
+                            fileName = deriveDownloadFileName(video.url, null),
+                            userAgent = webViewHolder.webView
+                                ?.settings?.userAgentString,
+                            referer = video.pageUrl.ifBlank { currentUrl },
+                            tabId = activeTab.id
+                        )
                     )
-                )
+                ) {
+                    toast(pendingLimitMsg)
+                }
             }
         )
     }
@@ -1987,6 +2373,7 @@ fun BrowserScreen(
             tabs = tabsState.tabs,
             activeId = activeTab.id,
             thumbnails = thumbnails,
+            pendingCounts = pendingCountsByTab(),
             onDismiss = { showTabs = false },
             onSelect = { selectTab(it) },
             onClose = { closeTab(it) },
@@ -2091,24 +2478,101 @@ fun BrowserScreen(
         )
     }
 
-    if (visible) pendingDownloads.firstOrNull { it.tabId == activeTab.id }?.let { download ->
-        key(download.tabId, download.url) {
-        NewDownloadSheet(
-            vm = vm,
-            settings = settings,
-            initialUrl = download.url,
-            onDismiss = { pendingDownloads = pendingDownloads - download },
-            initialFileName = download.fileName,
-            initialHeaders = download.headers,
-            initialNameFromDisposition = download.fileNameFromDisposition,
-            cookieProvider = { url ->
-                try {
-                    CookieManager.getInstance().getCookie(url)
-                } catch (_: Exception) {
-                    null
+    // Download da frente: se precisa confirmação, o diálogo vem ANTES da
+    // folha — nenhum probe, nenhum Cookie/Referer, URL de uso único
+    // intacta até o usuário tocar em Baixar. Confirmado (ou clique
+    // legítimo/ação explícita), a folha abre e só então sonda, com
+    // Cookie recapturado neste momento.
+    if (frontKind == BrowserPendingKind.DOWNLOAD) {
+        pendingDownloads.firstOrNull { it.tabId == activeTab.id }
+            ?.let { download ->
+                if (download.needsConfirmation) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            pendingDownloads = pendingDownloads - download
+                            countBlocked()
+                        },
+                        title = {
+                            Text(
+                                stringResource(
+                                    R.string.browser_download_confirm_title
+                                )
+                            )
+                        },
+                        text = {
+                            Text(
+                                stringResource(
+                                    R.string.browser_download_confirm_message,
+                                    download.fileName,
+                                    hostFromUrl(download.url) ?: download.url
+                                )
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    // Confirma no lugar, mantendo a posição
+                                    // na fila: a folha é a próxima tela,
+                                    // sem outro pendente furar a frente.
+                                    pendingDownloads = pendingDownloads.map {
+                                        if (it === download) {
+                                            it.copy(needsConfirmation = false)
+                                        } else {
+                                            it
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    stringResource(
+                                        R.string.browser_download_action
+                                    )
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    pendingDownloads =
+                                        pendingDownloads - download
+                                    countBlocked()
+                                }
+                            ) {
+                                Text(stringResource(R.string.cancel))
+                            }
+                        }
+                    )
+                } else {
+                    key(download.tabId, download.url) {
+                        // Cookie recapturado AGORA, na abertura da folha
+                        // (confirmação), nunca o do enqueue.
+                        val freshHeaders = remember(
+                            download.tabId, download.url,
+                            download.enqueuedAtMs
+                        ) {
+                            headersForConfirmedDownload(download)
+                        }
+                        NewDownloadSheet(
+                            vm = vm,
+                            settings = settings,
+                            initialUrl = download.url,
+                            onDismiss = {
+                                pendingDownloads = pendingDownloads - download
+                            },
+                            initialFileName = download.fileName,
+                            initialHeaders = freshHeaders,
+                            initialNameFromDisposition =
+                                download.fileNameFromDisposition,
+                            cookieProvider = { url ->
+                                try {
+                                    CookieManager.getInstance().getCookie(url)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
+                        )
+                    }
                 }
             }
-        )
-        }
     }
 }

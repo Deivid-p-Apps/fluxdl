@@ -250,6 +250,11 @@
     <string name="browser_video_download_m3u8">Baixar .m3u8</string>
     <string name="browser_video_download_mpd">Baixar .mpd</string>
     <string name="browser_cross_host_message">Esta página quer te levar para %1$s sem você ter tocado em um link para lá. Só continue se você reconhece o destino.</string>
+    <string name="browser_download_confirm_title">Baixar este arquivo?</string>
+    <string name="browser_download_confirm_message">A página pediu para baixar %1$s de %2$s sem um toque claro seu nesse arquivo. Nada foi baixado ainda. Só continue se você reconhece o destino.</string>
+    <string name="browser_pending_limit">Muitas pendências nesta guia. Resolva ou feche uma para continuar.</string>
+    <string name="browser_pending_badge_description">%1$d pendência(s) aguardando sua decisão nesta guia</string>
+    <string name="browser_tabs_pending_description">Guias, %1$d pendência(s) aguardando sua decisão em outra guia</string>
     <string name="settings_history_count_one">1 página visitada</string>
     <string name="settings_history_count_many">%1$d páginas visitadas</string>
     <string name="delete_selected_title">Excluir selecionados</string>

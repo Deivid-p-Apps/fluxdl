@@ -5,8 +5,36 @@ import java.util.Locale
 /** Teto de guias simultâneas: WebView por guia pesa memória de verdade. */
 const val BROWSER_MAX_TABS = 12
 
-/** Janela da cadeia de navegação iniciada pelo usuário (clique/redirect). */
+/** Janela da cadeia de navegação iniciada pelo usuário (desde o gesto). */
 const val BROWSER_USER_NAV_CHAIN_MS = 8_000L
+
+/**
+ * Cadeia de navegação do usuário ainda ativa? A idade conta do gesto
+ * ORIGINAL ([lastUserNavAtMs] só é carimbado por gesto real, ver
+ * [shouldStampUserNavigation]): redirect dentro da janela NÃO renova o
+ * carimbo, então página redirecionando a cada poucos segundos não mantém
+ * o gesto vivo pra sempre — passado o teto, attachment automático volta
+ * a pedir confirmação em vez de abrir folha+probe sem toque.
+ */
+fun isBrowserUserNavChainActive(
+    lastUserNavAtMs: Long,
+    nowMs: Long
+): Boolean = lastUserNavAtMs > 0L &&
+    nowMs - lastUserNavAtMs in 0..BROWSER_USER_NAV_CHAIN_MS
+
+/**
+ * Esta navegação carimba [BrowserTabState.lastUserNavAtMs]? Só gesto real
+ * do usuário no frame principal pra http(s). Redirect NUNCA carimba —
+ * mesmo carregando hasGesture herdado do clique que o originou — senão a
+ * cadeia se autorrenova a cada redirect e o teto de idade nunca chega.
+ */
+fun shouldStampUserNavigation(
+    isForMainFrame: Boolean,
+    hasGesture: Boolean,
+    isRedirect: Boolean,
+    targetUrl: String
+): Boolean = isForMainFrame && hasGesture && !isRedirect &&
+    isHttpUrl(targetUrl)
 
 /** Teto de ids de guias fechadas lembrados (callback tardio não recria). */
 const val BROWSER_MAX_CLOSED_TAB_IDS = 64
@@ -26,8 +54,7 @@ fun showHomeAfterPageStarted(
 ): Boolean = when {
     !isHttpUrl -> currentShowHome
     !currentShowHome -> false
-    lastUserNavAtMs > 0L &&
-        nowMs - lastUserNavAtMs in 0..BROWSER_USER_NAV_CHAIN_MS -> false
+    isBrowserUserNavChainActive(lastUserNavAtMs, nowMs) -> false
     else -> true
 }
 
@@ -114,27 +141,65 @@ data class BrowserPageSnapshot(
     val url: String = "",
     val host: String? = null,
     val closed: Boolean = false,
-    val generation: Int = 0
+    val generation: Int = 0,
+    /**
+     * URL cuja decisão JÁ foi tomada antes da guia nascer (popup
+     * mesmo-site com gesto / cross-host confirmado): pendente até a
+     * factory abrir a geração que vai carregá-la. NÃO é página ainda —
+     * [url]/[host] continuam vazios até [reopened] consumi-la, então
+     * adblock/sniff não enxergam host antes da WebView existir.
+     */
+    val seededUrl: String = ""
 ) {
     /** Nova URL da mesma geração viva; fechada não ressuscita por callback tardio. */
     fun withUrl(newUrl: String): BrowserPageSnapshot =
         if (closed) {
             this
         } else {
+            // Navegação real aposenta a semente: ela nunca sobrescreve
+            // uma página que já começou a carregar de verdade.
             BrowserPageSnapshot(newUrl, hostFromUrl(newUrl), generation = generation)
         }
 
     /**
-     * Fechamento/evicção/renderer morto: limpa a página, marca morta e
-     * AVANÇA a geração — callback da WebView antiga continua inválido
-     * mesmo depois que o holder reabrir para a geração seguinte.
+     * Semeia a decisão propagada pra próxima geração (ver [seededUrl]).
+     * Fechada não aceita semente: decisão de guia morta não ressuscita.
+     */
+    fun seeded(seedUrl: String): BrowserPageSnapshot =
+        if (closed || seedUrl.isBlank()) this else copy(seededUrl = seedUrl)
+
+    /**
+     * Fechamento/evicção/renderer morto: limpa a página E a semente,
+     * marca morta e AVANÇA a geração — callback da WebView antiga
+     * continua inválido mesmo depois que o holder reabrir para a
+     * geração seguinte, e decisão semeada não vaza pra ela.
      */
     fun closedSnapshot(): BrowserPageSnapshot =
         BrowserPageSnapshot(closed = true, generation = generation + 1)
 
-    /** Reabertura (factory nova no mesmo holder): geração nova, sem página. */
-    fun reopened(): BrowserPageSnapshot =
-        BrowserPageSnapshot(generation = generation + 1)
+    /**
+     * Reabertura (factory nova no mesmo holder): geração nova, sem
+     * página herdada — EXCETO a semente, consumida uma única vez e só
+     * se a factory vai carregar exatamente ela ([initialUrl] igual).
+     * Sem semente (guia restaurada/comum) ou com startUrl diferente
+     * (usuário navegou pra outro lugar antes da factory), nasce vazia
+     * como sempre: pageHost de adblock/sniff só aparece no
+     * onPageStarted, sem mudar a carga inicial de toda guia. Com a
+     * semente consumida, attachment sem extensão que não dispara
+     * onPageStarted julga contra a URL já decidida (mesmo host +
+     * gesto propagado) em vez de reconfirmar contra host nenhum.
+     */
+    fun reopened(initialUrl: String = ""): BrowserPageSnapshot {
+        val seed = seededUrl.takeIf { it.isNotBlank() && it == initialUrl }
+        return if (seed == null) {
+            BrowserPageSnapshot(generation = generation + 1)
+        } else {
+            BrowserPageSnapshot(
+                url = seed, host = hostFromUrl(seed),
+                generation = generation + 1
+            )
+        }
+    }
 
     /** Callback pertence à geração viva atual (não a uma WebView destruída). */
     fun isCurrent(callbackGeneration: Int): Boolean =

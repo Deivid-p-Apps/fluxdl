@@ -285,4 +285,49 @@ class BrowserTabsTest {
             reopened.withUrl("https://example.com/").generation
         )
     }
+
+    @Test
+    fun seededDecisionSurvivesFactoryGenerationOnlyForSeededTab() {
+        // Regressão rodada 2: newTab(seedUserGesture=true) semeava
+        // pageUrl e o beginGeneration()->reopened() da factory zerava
+        // — attachment sem extensão sem onPageStarted reconfirmava
+        // contra host nenhum. Ciclo real: holder novo semeado ->
+        // factory abre geração com o mesmo startUrl -> pageUrl é a
+        // URL decidida, na geração nova e corrente.
+        val decided = "https://outro-site.com/download?id=42"
+        val seeded = BrowserPageSnapshot().seeded(decided)
+        // Antes da factory a semente NÃO é página: url/host vazios
+        // (adblock/sniff não enxergam host de WebView inexistente).
+        assertEquals("", seeded.url)
+        assertNull(seeded.host)
+        val generation = seeded.reopened(decided)
+        assertEquals(decided, generation.url)
+        assertEquals("outro-site.com", generation.host)
+        assertTrue(generation.isCurrent(generation.generation))
+        assertFalse(generation.isCurrent(seeded.generation))
+        // Consumida uma vez só: fechar/reabrir (evicção/renderer) ou
+        // abrir outra geração não ressuscita a decisão semeada.
+        assertEquals("", generation.closedSnapshot().reopened(decided).url)
+        assertNull(generation.closedSnapshot().reopened(decided).host)
+        assertEquals("", generation.reopened(decided).url)
+        // Guia SEM semente (comum/restaurada) nasce vazia mesmo com
+        // startUrl: pageHost da carga inicial não muda pra toda guia.
+        val plain = BrowserPageSnapshot().reopened(decided)
+        assertEquals("", plain.url)
+        assertNull(plain.host)
+        // Semente que não casa com o startUrl (navegou pra outro lugar
+        // antes da factory) é descartada, não vira pageUrl velha.
+        val mismatched = seeded.reopened("https://example.com/")
+        assertEquals("", mismatched.url)
+        assertNull(mismatched.host)
+        // Fechar antes da factory mata a semente; navegação real
+        // também aposenta a semente pendente.
+        assertEquals(
+            "", seeded.closedSnapshot().reopened(decided).url
+        )
+        assertEquals(
+            "", seeded.withUrl("https://example.com/")
+                .reopened(decided).url
+        )
+    }
 }

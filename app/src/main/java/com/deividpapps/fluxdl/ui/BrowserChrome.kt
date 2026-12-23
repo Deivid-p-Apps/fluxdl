@@ -56,6 +56,9 @@ internal fun BottomNavItem(
     selected: Boolean,
     modifier: Modifier = Modifier,
     badgeCount: Int = 0,
+    // Ponto de alerta (pendência em guia de fundo): substitui o contador
+    // porque pede decisão do usuário, não é só informação.
+    alertDot: Boolean = false,
     onClick: () -> Unit
 ) {
     val color = when {
@@ -68,8 +71,11 @@ internal fun BottomNavItem(
             .clip(MaterialTheme.shapes.small)
             .semantics(mergeDescendants = true) {
                 contentDescription =
-                    if (badgeCount > 0) "$accessibilityLabel, $badgeCount"
-                    else accessibilityLabel
+                    if (badgeCount > 0 && !alertDot) {
+                        "$accessibilityLabel, $badgeCount"
+                    } else {
+                        accessibilityLabel
+                    }
                 if (selected) this.selected = true
             }
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -96,8 +102,9 @@ internal fun BottomNavItem(
         ) {
             BadgedBox(
                 badge = {
-                    if (badgeCount > 0) {
-                        Badge {
+                    when {
+                        alertDot -> Badge()
+                        badgeCount > 0 -> Badge {
                             Text(if (badgeCount > 99) "99+" else badgeCount.toString())
                         }
                     }

@@ -14,16 +14,39 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicReference
 
 /** Pendências por guia, holders de WebView/file chooser e saver das guias. */
+/**
+ * Download aguardando a folha (ou a confirmação que vem antes dela).
+ *
+ * NÃO carrega Cookie pronto: cookie capturado no enqueue envelhece na
+ * fila e, pior, seria capturado antes da confirmação de um download
+ * automático. Guarda só User-Agent + Referer de origem; o Cookie é
+ * recapturado do CookieManager no momento em que o usuário confirma e
+ * a folha abre (ver BrowserScreen).
+ *
+ * [needsConfirmation] = download automático/cross-host/popunder/popup:
+ * diálogo de confirmação ANTES da folha e de qualquer probe — a folha
+ * (e o probe com Cookie/Referer) só existe depois do "Baixar" do
+ * usuário. Clique legítimo e ação explícita nas folhas de
+ * links/vídeos/menu entram já confirmados.
+ */
 internal data class PendingBrowserDownload(
     val url: String,
     val fileName: String,
-    val headers: Map<String, String>,
+    val userAgent: String? = null,
+    val referer: String? = null,
     val fileNameFromDisposition: Boolean = false,
-    val tabId: String = ""
+    val tabId: String = "",
+    val needsConfirmation: Boolean = false,
+    /** Relógio monotônico do enqueue: base do TTL da fila. */
+    val enqueuedAtMs: Long = 0L
 )
 
 /** App externo aguardando confirmação, dono = guia que pediu. */
-internal data class PendingExternal(val uri: Uri, val tabId: String)
+internal data class PendingExternal(
+    val uri: Uri,
+    val tabId: String,
+    val enqueuedAtMs: Long = 0L
+)
 
 /** Teto de WebViews vivas: além disso a guia antiga é descartada e recarrega ao voltar. */
 internal const val BROWSER_MAX_LIVE_WEBVIEWS = 4
@@ -38,7 +61,8 @@ internal data class PendingCrossHost(
     val host: String,
     val tabId: String,
     val openInNewTab: Boolean = false,
-    val isPopup: Boolean = false
+    val isPopup: Boolean = false,
+    val enqueuedAtMs: Long = 0L
 )
 
 /**
@@ -97,12 +121,25 @@ internal class WebViewHolder {
     }
 
     /**
+     * Decisão já tomada pra URL que esta guia vai carregar (popup
+     * propagado): fica pendente no snapshot e só vira página quando a
+     * factory abrir a geração com esse mesmo startUrl — semear
+     * [pageUrl] direto morria no beginGeneration da factory.
+     */
+    fun seedPageUrl(url: String) {
+        pageRef.updateAndGet { it.seeded(url) }
+    }
+
+    /**
      * Factory nova neste holder (volta de evicção/renderer): abre geração
      * nova e devolve o token dela. Todo callback captura o token e só age
      * se [isCurrent] — callback de WebView destruída não ressuscita quando
-     * o holder reabre.
+     * o holder reabre. [initialUrl] é o startUrl que a factory vai
+     * carregar: só serve pra casar com uma semente de [seedPageUrl];
+     * guia sem semente nasce sem página, como sempre.
      */
-    fun beginGeneration(): Int = pageRef.updateAndGet { it.reopened() }.generation
+    fun beginGeneration(initialUrl: String = ""): Int =
+        pageRef.updateAndGet { it.reopened(initialUrl) }.generation
 
     fun isCurrent(generation: Int): Boolean = pageRef.get().isCurrent(generation)
 }
