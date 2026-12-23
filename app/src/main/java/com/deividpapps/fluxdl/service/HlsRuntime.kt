@@ -70,7 +70,6 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
-import java.util.Base64
 import java.util.Collections
 import java.util.UUID
 import javax.crypto.Cipher
@@ -802,12 +801,24 @@ object HlsRuntime {
         }
     }
 
+    // android.util.Base64 (API 8+): java.util.Base64 exige API 26 e o
+    // minSdk é 24. URL_SAFE|NO_WRAP|NO_PADDING = mesmo alfabeto/formato
+    // do getUrlEncoder().withoutPadding() usado antes.
     private fun encode(value: String): String =
-        Base64.getUrlEncoder().withoutPadding()
-            .encodeToString(value.toByteArray(Charsets.UTF_8))
+        android.util.Base64.encodeToString(
+            value.toByteArray(Charsets.UTF_8),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or
+                android.util.Base64.NO_PADDING,
+        )
 
     private fun decode(value: String): String =
-        String(Base64.getUrlDecoder().decode(value), Charsets.UTF_8)
+        String(
+            android.util.Base64.decode(
+                value,
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP,
+            ),
+            Charsets.UTF_8,
+        )
 
     /**
      * Persiste o estado sob o lock do job: delete marca [HlsJob.deleted]
