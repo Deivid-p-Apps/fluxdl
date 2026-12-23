@@ -247,8 +247,9 @@ object AdBlockFilterStore {
                 _state.update {
                     it.copy(
                         loading = false,
-                        loadError = "Não foi possível ler as listas salvas: " +
-                            (e.message ?: "erro desconhecido")
+                        loadError = "Não foi possível ler as listas salvas. " +
+                            "Toque em tentar de novo; se continuar, " +
+                            "reinstale as listas."
                     )
                 }
             }
@@ -605,21 +606,20 @@ object AdBlockFilterStore {
             // Cancelamento não é erro da lista nem grava lastError.
             throw e
         } catch (e: Exception) {
-            markError(id, e.message)
-            return Result.failure(
-                IllegalStateException(
-                    e.message ?: "Falha ao baixar a lista."
-                )
-            )
+            val human = humanizeError(e, UserAction.FILTER)
+            markError(id, human)
+            return Result.failure(IllegalStateException(human))
         }
     }
 
     private fun markError(id: String, message: String?) {
         if (message.isNullOrBlank()) return
+        // Persistido já humanizado: erro cru velho não sobrevive a update.
+        val human = humanizeEngineText(message, UserAction.FILTER)
         _state.update { st ->
             st.copy(
                 lists = st.lists.map {
-                    if (it.id == id) it.copy(lastError = message) else it
+                    if (it.id == id) it.copy(lastError = human) else it
                 }
             )
         }
@@ -710,7 +710,7 @@ object AdBlockFilterStore {
             } catch (e: Exception) {
                 return Result.failure(
                     IllegalStateException(
-                        "Não foi possível conectar: ${e.message ?: "erro de rede"}"
+                        humanizeError(e, UserAction.FILTER)
                     )
                 )
             }
@@ -815,8 +815,7 @@ object AdBlockFilterStore {
             } catch (e: Exception) {
                 return Result.failure(
                     IllegalStateException(
-                        "Falha de rede ao baixar a lista: " +
-                            (e.message ?: "erro desconhecido")
+                        humanizeError(e, UserAction.FILTER)
                     )
                 )
             } finally {
@@ -861,8 +860,15 @@ object AdBlockFilterStore {
                             ignoredRuleCount = item.optInt("ignoredRuleCount"),
                             cosmeticRuleCount =
                                 item.optInt("cosmeticRuleCount"),
+                            // Sanitiza também o já persistido por
+                            // versões antigas (erro cru na tela).
                             lastError = item.optString("lastError")
                                 .ifBlank { null }
+                                ?.let {
+                                    humanizeEngineText(
+                                        it, UserAction.FILTER
+                                    )
+                                }
                         )
                     )
                 }

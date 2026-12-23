@@ -62,12 +62,20 @@ object DownloadRuntime {
     @Volatile
     private var targets: OutputTargets? = null
 
+    @Volatile
+    private var appContext: Context? = null
+
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _snapshots = MutableStateFlow<List<DownloadSnapshot>>(emptyList())
     val snapshots: StateFlow<List<DownloadSnapshot>> = _snapshots.asStateFlow()
 
     private val byId = linkedMapOf<String, DownloadSnapshot>()
+
+    // Ids excluídos nesta sessão: snapshot tardio (worker terminando,
+    // pause/cancel durante o delete) nunca ressuscita o fantasma.
+    // Id é UUID único, nunca reusado; teto evita crescer sem limite.
+    private val removedIds = linkedSetOf<String>()
     private val wifiPausedIds = mutableSetOf<String>()
 
     @Volatile
@@ -86,6 +94,7 @@ object DownloadRuntime {
         synchronized(prepareLock) {
             if (prepared) return
             val appContext = context.applicationContext
+            this.appContext = appContext
             // Antes de qualquer activity: visibilidade real p/ agendar UIDT.
             DownloadJobService.trackVisibility(appContext)
             if (settingsStore == null) settingsStore = SettingsStore(appContext)
@@ -238,7 +247,8 @@ object DownloadRuntime {
                     ?: throw IllegalStateException("Motor Rust indisponível neste aparelho")
             },
             targetsProvider = { targets ?: OutputTargets(appContext) },
-            snapshots = _snapshots
+            snapshots = _snapshots,
+            onDeleted = { id -> removeSnapshot(id) }
         )
     }
 
@@ -269,6 +279,7 @@ object DownloadRuntime {
 
     private fun onSnapshotInternal(context: Context, snapshot: DownloadSnapshot) {
         synchronized(byId) {
+            if (snapshot.id in removedIds) return
             byId[snapshot.id] = snapshot
             publishLocked()
         }
@@ -308,13 +319,37 @@ object DownloadRuntime {
         _snapshots.value = sorted
     }
 
+    /**
+     * Remove o item excluído da lista publicada na hora. Era o bug do
+     * fantasma: o motor não emite snapshot de remoção e byId só
+     * inseria/atualizava, então o excluído continuava na Home/detalhes
+     * até reiniciar o processo — e excluir de novo dava erro.
+     */
+    fun removeSnapshot(id: String) {
+        val removed = synchronized(byId) {
+            removedIds += id
+            while (removedIds.size > 512) {
+                removedIds.remove(removedIds.first())
+            }
+            val existed = byId.remove(id) != null
+            if (existed) publishLocked()
+            existed
+        }
+        synchronized(wifiPausedIds) { wifiPausedIds.remove(id) }
+        if (removed) {
+            // Último pendente excluído: background pode parar já.
+            appContext?.let { ensureBackground(it, force = true) }
+        }
+    }
+
     fun refresh() {
         val e = engine ?: return
         runCatching {
             val list = e.listDownloads()
             synchronized(byId) {
                 byId.clear()
-                list.forEach { byId[it.id] = it }
+                list.filterNot { it.id in removedIds }
+                    .forEach { byId[it.id] = it }
                 publishLocked()
             }
         }

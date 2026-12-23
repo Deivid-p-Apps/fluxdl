@@ -76,6 +76,9 @@ import com.deividpapps.fluxdl.data.fileNameFromUrl
 import com.deividpapps.fluxdl.data.headersAfterUrlChange
 import com.deividpapps.fluxdl.data.headersToText
 import com.deividpapps.fluxdl.data.hostFromUrl
+import com.deividpapps.fluxdl.data.UserAction
+import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.invalidHeaderLine
 import com.deividpapps.fluxdl.data.isHttpUrl
 import com.deividpapps.fluxdl.data.isProbablyCompleteHttpUrl
@@ -269,7 +272,9 @@ fun NewDownloadSheet(
             supportsRanges = info.supportsRanges,
             contentType = info.contentType,
             confirmed = confirmed,
-            unconfirmedReason = unconfirmedReason,
+            unconfirmedReason = unconfirmedReason?.let {
+                humanizeEngineText(it, UserAction.PROBE)
+            },
             rangesYes = rangesYes,
             rangesNo = rangesNo,
             sizeDetectedFmt = sizeDetectedFmt,
@@ -288,7 +293,11 @@ fun NewDownloadSheet(
         if (shouldApplyProbeResult(url, trimmed)) {
             probedUrl = trimmed
             lastProbeFailedUrl = trimmed
-            reportError(probeFailedFmt.format(message))
+            reportError(
+                probeFailedFmt.format(
+                    humanizeEngineText(message, UserAction.PROBE)
+                )
+            )
         }
     }
 
@@ -300,7 +309,16 @@ fun NewDownloadSheet(
         }
         val badHeader = invalidHeaderLine(headersText)
         if (badHeader != null) {
-            reportError(invalidHeaderFmt.format(badHeader))
+            reportError(
+                if (badHeader.length <= 40 &&
+                    badHeader.all { it.isLetterOrDigit() || it in " _-" }
+                ) {
+                    invalidHeaderFmt.format(badHeader)
+                } else {
+                    "Cabeçalho inválido. Use o formato Nome: valor, " +
+                        "um por linha."
+                }
+            )
             return false
         }
         localError = null
@@ -778,7 +796,18 @@ fun NewDownloadSheet(
                         }
                         val badHeader = invalidHeaderLine(headersText)
                         if (badHeader != null) {
-                            reportError(invalidHeaderFmt.format(badHeader))
+                            reportError(
+                                if (badHeader.length <= 40 &&
+                                    badHeader.all {
+                                        it.isLetterOrDigit() || it in " _-"
+                                    }
+                                ) {
+                                    invalidHeaderFmt.format(badHeader)
+                                } else {
+                                    "Cabeçalho inválido. Use o formato " +
+                                        "Nome: valor, um por linha."
+                                }
+                            )
                             return@Button
                         }
                         localError = null
@@ -824,7 +853,7 @@ fun NewDownloadSheet(
                             result.onSuccess { onDismiss() }.onFailure { t ->
                                 reportError(
                                     addFailedFmt.format(
-                                        t.message ?: t.javaClass.simpleName
+                                        humanizeError(t, UserAction.ADD)
                                     )
                                 )
                             }

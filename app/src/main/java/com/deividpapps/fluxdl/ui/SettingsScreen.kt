@@ -627,7 +627,6 @@ private fun StorageSettings(
     onFeedback: (String) -> Unit
 ) {
     val settings = state.settings
-    val clearedFmt = stringResource(R.string.clear_completed_done)
     val storageStats by produceState(initialValue = -1L to -1L) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -678,8 +677,8 @@ private fun StorageSettings(
         SectionCard(title = stringResource(R.string.clear_completed)) {
             OutlinedButton(
                 onClick = {
-                    vm.clearCompleted { removed ->
-                        onFeedback(clearedFmt.format(removed))
+                    vm.clearCompleted { summary ->
+                        if (summary != null) onFeedback(summary)
                     }
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)

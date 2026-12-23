@@ -2298,6 +2298,64 @@ async fn delete_with_file_during_download_stays_gone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn delete_pause_cancel_idempotent_resume_missing_errors() {
+    // Item fantasma: excluir de novo / pausar / cancelar item que já
+    // sumiu é sucesso silencioso; retomar/atualizar link de item que
+    // não existe continua erro (a UI humaniza).
+    let data = pattern(200_000, 0);
+    let url = start_server(slow_state(data, false)).await;
+    let dir = test_dir("idempotent-actions");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine.add_download(spec(url.clone(), &out, 1, None), None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+
+    engine.delete_download(&id, true).unwrap();
+    assert!(engine.get_download(&id).is_none());
+    // Segunda e terceira exclusões: Ok, sem "download não encontrado".
+    engine.delete_download(&id, true).unwrap();
+    engine.delete_download(&id, false).unwrap();
+    engine.pause_download(&id).unwrap();
+    engine.cancel_download(&id).unwrap();
+    // Id que nunca existiu: idem para delete/pause/cancel.
+    engine.delete_download("nunca-existiu", true).unwrap();
+    engine.pause_download("nunca-existiu").unwrap();
+    engine.cancel_download("nunca-existiu").unwrap();
+    // Resume/update_url de item sumido: erro real.
+    assert!(engine.resume_download(&id, None).is_err());
+    assert!(engine.update_url(&id, &url, None).is_err());
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_delete_both_ok_and_file_stays_gone() {
+    // Dois deletes ao mesmo tempo (toque duplo/lote): ambos Ok, e o
+    // segundo só retorna depois que o primeiro terminou — arquivo
+    // apagado não ressuscita nem é escrito depois.
+    let data = pattern(3_000_000, 0);
+    let url = start_server(slow_state(data, true)).await;
+    let dir = test_dir("concurrent-delete");
+    let out = dir.join("file.bin");
+    let engine = CoreEngine::new(dir.join("fluxdl.db").to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(spec_speed(url, &out, 1, None, 300_000), None)
+        .unwrap();
+    let _ = wait_for(&engine, &id, |s| s.downloaded_bytes > 100_000, 15).await;
+    let (e1, e2) = (engine.clone(), engine.clone());
+    let (i1, i2) = (id.clone(), id.clone());
+    let t1 = std::thread::spawn(move || e1.delete_download(&i1, true));
+    let t2 = std::thread::spawn(move || e2.delete_download(&i2, true));
+    t1.join().unwrap().unwrap();
+    t2.join().unwrap().unwrap();
+    assert!(engine.get_download(&id).is_none());
+    assert!(!out.exists(), "arquivo deveria ter sido removido");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!out.exists(), "arquivo ressuscitou após deletes concorrentes");
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_during_rate_limit_sleep_frees_slot_fast() {
     // B3: worker dormindo no rate limiter (5 KB/s, bloco de dezenas de KiB
     // = vários segundos de sono) acorda na hora no cancel e libera o slot

@@ -136,7 +136,6 @@
 
     <string name="storage_section">Armazenamento</string>
     <string name="clear_completed">Limpar concluídos</string>
-    <string name="clear_completed_done">%1$d item(ns) removido(s)</string>
 
     <string name="notifications_section">Notificações</string>
     <string name="notifications_enabled">Mostrar progresso</string>

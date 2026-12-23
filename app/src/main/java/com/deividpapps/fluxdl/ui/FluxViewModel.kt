@@ -13,6 +13,9 @@ import com.deividpapps.fluxdl.data.SettingsStore
 import com.deividpapps.fluxdl.data.SortMode
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.UiDownload
+import com.deividpapps.fluxdl.data.UserAction
+import com.deividpapps.fluxdl.data.batchSummary
+import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.applyFilters
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
@@ -261,14 +264,42 @@ class FluxViewModel(
         }
     }
 
-    private fun io(block: () -> Unit) {
+    private fun io(action: UserAction = UserAction.GENERIC, block: () -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 block()
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
+                // Nunca texto cru: humanizador central (msg=/classe fora).
+                _state.update { it.copy(message = humanizeError(t, action)) }
+            }
+        }
+    }
+
+    /** Ação em lote com resumo honesto: sucesso/falha, nunca silêncio. */
+    private fun ioBatch(
+        verbPast: String,
+        action: UserAction,
+        ids: Set<String>,
+        block: (String) -> Unit
+    ) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var success = 0
+            val failures = mutableListOf<String>()
+            for (id in ids) {
+                try {
+                    block(id)
+                    success++
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    failures += humanizeError(t, action)
+                }
+            }
+            batchSummary(verbPast, success, failures)?.let { summary ->
+                _state.update { it.copy(message = summary) }
             }
         }
     }
@@ -312,36 +343,47 @@ class FluxViewModel(
         _state.update { it.copy(selectionMode = false, selectedIds = emptySet()) }
     }
 
-    fun pause(id: String) = io { repo.pause(id) }
-    fun resume(id: String) = io { repo.resume(id) }
-    fun retry(id: String) = io { repo.retry(id) }
-    fun cancel(id: String) = io { repo.cancel(id) }
+    fun pause(id: String) = io(UserAction.PAUSE) { repo.pause(id) }
+    fun resume(id: String) = io(UserAction.RESUME) { repo.resume(id) }
+    fun retry(id: String) = io(UserAction.RETRY) { repo.retry(id) }
+    fun cancel(id: String) = io(UserAction.CANCEL) { repo.cancel(id) }
 
     fun delete(id: String, deleteFile: Boolean) {
-        io { repo.delete(id, deleteFile) }
+        // Destino conhecido da UI: se o item já sumiu do motor
+        // (fantasma), o arquivo ainda é limpo quando pedido.
+        val known = _state.value.downloads.firstOrNull { it.id == id }
+        io(UserAction.DELETE) {
+            repo.delete(id, deleteFile, known?.outputUri, known?.outputPath)
+        }
         _state.update { it.copy(selectedIds = it.selectedIds - id) }
     }
 
     fun pauseSelected() {
-        val ids = _state.value.selectedIds
-        io { ids.forEach { runCatching { repo.pause(it) } } }
+        ioBatch("pausado", UserAction.PAUSE, _state.value.selectedIds) {
+            repo.pause(it)
+        }
     }
 
     fun resumeSelected() {
-        val ids = _state.value.selectedIds
-        io { ids.forEach { runCatching { repo.resume(it) } } }
+        ioBatch("retomado", UserAction.RESUME, _state.value.selectedIds) {
+            repo.resume(it)
+        }
     }
 
     fun deleteSelected(deleteFile: Boolean) {
-        val ids = _state.value.selectedIds
-        io { ids.forEach { runCatching { repo.delete(it, deleteFile) } } }
+        val known = _state.value.downloads.associateBy { it.id }
+        ioBatch("excluído", UserAction.DELETE, _state.value.selectedIds) { id ->
+            val item = known[id]
+            repo.delete(id, deleteFile, item?.outputUri, item?.outputPath)
+        }
         exitSelection()
     }
 
-    fun updateUrl(id: String, newUrl: String) = io { repo.updateUrl(id, newUrl) }
+    fun updateUrl(id: String, newUrl: String) =
+        io(UserAction.UPDATE_URL) { repo.updateUrl(id, newUrl) }
 
     fun loadChunkMap(id: String) {
-        io {
+        io(UserAction.GENERIC) {
             val chunks = repo.chunkMap(id)
             _state.update { it.copy(chunks = chunks) }
         }
@@ -396,23 +438,34 @@ class FluxViewModel(
             before.globalSpeedBps != s.globalSpeedBps ||
             before.proxy != s.proxy
         ) {
-            io {
+            io(UserAction.SETTINGS) {
                 repo.setLimits(s.maxConcurrent, s.globalSpeedBps, s.proxy.ifBlank { null })
             }
         }
     }
 
-    fun clearCompleted(onDone: (Int) -> Unit) {
-        val ids = _state.value.downloads.filter { it.isFinished }.map { it.id }
+    /** Limpa concluídos; [onDone] recebe o resumo humano (ou null). */
+    fun clearCompleted(onDone: (String?) -> Unit) {
+        val items = _state.value.downloads.filter { it.isFinished }
         viewModelScope.launch(Dispatchers.IO) {
             var removed = 0
-            for (id in ids) {
-                runCatching {
-                    repo.delete(id, true)
+            val failures = mutableListOf<String>()
+            for (item in items) {
+                try {
+                    repo.delete(item.id, true, item.outputUri, item.outputPath)
                     removed++
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    failures += humanizeError(t, UserAction.DELETE)
                 }
             }
-            withContext(Dispatchers.Main) { onDone(removed) }
+            val summary = if (items.isEmpty()) {
+                "Nenhum download concluído para limpar."
+            } else {
+                batchSummary("removido", removed, failures)
+            }
+            withContext(Dispatchers.Main) { onDone(summary) }
         }
     }
 
@@ -443,7 +496,9 @@ class FluxViewModel(
     suspend fun probe(url: String, headers: Map<String, String>): ProbeResult? {
         return probeResult(url, headers)
             .onFailure { t ->
-                _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
+                _state.update {
+                    it.copy(message = humanizeError(t, UserAction.PROBE))
+                }
             }
             .getOrNull()
     }
@@ -499,7 +554,9 @@ class FluxViewModel(
             url, fileName, connections, priority, perItemSpeedBps, expectedSha256,
             headers, scheduledAtMs, proxy
         ).onFailure { t ->
-            _state.update { it.copy(message = t.message ?: t.javaClass.simpleName) }
+            _state.update {
+                it.copy(message = humanizeError(t, UserAction.ADD))
+            }
         }.getOrNull()
     }
 }

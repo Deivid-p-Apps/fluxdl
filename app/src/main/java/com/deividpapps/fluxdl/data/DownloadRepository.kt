@@ -38,7 +38,17 @@ interface DownloadRepository {
     fun resume(id: String)
     fun retry(id: String)
     fun cancel(id: String)
-    fun delete(id: String, deleteFile: Boolean)
+    /**
+     * Exclui (idempotente no motor). [knownOutputUri]/[knownOutputPath]
+     * vêm da UI: se o item já sumiu do motor mas a tela ainda o mostrava
+     * (fantasma), o arquivo ainda é limpo quando [deleteFile].
+     */
+    fun delete(
+        id: String,
+        deleteFile: Boolean,
+        knownOutputUri: String? = null,
+        knownOutputPath: String? = null
+    )
     fun updateUrl(id: String, newUrl: String)
     fun chunkMap(id: String): List<ChunkInfo>
     fun setLimits(maxConcurrent: Int, globalSpeedBps: Long, proxy: String?)
@@ -47,7 +57,10 @@ interface DownloadRepository {
 class EngineRepository(
     private val engineProvider: () -> Engine,
     private val targetsProvider: () -> OutputTargets,
-    override val snapshots: StateFlow<List<DownloadSnapshot>>
+    override val snapshots: StateFlow<List<DownloadSnapshot>>,
+    // Avisa a lista de snapshots que o item sumiu: sem isto o excluído
+    // virava fantasma na Home/detalhes (motor não emite remoção).
+    private val onDeleted: (String) -> Unit = {}
 ) : DownloadRepository {
 
     // Resolvidos por chamada (em IO): o motor sobe assíncrono na abertura
@@ -169,11 +182,24 @@ class EngineRepository(
         engine.cancelDownload(id)
     }
 
-    override fun delete(id: String, deleteFile: Boolean) {
+    override fun delete(
+        id: String,
+        deleteFile: Boolean,
+        knownOutputUri: String?,
+        knownOutputPath: String?
+    ) {
         val snap = engine.getDownload(id)
+        // Idempotente no motor: já excluído/concorrente retorna Ok
+        // (concorrente só retorna após a primeira terminar, então
+        // apagar o arquivo aqui nunca corre com o worker).
         engine.deleteDownload(id, false)
-        if (deleteFile && snap != null) {
-            targets.deleteOutput(snap.outputUri, snap.outputPath)
+        // Some da lista imediatamente, antes mesmo de limpar o arquivo.
+        onDeleted(id)
+        if (deleteFile) {
+            targets.deleteOutput(
+                snap?.outputUri ?: knownOutputUri,
+                snap?.outputPath ?: knownOutputPath
+            )
         }
     }
 

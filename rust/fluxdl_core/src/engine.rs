@@ -1288,7 +1288,11 @@ impl CoreEngine {
     }
 
     pub fn pause_download(&self, id: &str) -> Result<(), String> {
-        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        // Idempotente: pausar item que já sumiu (excluído em outra tela/
+        // toque duplo) é sucesso silencioso — o objetivo já foi atingido.
+        let Some(row) = self.db.get(id)? else {
+            return Ok(());
+        };
         // Clones ligados antes dos blocos: guard temporário de scrutinee/
         // expressão viveria durante o sync_data abaixo, segurando os locks
         // de `tasks` e de `ctl.target` por toda a duração do fdatasync.
@@ -1326,11 +1330,14 @@ impl CoreEngine {
     }
 
     pub fn cancel_download(&self, id: &str) -> Result<(), String> {
-        self.db.get(id)?.ok_or("download não encontrado")?;
+        // Idempotente como o pause: cancelar item já excluído é Ok.
+        if self.db.get(id)?.is_none() {
+            return Ok(());
+        }
         if let Some(ctl) = self.tasks.lock().unwrap().get(id).cloned() {
             ctl.request_cancel();
         }
-        let _ = self.db.transition_status(
+        let moved = self.db.transition_status(
             id,
             &[
                 st::QUEUED,
@@ -1342,7 +1349,11 @@ impl CoreEngine {
             ],
             st::CANCELLED,
         )?;
-        self.db.log(id, "cancelado");
+        // Log só quando algo transicionou: cancelar concluído/cancelado
+        // não grava "cancelado" mentindo no histórico.
+        if moved {
+            self.db.log(id, "cancelado");
+        }
         self.emit_force(id);
         Ok(())
     }
@@ -1490,20 +1501,54 @@ impl CoreEngine {
         // Um resume que venceu o lock antes da marca já gravou QUEUED —
         // a transição para CANCELLED abaixo cobre esse caso, e um worker
         // que o tick tenha claimado nesse intervalo é aguardado no ack.
-        let row = {
-            let _lifecycle = self.lifecycle_lock.lock().unwrap();
-            if !self.deleting.lock().unwrap().insert(id.to_string()) {
-                return Err("exclusão já em andamento".to_string());
-            }
-            match self.db.get(id) {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    self.deleting.lock().unwrap().remove(id);
-                    return Err("download não encontrado".to_string());
+        // Idempotente: excluir de novo (toque duplo, item fantasma de
+        // outra tela, lote repetido) é sucesso silencioso. Exclusão
+        // concorrente AGUARDA a primeira terminar antes de retornar Ok:
+        // retornar cedo deixaria o Kotlin apagar o arquivo com o worker
+        // ainda escrevendo. Se a primeira falhar (worker não parou no
+        // teto), esta tenta excluir ela mesma.
+        let row = loop {
+            let claimed = {
+                let _lifecycle = self.lifecycle_lock.lock().unwrap();
+                if !self.deleting.lock().unwrap().insert(id.to_string()) {
+                    None
+                } else {
+                    match self.db.get(id) {
+                        Ok(Some(row)) => Some(Ok(row)),
+                        Ok(None) => {
+                            self.deleting.lock().unwrap().remove(id);
+                            // Já sumiu: objetivo atingido.
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            self.deleting.lock().unwrap().remove(id);
+                            Some(Err(e))
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.deleting.lock().unwrap().remove(id);
-                    return Err(e);
+            };
+            match claimed {
+                Some(Ok(row)) => break row,
+                Some(Err(e)) => return Err(e),
+                None => {
+                    // Outra exclusão em andamento: espera o tombstone
+                    // limpar (teto acima dos 10 s do ack do worker).
+                    let deadline =
+                        Instant::now() + Duration::from_secs(15);
+                    while self.deleting.lock().unwrap().contains(id) {
+                        if Instant::now() >= deadline {
+                            return Err(
+                                "download ainda parando; tente excluir de novo em instantes"
+                                    .to_string(),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    // Tombstone limpo: se a linha sumiu, sucesso; se
+                    // ficou (primeira falhou), o loop tenta de novo.
+                    if self.db.get(id)?.is_none() {
+                        return Ok(());
+                    }
                 }
             }
         };

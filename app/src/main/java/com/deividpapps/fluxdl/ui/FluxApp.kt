@@ -172,6 +172,10 @@ fun FluxAppRoute(
         val openDetails = remember { { id: String -> screen = Screen.Details(id) } }
         val openNew = remember { { showNew = true } }
 
+        val feedback = remember {
+            { message: String -> scope.launch { snackbarHost.showSnackbar(message) }; Unit }
+        }
+
         // Pasta SAF opcional (Configurações -> Armazenamento).
         val folderLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.OpenDocumentTree()
@@ -183,13 +187,25 @@ fun FluxAppRoute(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                 } catch (_: Exception) {
+                    feedback(
+                        "Não foi possível guardar o acesso a essa pasta. " +
+                            "Escolha a pasta de novo em Configurações."
+                    )
+                    return@rememberLauncherForActivityResult
                 }
                 vm.updateSettings { it.copy(safTreeUri = uri.toString()) }
             }
         }
 
         fun openDownloadFile(download: UiDownload) {
-            val uri = targets.openableUri(download.outputUri, download.outputPath) ?: return
+            val uri = targets.openableUri(download.outputUri, download.outputPath)
+            if (uri == null) {
+                feedback(
+                    "Não foi possível abrir o arquivo. " +
+                        "Ele pode ter sido movido ou apagado."
+                )
+                return
+            }
             val ext = download.fileName.substringAfterLast('.', "").lowercase()
             val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -199,6 +215,9 @@ fun FluxAppRoute(
             try {
                 context.startActivity(Intent.createChooser(intent, download.fileName))
             } catch (_: Exception) {
+                feedback(
+                    "Nenhum app neste aparelho abre esse tipo de arquivo."
+                )
             }
         }
 
@@ -206,10 +225,6 @@ fun FluxAppRoute(
         val openCategory = remember {
             { c: SettingsCategory -> settingsCategoryName = c.name }
         }
-        val feedback = remember {
-            { message: String -> scope.launch { snackbarHost.showSnackbar(message) }; Unit }
-        }
-
         LaunchedEffect(pendingUrl) {
             if (!pendingUrl.isNullOrBlank()) showNew = true
         }

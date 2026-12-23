@@ -89,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.DownloadFilter
 import com.deividpapps.fluxdl.data.SortMode
 import com.deividpapps.fluxdl.data.UiDownload
@@ -837,7 +838,7 @@ private fun DownloadRowCard(
             if (!msg.isNullOrBlank()) {
                 Spacer(Modifier.height(8.dp))
                 NoticeBanner(
-                    text = msg,
+                    text = humanizeEngineText(msg),
                     kind = if (item.status == "FAILED") NoticeKind.ERROR else NoticeKind.INFO
                 )
             }

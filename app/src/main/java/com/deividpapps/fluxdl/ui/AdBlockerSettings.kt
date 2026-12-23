@@ -56,6 +56,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.UserAction
+import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.BUILTIN_FILTER_DOMAINS
 import com.deividpapps.fluxdl.data.FilterListInfo
@@ -129,7 +132,7 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
                     )
                 }
                 .onFailure { error ->
-                    val message = error.message ?: "Falha ao instalar a lista."
+                    val message = humanizeError(error, UserAction.FILTER)
                     if (fromShortcut) onFeedback(message) else urlError = message
                 }
         }
@@ -145,7 +148,7 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
         }
         validateFilterListUrl(trimmed, allowHttp = false)
             .onSuccess { install(it, allowHttp = false) }
-            .onFailure { urlError = it.message }
+            .onFailure { urlError = humanizeError(it, UserAction.FILTER) }
     }
 
     Column(
@@ -236,7 +239,10 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
         }
 
         state.loadError?.let { error ->
-            NoticeBanner(text = error, kind = NoticeKind.ERROR)
+            NoticeBanner(
+                text = humanizeEngineText(error, UserAction.FILTER),
+                kind = NoticeKind.ERROR
+            )
             OutlinedButton(
                 onClick = { AdBlockFilterStore.reload() },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
@@ -585,8 +591,9 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
                                 .onSuccess { onFeedback(removedOk) }
                                 .onFailure { error ->
                                     onFeedback(
-                                        error.message
-                                            ?: "Falha ao remover a lista."
+                                        humanizeError(
+                                            error, UserAction.FILTER
+                                        )
                                     )
                                 }
                         }
@@ -718,7 +725,10 @@ private fun InstalledFilterRow(
         }
         info.lastError?.let { error ->
             Spacer(Modifier.height(10.dp))
-            NoticeBanner(text = error, kind = NoticeKind.ERROR)
+            NoticeBanner(
+                text = humanizeEngineText(error, UserAction.FILTER),
+                kind = NoticeKind.ERROR
+            )
         }
         Spacer(Modifier.height(10.dp))
         FlowRow(

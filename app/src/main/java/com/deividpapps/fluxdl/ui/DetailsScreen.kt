@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
@@ -185,11 +186,11 @@ fun DetailsScreen(
                 )
                 item.error?.let { err ->
                     Spacer(Modifier.height(10.dp))
-                    NoticeBanner(err, NoticeKind.ERROR)
+                    NoticeBanner(humanizeEngineText(err), NoticeKind.ERROR)
                 }
                 item.message?.let { msg ->
                     Spacer(Modifier.height(8.dp))
-                    NoticeBanner(msg, NoticeKind.INFO)
+                    NoticeBanner(humanizeEngineText(msg), NoticeKind.INFO)
                 }
             }
         }
@@ -442,6 +443,9 @@ fun DetailsScreen(
                     onClick = {
                         vm.delete(item.id, deleteFile)
                         showDelete = false
+                        // Item some da lista ao excluir: volta pra Home
+                        // em vez de cair na tela vazia de não encontrado.
+                        onBack()
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
