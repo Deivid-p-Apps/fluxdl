@@ -23,12 +23,17 @@ class MainActivity : ComponentActivity() {
     /** URL recebida via Compartilhar / navegador. */
     private var sharedUrl by mutableStateOf<String?>(null)
 
-    /** URL nova detectada na área de transferência (app aberto). */
-    private var clipboardUrl by mutableStateOf<String?>(null)
+    /**
+     * Link novo da área de transferência aguardando decisão no banner
+     * (Baixar/Ignorar). Nunca abre folha nem baixa sozinho.
+     */
+    private var clipboardOffer by mutableStateOf<
+        com.deividpapps.fluxdl.data.CapturedLink?
+    >(null)
+    private val sessionSeenClipboardHashes = mutableSetOf<String>()
 
     /** Magnet/.torrent recebido de outro app. */
     private var pendingTorrent by mutableStateOf<String?>(null)
-    private var lastClipboardText: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -50,13 +55,37 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         setContent {
             FluxAppRoute(
-                pendingUrl = sharedUrl ?: clipboardUrl,
-                onConsumePendingUrl = {
-                    sharedUrl = null
-                    clipboardUrl = null
-                },
+                pendingUrl = sharedUrl,
+                onConsumePendingUrl = { sharedUrl = null },
                 pendingTorrent = pendingTorrent,
-                onConsumePendingTorrent = { pendingTorrent = null }
+                onConsumePendingTorrent = { pendingTorrent = null },
+                clipboardOffer = clipboardOffer,
+                onClipboardDownload = { link ->
+                    sessionSeenClipboardHashes += link.hash
+                    clipboardOffer = null
+                    if (link.kind ==
+                        com.deividpapps.fluxdl.data.CapturedLinkKind.MAGNET
+                    ) {
+                        pendingTorrent = link.value
+                    } else {
+                        sharedUrl = link.value
+                    }
+                },
+                // Persistir o ignorado é do ViewModel (FluxApp);
+                // aqui só limpa a oferta.
+                onClipboardIgnore = { link ->
+                    sessionSeenClipboardHashes += link.hash
+                    clipboardOffer = null
+                },
+                onClipboardConsume = { clipboardOffer = null },
+                onClipboardDismiss = {
+                    // Dispensar = não reoferecer nesta sessão (o X diz
+                    // isso); ignorar para sempre é o botão Ignorar.
+                    clipboardOffer?.let {
+                        sessionSeenClipboardHashes += it.hash
+                    }
+                    clipboardOffer = null
+                }
             )
         }
     }
@@ -102,9 +131,12 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
-        readClipboardIfNewUrl()
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android 10+: clipboard só com app em primeiro plano E com
+        // foco. onResume pode rodar antes do foco (leitura negada em
+        // silêncio); o foco é o momento confiável de oferecer.
+        if (hasFocus) readClipboardOffer()
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -146,16 +178,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun readClipboardIfNewUrl() {
+    private fun readClipboardOffer() {
         try {
+            val settings = DownloadRuntime.settingsStore?.current
+            if (settings?.clipboardCapture == false) {
+                clipboardOffer = null
+                return
+            }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            if (!cm.hasPrimaryClip()) return
-            val clip: ClipData = cm.primaryClip ?: return
-            if (clip.itemCount == 0) return
-            val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return
-            if (text == lastClipboardText) return
-            lastClipboardText = text
-            extractUrl(text)?.let { clipboardUrl = it }
+            if (!cm.hasPrimaryClip()) {
+                clipboardOffer = null
+                return
+            }
+            val clip: ClipData = cm.primaryClip ?: run {
+                clipboardOffer = null
+                return
+            }
+            if (clip.itemCount == 0) {
+                clipboardOffer = null
+                return
+            }
+            val text = clip.getItemAt(0).coerceToText(this)?.toString()
+            // Revalida oferta aberta: copiar outro link em outro app e
+            // voltar não pode manter o banner do link antigo ("Baixar"
+            // baixaria o velho achando que é o novo).
+            val currentFirst = com.deividpapps.fluxdl.data
+                .firstCapturedLink(text)
+            if (clipboardOffer != null &&
+                currentFirst?.hash == clipboardOffer?.hash
+            ) {
+                return
+            }
+            val offer = com.deividpapps.fluxdl.data.clipboardOfferForLink(
+                link = currentFirst,
+                enabled = settings?.clipboardCapture ?: true,
+                ignoredHashes = settings?.ignoredClipboardHashes
+                    ?.toSet() ?: emptySet(),
+                sessionSeenHashes = sessionSeenClipboardHashes,
+                // Download já existente é consumido na tela (ela tem a
+                // lista); aqui a decisão é só captura/ignorado/sessão.
+                existingDedupeKeys = emptySet()
+            )
+            if (offer == null) {
+                clipboardOffer = null
+                return
+            }
+            // Sessão registra na DECISÃO (baixar/ignorar/dispensar),
+            // não na oferta.
+            clipboardOffer = offer
         } catch (_: Exception) {
             // Android restringe leitura em segundo plano: ignorar.
         }

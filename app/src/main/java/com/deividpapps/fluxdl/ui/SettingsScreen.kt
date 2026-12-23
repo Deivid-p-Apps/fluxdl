@@ -453,6 +453,37 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
                     )
                 }
             )
+            RowDivider()
+            SettingsRow(
+                title = stringResource(R.string.clipboard_capture),
+                subtitle = stringResource(R.string.clipboard_capture_desc),
+                trailing = {
+                    Switch(
+                        checked = settings.clipboardCapture,
+                        onCheckedChange = { v ->
+                            vm.updateSettings { it.copy(clipboardCapture = v) }
+                        }
+                    )
+                }
+            )
+            if (settings.ignoredClipboardHashes.isNotEmpty()) {
+                RowDivider()
+                SettingsRow(
+                    title = stringResource(
+                        R.string.clipboard_ignored_count,
+                        settings.ignoredClipboardHashes.size
+                    ),
+                    subtitle = null,
+                    trailing = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { vm.clearIgnoredClipboardLinks() },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(stringResource(R.string.clipboard_ignored_clear))
+                        }
+                    }
+                )
+            }
         }
         SectionCard(title = stringResource(R.string.connections)) {
             // Estado local durante o arrasto; salvar+FFI só ao soltar

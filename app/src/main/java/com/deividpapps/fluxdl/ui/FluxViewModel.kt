@@ -66,7 +66,10 @@ data class FluxUiState(
     val categoryCounts: Map<DownloadCategory, Int> = emptyMap(),
     val pinnedDownloads: List<UiDownload> = emptyList(),
     val recentDownloads: List<UiDownload> = emptyList(),
-    val totalSpeedBps: Long = 0L
+    val totalSpeedBps: Long = 0L,
+    /** Chaves de dedupe dos downloads existentes (captura/importação),
+     *  calculadas em Default, nunca na composição a cada tick. */
+    val existingDedupeKeys: Set<String> = emptySet()
 )
 
 /** Derivados de uma lista de downloads (função pura, testada). */
@@ -78,7 +81,8 @@ data class DerivedDownloads(
     val categoryCounts: Map<DownloadCategory, Int>,
     val pinned: List<UiDownload>,
     val recent: List<UiDownload>,
-    val totalSpeedBps: Long
+    val totalSpeedBps: Long,
+    val existingDedupeKeys: Set<String>
 )
 
 fun deriveDownloads(
@@ -100,7 +104,12 @@ fun deriveDownloads(
     },
     pinned = downloads.filter { it.id in pinnedIds },
     recent = downloads.sortedByDescending { it.createdAtMs }.take(6),
-    totalSpeedBps = downloads.filter { it.isActive }.sumOf { it.speedBps }
+    totalSpeedBps = downloads.filter { it.isActive }.sumOf { it.speedBps },
+    existingDedupeKeys = downloads.mapTo(HashSet()) {
+        com.deividpapps.fluxdl.data.linkDedupeKey(
+            com.deividpapps.fluxdl.data.CapturedLinkKind.HTTP, it.url
+        )
+    }
 )
 
 /** Snapshot já transformado em Default, com os parâmetros usados. */
@@ -226,7 +235,9 @@ class FluxViewModel(
                             categoryCounts = mapped.derived.categoryCounts,
                             pinnedDownloads = mapped.derived.pinned,
                             recentDownloads = mapped.derived.recent,
-                            totalSpeedBps = mapped.derived.totalSpeedBps
+                            totalSpeedBps = mapped.derived.totalSpeedBps,
+                            existingDedupeKeys =
+                                mapped.derived.existingDedupeKeys
                         )
                     }
                     // Filtro/busca/pin mudou enquanto o snapshot era
@@ -281,7 +292,8 @@ class FluxViewModel(
                         categoryCounts = derived.categoryCounts,
                         pinnedDownloads = derived.pinned,
                         recentDownloads = derived.recent,
-                        totalSpeedBps = derived.totalSpeedBps
+                        totalSpeedBps = derived.totalSpeedBps,
+                        existingDedupeKeys = derived.existingDedupeKeys
                     )
                 } else {
                     st
@@ -585,6 +597,71 @@ class FluxViewModel(
         } catch (t: Throwable) {
             Result.failure<String>(t)
         }
+    }
+
+    /**
+     * Importação em lote: adiciona pela fila existente com os padrões
+     * das configurações (nome derivado da URL, sem probe por item —
+     * sondar 200 links seria martelar servidor e travar a importação;
+     * o motor descobre tamanho/retomada ao baixar). Resumo honesto
+     * sucesso/falha no fim, nunca silêncio.
+     */
+    fun addDownloadBatch(
+        urls: List<String>,
+        onDone: (String?, List<String>) -> Unit
+    ) {
+        if (urls.isEmpty()) {
+            onDone(null, emptyList())
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = store.current
+            var success = 0
+            val failures = mutableListOf<String>()
+            val failedUrls = mutableListOf<String>()
+            for (url in urls) {
+                try {
+                    repo.add(
+                        url = url,
+                        fileName = com.deividpapps.fluxdl.data.sanitizeFileName(
+                            com.deividpapps.fluxdl.data.fileNameFromUrl(url)
+                        ),
+                        connections = s.defaultConnections,
+                        priority = 0,
+                        perItemSpeedBps = 0L,
+                        expectedSha256 = null,
+                        headers = emptyMap(),
+                        scheduledAtMs = 0L,
+                        proxy = s.proxy.ifBlank { null },
+                        safTreeUri = s.safTreeUri
+                    )
+                    success++
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    failures += humanizeError(t, UserAction.ADD)
+                    failedUrls += url
+                }
+            }
+            val summary = batchSummary("adicionado", success, failures)
+            withContext(Dispatchers.Main) { onDone(summary, failedUrls) }
+        }
+    }
+
+    /** Ignorar link do clipboard para sempre (só o hash é guardado). */
+    fun ignoreClipboardLink(hash: String) {
+        store.update { s ->
+            s.copy(
+                ignoredClipboardHashes =
+                    com.deividpapps.fluxdl.data.addIgnoredClipboardHash(
+                        s.ignoredClipboardHashes, hash
+                    )
+            )
+        }
+    }
+
+    fun clearIgnoredClipboardLinks() {
+        store.update { it.copy(ignoredClipboardHashes = emptyList()) }
     }
 
     suspend fun addDownload(

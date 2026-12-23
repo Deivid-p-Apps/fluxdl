@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -79,7 +81,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.CapturedLink
 import com.deividpapps.fluxdl.data.DownloadCategory
+import com.deividpapps.fluxdl.data.exportLinksText
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.outputUriUnderTree
 import com.deividpapps.fluxdl.data.SettingsStore
@@ -123,7 +127,13 @@ fun FluxAppRoute(
     pendingUrl: String?,
     onConsumePendingUrl: () -> Unit,
     pendingTorrent: String? = null,
-    onConsumePendingTorrent: () -> Unit = {}
+    onConsumePendingTorrent: () -> Unit = {},
+    clipboardOffer: CapturedLink? = null,
+    onClipboardDownload: (CapturedLink) -> Unit = {},
+    onClipboardIgnore: (CapturedLink) -> Unit = {},
+    onClipboardDismiss: () -> Unit = {},
+    /** Consome sem registrar sessão (link já existente). */
+    onClipboardConsume: () -> Unit = {}
 ) {
     val context = LocalContext.current
     // Sem init bloqueante na composição: o motor sobe em IO desde a
@@ -168,6 +178,32 @@ fun FluxAppRoute(
             SettingsCategory.entries.firstOrNull { it.name == name }
         }
         var showNew by remember { mutableStateOf(false) }
+        var showImport by remember { mutableStateOf(false) }
+        // Texto/seleção da importação vivem aqui (remember puro, NÃO
+        // saveable: 256k chars no Bundle estoura a transação e a
+        // seleção guarda hash, nunca chave com token): abrir um
+        // magnet e voltar não joga a prévia fora; morte de processo
+        // perder a prévia é aceitável. null = nunca tocou na seleção.
+        var importText by remember { mutableStateOf("") }
+        var importDeselectedHashes by remember {
+            mutableStateOf<Set<String>?>(null)
+        }
+        var importTruncatedNotice by remember { mutableStateOf(false) }
+        // Geração da importação: callback de lote antigo nunca
+        // sobrescreve texto novo nem força a folha sobre outra tela.
+        var importGeneration by remember { mutableStateOf(0) }
+        // Falhos de lote supersedido aguardando a próxima abertura da
+        // folha: nunca anexados num texto que a folha aberta vai
+        // sobrescrever no saveState, nem apagados por outro lote.
+        var pendingFailedLinks by remember {
+            mutableStateOf<List<String>>(emptyList())
+        }
+        // Snapshot congelado ao abrir exportar: contagem confirmada
+        // não muda sob o usuário com downloads atualizando.
+        var exportSnapshot by remember { mutableStateOf<String?>(null) }
+        // Magnet vindo da importação: mesma fila do pendingTorrent,
+        // sem buscar metadados até o usuário tocar na tela Torrents.
+        var magnetRequest by remember { mutableStateOf<String?>(null) }
         // Navegador aberto uma vez fica vivo (oculto e pausado) atrás das
         // outras telas: voltar pra Home do app não perde guias/WebViews.
         var browserOpened by rememberSaveable { mutableStateOf(false) }
@@ -206,6 +242,7 @@ fun FluxAppRoute(
 
         // Pasta SAF opcional (Configurações -> Armazenamento).
         val folderAccessFailed = stringResource(R.string.folder_access_failed)
+        val exportEmpty = stringResource(R.string.export_links_empty)
         val openFileFailed = stringResource(R.string.open_file_failed)
         val noAppForFile = stringResource(R.string.no_app_for_file)
         val folderLauncher = rememberLauncherForActivityResult(
@@ -345,6 +382,33 @@ fun FluxAppRoute(
                             settingsCategoryName = null
                             screen = Screen.Settings
                             scope.launch { drawerState.close() }
+                        },
+                        onImportLinks = {
+                            importGeneration++
+                            if (pendingFailedLinks.isNotEmpty()) {
+                                val merge = com.deividpapps.fluxdl.data
+                                    .mergePendingFailed(
+                                        importText, pendingFailedLinks
+                                    )
+                                importText = merge.text
+                                pendingFailedLinks = merge.remainingPending
+                                if (merge.truncated) {
+                                    importTruncatedNotice = true
+                                }
+                            }
+                            showImport = true
+                            scope.launch { drawerState.close() }
+                        },
+                        onExportLinks = {
+                            scope.launch { drawerState.close() }
+                            val text = exportLinksText(
+                                state.downloads.map { it.url }
+                            )
+                            if (text.isBlank()) {
+                                feedback(exportEmpty)
+                            } else {
+                                exportSnapshot = text
+                            }
                         }
                     )
                 }
@@ -555,8 +619,17 @@ fun FluxAppRoute(
                         is Screen.Torrent -> TorrentScreen(
                             settings = state.settings,
                             vm = vm,
-                            initialSource = pendingTorrent,
-                            onConsumeInitialSource = onConsumePendingTorrent,
+                            initialSource = pendingTorrent ?: magnetRequest,
+                            onConsumeInitialSource = {
+                                // Consome só a fonte entregue: magnet
+                                // compartilhado e de importação não se
+                                // apagam mutuamente.
+                                if (pendingTorrent != null) {
+                                    onConsumePendingTorrent()
+                                } else {
+                                    magnetRequest = null
+                                }
+                            },
                             onFeedback = feedback
                         )
                         is Screen.Settings -> SettingsScreen(
@@ -577,6 +650,137 @@ fun FluxAppRoute(
                     }
                 }
             }
+        }
+
+        // Banner do clipboard: fora do navegador (não cobre a página),
+        // escondido com drawer aberto ou captura desligada, e oferta
+        // de link que já é download é CONSUMIDA (não fica travando as
+        // próximas ofertas da sessão).
+        val offer = clipboardOffer
+        val existingKeys = state.existingDedupeKeys
+        LaunchedEffect(
+            offer, existingKeys, state.settings.clipboardCapture,
+            state.loading
+        ) {
+            // Lista ainda carregando: não consome nem mostra (banner
+            // de link já existente piscando era a corrida).
+            // Captura desligada só ESCONDE (condição de exibição);
+            // consumir registraria sessão sem decisão do usuário.
+            if (offer != null && !state.loading &&
+                offer.dedupeKey in existingKeys
+            ) {
+                onClipboardConsume()
+            }
+        }
+        if (offer != null && screen !is Screen.Browser && !state.loading &&
+            drawerState.currentValue == DrawerValue.Closed &&
+            drawerState.targetValue == DrawerValue.Closed &&
+            state.settings.clipboardCapture &&
+            offer.dedupeKey !in existingKeys
+        ) {
+            Box(
+                Modifier.fillMaxSize()
+                    .windowInsetsPadding(
+                        WindowInsets.navigationBars
+                    )
+                    .padding(
+                    start = 16.dp, end = 16.dp, top = 16.dp,
+                    // Acima do FAB das telas que têm um.
+                    bottom = if (screen is Screen.Home ||
+                        screen is Screen.Torrent
+                    ) {
+                        96.dp
+                    } else {
+                        16.dp
+                    }
+                ),
+                contentAlignment = androidx.compose.ui.Alignment.BottomCenter
+            ) {
+                ClipboardOfferBanner(
+                    link = offer,
+                    onDownload = { onClipboardDownload(offer) },
+                    onIgnore = {
+                        vm.ignoreClipboardLink(offer.hash)
+                        onClipboardIgnore(offer)
+                    },
+                    onDismiss = onClipboardDismiss
+                )
+            }
+        }
+
+        if (showImport) {
+            ImportLinksSheet(
+                initialText = importText,
+                initialDeselectedHashes = importDeselectedHashes,
+                initialTruncatedNotice = importTruncatedNotice,
+                existingDedupeKeys = state.existingDedupeKeys,
+                pendingFailedCount = pendingFailedLinks.size,
+                onSaveState = { text, deselected, truncated ->
+                    importText = text
+                    importDeselectedHashes = deselected
+                    importTruncatedNotice = truncated
+                },
+                onDismiss = { showImport = false },
+                onAddHttpBatch = { urls ->
+                    showImport = false
+                    screen = Screen.Home
+                    val generation = importGeneration
+                    vm.addDownloadBatch(urls) { summary, failedUrls ->
+                        if (!summary.isNullOrBlank()) feedback(summary)
+                        val superseded = generation != importGeneration ||
+                            showImport
+                        if (superseded) {
+                            // Usuário já abriu/editou outra importação:
+                            // não sobrescreve nem força a folha; os
+                            // falhos esperam na fila e entram na
+                            // próxima abertura (dedupe + teto).
+                            if (failedUrls.isNotEmpty()) {
+                                pendingFailedLinks =
+                                    (pendingFailedLinks + failedUrls)
+                                        .distinct()
+                                feedback(
+                                    context.getString(
+                                        R.string.import_failed_queued,
+                                        pendingFailedLinks.size
+                                    )
+                                )
+                            }
+                        } else if (failedUrls.isEmpty()) {
+                            importText = ""
+                            importDeselectedHashes = null
+                            importTruncatedNotice = false
+                        } else {
+                            // Falha total/parcial não apaga a prévia:
+                            // reabre só com os que falharam, para
+                            // retry sem duplicar os que entraram.
+                            val merge = com.deividpapps.fluxdl.data
+                                .mergePendingFailed(
+                                    "", failedUrls + pendingFailedLinks
+                                )
+                            importText = merge.text
+                            pendingFailedLinks = merge.remainingPending
+                            importDeselectedHashes = null
+                            importTruncatedNotice = false
+                            showImport = true
+                        }
+                    }
+                },
+                onOpenMagnet = { magnet ->
+                    showImport = false
+                    magnetRequest = magnet
+                    screen = Screen.Torrent
+                },
+                onFeedback = feedback
+            )
+        }
+
+        exportSnapshot?.let { exportText ->
+            ExportLinksDialog(
+                linkCount = exportText.count { it == '\n' } + 1,
+                exportText = exportText,
+                onDismiss = { exportSnapshot = null },
+                onFeedback = feedback
+            )
         }
 
         if (showNew) {
@@ -614,7 +818,9 @@ private fun DrawerContent(
     onTorrent: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
     onOpenDetails: (String) -> Unit,
-    onSettings: () -> Unit
+    onSettings: () -> Unit,
+    onImportLinks: () -> Unit = {},
+    onExportLinks: () -> Unit = {}
 ) {
     Column(
         Modifier
@@ -670,6 +876,18 @@ private fun DrawerContent(
             icon = { Icon(Icons.Filled.Hub, null) },
             selected = currentScreen is Screen.Torrent,
             onClick = onTorrent
+        )
+        NavigationDrawerItem(
+            label = { Text(stringResource(R.string.import_links)) },
+            icon = { Icon(Icons.Filled.PlaylistAdd, null) },
+            selected = false,
+            onClick = onImportLinks
+        )
+        NavigationDrawerItem(
+            label = { Text(stringResource(R.string.export_links)) },
+            icon = { Icon(Icons.Filled.Share, null) },
+            selected = false,
+            onClick = onExportLinks
         )
         NavigationDrawerItem(
             label = { Text(stringResource(R.string.settings)) },

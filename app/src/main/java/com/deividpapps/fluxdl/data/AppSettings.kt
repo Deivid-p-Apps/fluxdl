@@ -31,7 +31,13 @@ data class AppSettings(
     /** Torrent: limites em B/s (0 = sem limite). Valem para torrents
      *  novos e para a próxima abertura (limite da librqbit 8.0). */
     val torrentDownloadBps: Long = 0L,
-    val torrentUploadBps: Long = 0L
+    val torrentUploadBps: Long = 0L,
+    /** Clipboard inteligente: oferecer link copiado ao voltar ao app. */
+    val clipboardCapture: Boolean = true,
+    /** Hashes (SHA-256) de links do clipboard que o usuário ignorou,
+     *  em ordem LRU (mais antigo primeiro): nunca oferecer de novo.
+     *  Hash, não o link — nada de token em disco. */
+    val ignoredClipboardHashes: List<String> = emptyList()
 )
 
 /** Preferências simples em SharedPreferences (sem dependência extra). */
@@ -61,7 +67,11 @@ class SettingsStore(context: Context) {
         browserTabs = prefs.getString("browserTabs", "") ?: "",
         torrentSeed = prefs.getBoolean("torrentSeed", true),
         torrentDownloadBps = prefs.getLong("torrentDownloadBps", 0L),
-        torrentUploadBps = prefs.getLong("torrentUploadBps", 0L)
+        torrentUploadBps = prefs.getLong("torrentUploadBps", 0L),
+        clipboardCapture = prefs.getBoolean("clipboardCapture", true),
+        ignoredClipboardHashes = (prefs.getString(
+            "ignoredClipboardHashesCsv", ""
+        ) ?: "").split(',').filter { it.isNotBlank() }
     ))
 
 
@@ -97,6 +107,11 @@ class SettingsStore(context: Context) {
                     "torrentSeed" -> edit.putBoolean(key, next.torrentSeed)
                     "torrentDownloadBps" -> edit.putLong(key, next.torrentDownloadBps)
                     "torrentUploadBps" -> edit.putLong(key, next.torrentUploadBps)
+                    "clipboardCapture" -> edit.putBoolean(key, next.clipboardCapture)
+                    "ignoredClipboardHashes" -> edit.putString(
+                        "ignoredClipboardHashesCsv",
+                        next.ignoredClipboardHashes.joinToString(",")
+                    )
                 }
             }
             edit.apply()
@@ -124,6 +139,10 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.torrentSeed != next.torrentSeed) keys += "torrentSeed"
     if (before.torrentDownloadBps != next.torrentDownloadBps) keys += "torrentDownloadBps"
     if (before.torrentUploadBps != next.torrentUploadBps) keys += "torrentUploadBps"
+    if (before.clipboardCapture != next.clipboardCapture) keys += "clipboardCapture"
+    if (before.ignoredClipboardHashes != next.ignoredClipboardHashes) {
+        keys += "ignoredClipboardHashes"
+    }
     return keys
 }
 
@@ -142,5 +161,10 @@ fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
     globalSpeedBps = s.globalSpeedBps.coerceAtLeast(0L),
     torrentDownloadBps = s.torrentDownloadBps.coerceAtLeast(0L),
     torrentUploadBps = s.torrentUploadBps.coerceAtLeast(0L),
-    pinnedIds = s.pinnedIds.take(512).toSet()
+    pinnedIds = s.pinnedIds.take(512).toSet(),
+    // Só hash hex de 64 chars entra; teto LRU (mais recentes ficam)
+    // evita prefs inchando para sempre sem despejar o recém-ignorado.
+    ignoredClipboardHashes = s.ignoredClipboardHashes
+        .filter { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+        .distinct().takeLast(200)
 )

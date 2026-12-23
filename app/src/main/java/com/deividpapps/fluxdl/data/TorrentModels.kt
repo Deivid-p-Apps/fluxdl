@@ -19,14 +19,7 @@ fun extractMagnet(text: String?): String? {
         .substringBefore('>')
     if (candidate.length !in 20..8192) return null
     // Só sequestra o fluxo se tiver infohash v1 válido (hex40/base32).
-    val hash = candidate.lowercase().split('&')
-        .firstNotNullOfOrNull { part ->
-            part.removePrefix("magnet:?").removePrefix("xt=urn:btih:")
-                .takeIf { part.contains("xt=urn:btih:") }
-        } ?: return null
-    val valid = (hash.length == 40 && hash.all { it in '0'..'9' || it in 'a'..'f' }) ||
-        (hash.length == 32 && hash.all { it in 'a'..'z' || it in '2'..'7' })
-    return candidate.takeIf { valid }
+    return candidate.takeIf { magnetInfoHashHex(it) != null }
 }
 
 /** Status que mantêm o processo vivo em segundo plano. */
