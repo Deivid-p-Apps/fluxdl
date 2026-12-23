@@ -1411,11 +1411,11 @@ class BrowserUtilsTest {
                 unconfirmedReason = reason,
                 rangesYes = "aceita retomada (Range)",
                 rangesNo = "sem retomada (1 conexão)",
-                sizeDetectedFmt = "Servidor: %1$s • %2$s",
-                probeDetailsFmt = "Servidor: %1$s • %2$s • %3$s",
-                unconfirmedSizeFmt = "Tamanho não confirmado: ~%1$s • %2$s",
-                unconfirmedSizeMimeFmt = "Tamanho não confirmado: ~%1$s • %2$s • %3$s",
-                unconfirmedUnknownFmt = "Tamanho não confirmado • %1$s",
+                sizeDetectedFmt = "Servidor: %1\$s • %2\$s",
+                probeDetailsFmt = "Servidor: %1\$s • %2\$s • %3\$s",
+                unconfirmedSizeFmt = "Tamanho não confirmado: ~%1\$s • %2\$s",
+                unconfirmedSizeMimeFmt = "Tamanho não confirmado: ~%1\$s • %2\$s • %3\$s",
+                unconfirmedUnknownFmt = "Tamanho não confirmado • %1\$s",
                 unconfirmedUnknownMimeFmt = "Tamanho não confirmado • %1$s • %2$s"
             )
         // Confirmado: fato, sem motivo.
