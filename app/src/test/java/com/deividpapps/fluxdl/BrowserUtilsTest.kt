@@ -1416,7 +1416,7 @@ class BrowserUtilsTest {
                 unconfirmedSizeFmt = "Tamanho não confirmado: ~%1\$s • %2\$s",
                 unconfirmedSizeMimeFmt = "Tamanho não confirmado: ~%1\$s • %2\$s • %3\$s",
                 unconfirmedUnknownFmt = "Tamanho não confirmado • %1\$s",
-                unconfirmedUnknownMimeFmt = "Tamanho não confirmado • %1$s • %2$s"
+                unconfirmedUnknownMimeFmt = "Tamanho não confirmado • %1\$s • %2\$s"
             )
         // Confirmado: fato, sem motivo.
         assertEquals(
