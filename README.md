@@ -1,12 +1,52 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" alt="Ícone do FluxDL" width="160" height="160">
+
 # FluxDL
 
-Gerenciador de downloads para Android, sem anúncios: interface em
-**Kotlin + Jetpack Compose (Material 3)** e motor de download em
-**Rust (tokio + reqwest/rustls)**, ligados por **UniFFI**. O estado dos
-downloads e de cada segmento vive em **SQLite no lado Rust** — a UI só
-exibe fotografias de progresso (no máximo 4 atualizações/s por item).
+**Gerenciador de downloads para Android, sem anúncios — HTTP segmentado, torrent, vídeo HLS/DASH e navegador com bloqueador, numa lista única.**
 
-## O que já funciona (Fase 1)
+[![Licença: GPL-3.0-only](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0--only-blue.svg)](LICENSE)
+[![Plataforma: Android](https://img.shields.io/badge/plataforma-Android%207%2B-3DDC84.svg)](#instalação)
+[![Sem anúncios](https://img.shields.io/badge/an%C3%BAncios-nenhum-success.svg)](#privacidade-e-segurança)
+[![F-Droid: em preparação](https://img.shields.io/badge/F--Droid-em%20prepara%C3%A7%C3%A3o-yellow.svg)](#instalação)
+[![Build APK](https://github.com/Deivid-p-Apps/fluxdl/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Deivid-p-Apps/fluxdl/actions/workflows/build-apk.yml)
+
+</div>
+
+[Instalação](#instalação) · [Funcionalidades](#funcionalidades) · [Como compilar](#como-compilar) · [Arquitetura](#arquitetura) · [Privacidade e segurança](#privacidade-e-segurança) · [Licença](#licença)
+
+O **FluxDL** é um gerenciador de downloads *open source* para Android:
+baixa arquivos HTTP/HTTPS com várias conexões, torrents por magnet,
+infohash ou arquivo `.torrent`, e vídeo transmitido em partes
+(HLS/.m3u8 e DASH/.mpd) — tudo na **mesma lista**, com o mesmo card e o
+mesmo fluxo de adicionar. Traz um navegador interno com bloqueador de
+anúncios e detecção de links de mídia para baixar direto da página.
+Interface em **Kotlin + Jetpack Compose (Material 3)**, motores em
+**Rust** ligados por **UniFFI**. Sem anúncios, sem conta, sem
+telemetria.
+
+> **EN summary:** FluxDL is an open-source, ad-free download manager
+> for Android — segmented HTTP downloads, BitTorrent (magnet/.torrent),
+> HLS/DASH video downloads and a built-in browser with an ad blocker,
+> all in a single list. Kotlin/Jetpack Compose UI, Rust engines via
+> UniFFI. GPL-3.0-only; F-Droid submission in preparation (not published yet).
+
+<!--
+Screenshots: ainda não há capturas reais versionadas neste repositório.
+Quando houver capturas reais do app rodando (nunca mockups), salve em
+docs/assets/ e descomente a seção abaixo.
+
+## Capturas de tela
+
+| Downloads | Navegador | Detalhes |
+|---|---|---|
+| ![Lista de downloads](docs/assets/screenshot-downloads.png) | ![Navegador](docs/assets/screenshot-navegador.png) | ![Detalhes](docs/assets/screenshot-detalhes.png) |
+-->
+
+## Funcionalidades
+
+### Downloads HTTP segmentados
 
 - Download segmentado de 1 a 32 conexões com **roubo de trabalho**: a
   conexão rápida pega os segmentos restantes em vez de esperar a lenta.
@@ -18,253 +58,236 @@ exibe fotografias de progresso (no máximo 4 atualizações/s por item).
   velocidade **global e por item**.
 - Repetição automática com espera exponencial; **atualizar um link
   expirado sem perder o progresso**.
-- Arquivos grandes (> 4 GB, escritas posicionais em `u64`), checagem de
-  espaço livre e **verificação opcional de SHA-256**.
+- Arquivos grandes (> 4 GB), checagem de espaço livre e **verificação
+  opcional de SHA-256**.
 - Redirects, cookies, cabeçalhos personalizados, autenticação via
   cabeçalhos e **proxy**.
-- Segundo plano: *User-Initiated Data Transfer jobs* no Android 14+ e
-  foreground service (`dataSync`) nas versões anteriores, com
-  notificação de progresso e ações pausar/retomar/cancelar.
-- Arquivos salvos em `Downloads/FluxDL` via **MediaStore** (Android
-  10+) ou pasta SAF escolhida; o descritor de arquivo é entregue ao Rust.
-- Links recebidos pelo **menu Compartilhar**, por **links abertos no
-  navegador** e pela **área de transferência** (com o app aberto).
+- Segundo plano de verdade: *User-Initiated Data Transfer jobs* no
+  Android 14+ e foreground service (`dataSync`) nas versões anteriores,
+  com notificação de progresso e ações pausar/retomar/cancelar.
+- Arquivos salvos em `Download/FluxDL` via **MediaStore** (Android
+  10+) ou pasta SAF escolhida.
+- Links pelo **menu Compartilhar**, por **links abertos no navegador**
+  e pela **área de transferência** (com o app aberto) — sempre com
+  confirmação, nunca baixa sozinho.
 - Opções: somente no Wi-Fi, agendamento e retomada após reiniciar.
-- Telas: Downloads em **lista única** (HTTP e torrent lado a lado,
-  mesmo card/detalhe; gráfico de velocidade em matriz de pontos,
-  busca, filtros por chip — Todos/Ativos/Na fila/Concluídos/Com
-  erro/Torrent —, ordenação e seleção múltipla mista), Detalhes
-  únicos com seções por tipo (segmentos/URL/cabeçalhos/hash no HTTP;
-  peers/seed/arquivos/ratio no torrent), Novo download em fluxo
-  único (link, magnet, infohash ou arquivo .torrent detectados no
-  mesmo campo, prévia de arquivos antes de baixar), menu lateral
-  (Downloads, Navegador, importar/exportar, fixados, categorias,
-  recentes) e Configurações (Aparência, Downloads, Torrents,
-  Navegador, Bloqueador, Conexões, Armazenamento, Notificações,
-  Backup e restauração, Sobre). Tema escuro padrão (`#151515`/`#2A2A2A`),
-  modos Sistema/Claro/Escuro, cor de destaque, pt-BR em `strings.xml`,
-  estados vazio/carregando/erro e acessibilidade (descrições e alvos
-  grandes).
 
-## Favoritos, guia anônima e backup
+### Torrent (magnet e .torrent)
 
-- **Favoritos do navegador**: adicionar a página atual pelo menu,
-  gerenciar numa folha (editar nome/endereço, excluir com desfazer
-  que sobrevive a fechar a folha/rotação, abrir na guia atual ou em
-  nova guia — no teto de guias recusa com aviso, sem sequestrar a
-  atual) e atalhos na página inicial interna. Endereço guardado é
-  canônico e sanitizado (sem parâmetro sensível, usuário/senha ou
-  fragmento; userinfo sem esquema é recusado, nunca vira busca),
-  com dedupe canônico e teto de 100. Segredo embutido no caminho
-  do endereço não é detectável e fica como salvo (declarado na UI).
-- **Guia anônima**: não grava histórico, não é restaurada ao reabrir
-  o app, não captura miniatura, bloqueia captura/recentes enquanto
-  ativa (FLAG_SECURE) e a WebView roda sem cache de recursos, DOM
-  storage, database, cookie de terceiro e preenchimento automático;
-  usuário salvo de autenticação HTTP não é pré-preenchido e cópia
-  de link é marcada sensível. Fechar a última limpa cache HTTP e
-  dados de formulário globais. Limites do Android declarados em
-  todos os caminhos de entrada e na home/menu da guia (sem promessa
-  de "sem dados guardados"): cookie de primeira parte, alguns dados
-  de site (IndexedDB/service worker), cache de rede e credencial
-  HTTP lembrada pela plataforma são globais do app — o site pode
-  reconhecer a sessão das guias normais; teclado pode guardar o
-  digitado, cópia vai pro clipboard do sistema, download entra na
-  lista única (notificação pode mostrar o nome) e favorito salvo
-  fica salvo. Limpar histórico e dados apaga o que é do app.
-- **Backup/restauração** (Configurações): arquivo JSON versionado
-  via SAF com configurações, favoritos e listas de filtros por
-  endereço (conteúdo baixa só após confirmar a prévia; lista HTTP
-  fica pra instalação manual e não ocupa vaga do teto). Proxy,
-  cookies/sessões, histórico, guias, pasta SAF e fixados ficam fora
-  de propósito; segredo no caminho do endereço de lista/favorito
-  viaja como está (declarado). Importar valida schema estrito/
-  versão/tetos (arquivo > 1 MB é erro próprio), mostra prévia
-  informada (valor atual → valor do backup, nome/domínio das
-  listas incl. renomeada, favorito que sai com domínio+caminho
-  sem token, favorito renomeado/reordenado) e só aplica na
-  confirmação; exportar valida tamanho/roundtrip antes de abrir
-  o destino (grande demais recusa sem gravar arquivo morto);
-  restauração roda fora da composição com trava
-  anti-concorrência, resultado parcial nomeado e feedback que
-  sobrevive a sair da tela.
+Motor separado do HTTP por dentro (a interface é a lista única), com
+**librqbit 8.0.0** embutida no crate Rust:
 
-## Como compilar (APK)
+- Magnet, infohash ou arquivo `.torrent`, com **prévia e seleção de
+  arquivos** antes de baixar.
+- Progresso, peers, velocidades, pausar/retomar/excluir, **seed** ao
+  concluir e limites de velocidade.
+- **Detalhe completo do torrent**: árvore de pastas/arquivos com
+  selecionar/deselecionar e aplicar (inclusive depois de adicionar),
+  status, trackers e peers com os dados reais que o motor expõe —
+  limite declarado quando a biblioteca não expõe o dado.
+- Sessão persistida (JSON + fastresume) em pasta interna; arquivos em
+  `Android/data/.../files/Download/Torrent`.
+- A prévia só busca metadados após toque explícito, e a tela avisa
+  sempre que **o IP do aparelho fica visível** para peers, trackers e
+  DHT (é assim que BitTorrent funciona).
 
-A compilação é feita pelo **GitHub Actions**
-(`.github/workflows/build-apk.yml`): a cada push na `main` (ou disparo
-manual) ele roda os testes e `clippy` do Rust, compila o núcleo para
-`arm64-v8a`, `armeabi-v7a` e `x86_64` com `cargo-ndk` (NDK r28),
-gera os bindings Kotlin do UniFFI, roda os testes unitários e o
-Android Lint e monta o APK de debug **universal**.
+Limites declarados hoje: BitTorrent v1, TCP+DHT+trackers (**sem
+uTP/LSD**; UPnP desligado), link http(s) de `.torrent` não é aceito
+(abra o arquivo, teto de 16 MiB), limites de velocidade valem para
+torrents novos (mínimo 16 KiB/s), torrent não segue o "somente Wi-Fi"
+nem o proxy dos downloads comuns, semear continua até pausar (sem teto
+de razão/tempo) e dois torrents com o mesmo nome de arquivo na pasta
+Torrent podem colidir.
 
-> Baixe o artefato **`fluxdl-apk-debug-universal`** na aba *Actions*
-> da execução correspondente, extraia o `app-debug.apk` e instale no
-> aparelho.
+### Vídeo HLS e DASH
 
-## Estrutura
+- **HLS (.m3u8)**: escolha a qualidade (resolução/bitrate) na folha de
+  vídeos do navegador ou colando o link; o FluxDL baixa os segmentos —
+  com chave AES-128 pública quando a playlist declara, init fMP4 e
+  byte-range — e junta num arquivo tocável. Item da lista única, com
+  progresso por segmentos/bytes, pausar/retomar e retomada após morte
+  do processo (segmentos prontos não rebaixam).
+- **DASH (.mpd)**: mesmo motor de segmentos; baixa init+segmentos fMP4
+  de vídeo e áudio e junta num MP4 único via MediaMuxer do Android
+  quando os codecs são os típicos (H.264/H.265 + AAC).
+
+Decisão de formato honesta (nunca fingir MP4): o arquivo final é o
+formato real dos pedaços, declarado no download — segmentos TS viram
+`.ts` concatenado (abre em VLC/MX Player), fMP4 vira `.mp4`
+fragmentado, AAC/MP3 puros viram `.aac`/`.mp3`. Se o mux do DASH
+falhar no aparelho ou os codecs não forem juntáveis, a entrega é em
+**dois arquivos declarados no item** (vídeo + áudio ao lado), nunca
+vídeo mudo sem aviso.
+
+Limites declarados: transmissão ao vivo, DRM
+(SAMPLE-AES/FairPlay/Widevine/ContentProtection) e trilha WebM são
+recusados com explicação; legendas separadas não são baixadas; 1
+conexão por vídeo HLS (até 2 ao mesmo tempo), sem o limite de
+velocidade/agendamento do motor HTTP; com proxy ligado, HLS/DASH
+recusam/pausam em vez de vazar fora do proxy (ligar o proxy no meio
+pausa antes do próximo pedaço; o pedido já em voo pode terminar).
+
+### Navegador com bloqueador de anúncios
+
+- Guias, histórico, favoritos, página inicial interna com atalhos e
+  **guia anônima** (não grava histórico, não é restaurada, bloqueia
+  captura/recentes com `FLAG_SECURE` — os limites reais do Android são
+  declarados na própria tela, sem promessa de "sem dados guardados").
+- **Bloqueador de anúncios** com listas de filtros instaláveis
+  (formato EasyList/hosts), salvas no aparelho e funcionando offline.
+- **Detecção de links de mídia e arquivos** na página, com prévia de
+  vídeo e download em um toque — incluindo HLS/DASH.
+- Modo desktop, limpar histórico e dados, abrir em navegador externo.
+
+### Lista única e interface
+
+- Downloads HTTP, torrents, HLS e DASH **na mesma lista**, mesmo
+  card/detalhe (seções por tipo), mesmo fluxo de adicionar — tipo é
+  detalhe do item (chip/filtro), nunca uma tela separada.
+- Busca, filtros por chip (Todos/Ativos/Na fila/Concluídos/Com
+  erro/Torrent), ordenação, seleção múltipla mista, gráfico de
+  velocidade, categorias, fixados e recentes.
+- Tema escuro padrão, modos Sistema/Claro/Escuro, cor de destaque,
+  pt-BR, acessibilidade (descrições e alvos grandes).
+- **Backup/restauração** em JSON versionado via SAF (configurações,
+  favoritos e listas de filtros por endereço; proxy, cookies/sessões,
+  histórico e guias ficam fora de propósito), com prévia informada
+  antes de aplicar.
+
+## Instalação
+
+> **Estado honesto:** ainda **não há release pública** nem publicação
+> no **F-Droid** (em preparação). Por enquanto, o APK é o artefato de
+> debug gerado pelo GitHub Actions.
+
+1. Abra a aba **Actions** do repositório e a execução mais recente do
+   workflow **Build APK** na `main`.
+2. Baixe o artefato **`fluxdl-apk-debug-universal`** (o GitHub pede
+   login para baixar artefatos), extraia o `app-debug.apk` e instale
+   no aparelho.
+3. Requisitos: **Android 7.0+** (minSdk 24); APK universal para
+   `arm64-v8a`, `armeabi-v7a` e `x86_64`.
+
+Quando houver releases assinadas (e a publicação no F-Droid), esta
+seção passa a apontar para elas.
+
+## Como compilar
+
+A compilação oficial é o **GitHub Actions**
+([`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)):
+testes e `clippy` do Rust, núcleo compilado para as três ABIs com
+`cargo-ndk`, bindings Kotlin do UniFFI gerados, testes unitários,
+Android Lint e APK de debug universal.
+
+Para compilar localmente, os requisitos são os mesmos do workflow:
+
+- **JDK 21** (Temurin no CI)
+- **Android SDK**: platform `android-37.1`, build-tools `37.0.0`, com
+  `ANDROID_HOME` definido (ou `sdk.dir` em `local.properties`)
+- **Android NDK r28** (`28.2.13676358`), com `ANDROID_NDK_HOME`
+  apontando para ele
+- **Rust stable** com os alvos `aarch64-linux-android`,
+  `armv7-linux-androideabi` e `x86_64-linux-android`
+- **cargo-ndk** (`cargo install cargo-ndk --locked`)
+
+```bash
+# 1) Testes do motor Rust
+cd rust/fluxdl_core
+cargo test
+cargo clippy --all-targets
+
+# 2) Compilar o núcleo Rust para as três ABIs
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 24 \
+  -o ../../app/src/main/jniLibs \
+  build --release
+
+# 3) Gerar os bindings Kotlin do UniFFI (não são versionados)
+cargo run --bin uniffi-bindgen -- generate \
+  --library target/aarch64-linux-android/release/libfluxdl_core.so \
+  --language kotlin \
+  --out-dir ../../app/src/main/java
+# O bindgen pode gerar o pacote padrão; o app espera o pacote abaixo
+# (mesmo ajuste que o CI faz):
+GEN=$(grep -rlE "(data class|class) DownloadSnapshot" \
+  ../../app/src/main/java --include="*.kt" | head -n 1)
+sed -i "s/^package .*/package com.deividpapps.fluxdl.core/" "$GEN"
+
+# 4) Testes, Lint e APK (na raiz do repositório)
+cd ../..
+./gradlew :app:clean
+./gradlew :app:testDebugUnitTest
+./gradlew :app:lintDebug
+./gradlew :app:assembleDebug
+# APK em app/build/outputs/apk/debug/
+```
+
+## Arquitetura
 
 ```
-rust/fluxdl_core/     Motor Rust: fila, segmentos, retomada, SQLite, UniFFI
-app/src/main/java/    Kotlin/Compose: telas, ViewModel, serviços Android
-app/src/test/         Testes unitários da UI (filtros/formatos/categorias)
+rust/fluxdl_core/     Motor Rust: fila, segmentos, retomada, SQLite,
+                      torrent (librqbit), ponte UniFFI
+app/src/main/java/    Kotlin/Compose: telas, ViewModel, serviços
+                      Android, navegador, motor de segmentos HLS/DASH
+app/src/test/         Testes unitários (políticas puras/filtros/formatos)
 .github/workflows/    Build do APK no GitHub Actions
 ```
 
-## Verificações
+- **Motores separados por dentro**: HTTP (Rust tokio/reqwest + SQLite),
+  torrent (librqbit) e segmentos HLS/DASH (Kotlin) não se misturam; a
+  unificação é só na interface. Quem só usa download comum não sobe
+  sessão/DHT de torrent.
+- O estado dos downloads e de cada segmento vive em **SQLite no lado
+  Rust** — a UI só exibe fotografias de progresso (no máximo 4
+  atualizações/s por item).
+- Regras de decisão ficam em funções puras testáveis em JVM
+  (`data/*Policy.kt`), com testes em `app/src/test/`.
+- Convenções do projeto em [`AGENTS.md`](AGENTS.md) e tokens visuais em
+  [`DESIGN.md`](DESIGN.md).
 
-- Rust: `cargo test` (servidor HTTP local: conclusão segmentada,
-  pausa/retomada, servidor sem `Range`, `ETag` alterado, queda de
-  conexão com retry, hash divergente) e `cargo clippy --all-targets`.
-- Kotlin: `:app:testDebugUnitTest` (ViewModel/filtros) e
-  `:app:lintDebug`.
+## Privacidade e segurança
 
-## Pendente (fases seguintes, conforme o plano)
+- **Sem anúncios, sem conta, sem telemetria.** O tráfego é o que
+  você pede: servidores dos links que manda baixar, páginas que abre
+  no navegador interno, listas de filtros que instala e, no torrent,
+  peers/trackers/DHT — com o IP visível, avisado na tela.
+- **Nunca baixa sozinho**: clipboard, intent, importação e navegador
+  só oferecem o fluxo com confirmação.
+- **Segredos fora de UI/log/disco**: token de URL, cookie, cabeçalho
+  sensível, proxy com senha e magnet com tracker não entram em rótulo,
+  histórico ou mensagem. Favoritos guardam endereço canônico e
+  sanitizado (sem parâmetro sensível, usuário/senha ou fragmento).
+- **Backup sem segredos**: proxy, cookies/sessões, histórico e guias
+  ficam fora do arquivo de backup de propósito.
+- Downgrade HTTPS→HTTP é recusado nos motores HLS/DASH; no motor
+  HTTP, redirect que cai para HTTP segue sem credenciais, cookies e
+  cabeçalhos sensíveis. Certificado inválido cancela o carregamento
+  no navegador.
 
-- **Fase 2:** navegador interno com captura de links, player de mídia
-  e widget de lista.
-- **Fase 3:** torrents/magnet (avaliação de `librqbit`).
+## Contribuição
 
-## Extras
+Issues e pull requests são bem-vindos. Antes de contribuir:
 
-- Sem bibliotecas sem uso: entram apenas Compose/Material 3,
-  activity-compose, lifecycle-compose, core/splashscreen, ícones
-  estendidos e JNA (runtime do UniFFI). Versões conferidas no Google
-  Maven/Maven Central (Compose BOM 2026.11.01, compileSdk 37).
+- Leia [`AGENTS.md`](AGENTS.md) (regras do projeto: lista única,
+  motores separados, erro humano em PT-BR, segredos nunca em
+  UI/log/disco) e [`DESIGN.md`](DESIGN.md) (tokens visuais).
+- Mudança pequena e verificável por ciclo, com testes:
+  `cargo test` + `cargo clippy --all-targets` no Rust e
+  `./gradlew :app:testDebugUnitTest` + `./gradlew :app:lintDebug` no
+  Kotlin. O CI precisa estar verde (build limpo gerando o artefato).
+- Não prometa na interface o que o app não faz: limites reais são
+  declarados na tela e neste README.
+
+## Licença
+
+Copyright (C) 2026 Deivid-p-Apps.
+
+O FluxDL é software livre sob a **GNU General Public License, versão
+3 apenas (GPL-3.0-only)** — texto completo em [`LICENSE`](LICENSE). Dependências
+de terceiros e suas licenças (Apache-2.0/MIT na maioria; UniFFI em
+MPL-2.0 e JNA dual LGPL/Apache, com as ressalvas) estão em
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 ---
 
 Desenvolvido por Deivid-p-Apps.
-
-## Torrent
-
-Motor separado do HTTP por dentro (a interface é a lista única),
-com **librqbit 8.0.0** (Apache-2.0,
-https://github.com/ikatson/rqbit) embutida no crate Rust: magnet,
-infohash ou arquivo `.torrent`, prévia com seleção de arquivos,
-progresso/peers/velocidades, pausar/retomar/excluir, seed ao concluir
-e limites de velocidade. Sessão persistida (JSON + fastresume) em
-pasta interna; arquivos em `Android/data/.../files/Download/Torrent`.
-Limites declarados deste ciclo: BitTorrent v1, TCP+DHT+trackers (sem
-uTP/LSD — a linha 9.x da lib arrasta aws-lc/cmake para o Android;
-UPnP desligado, sem listener se a porta estiver ocupada), link
-http(s) de .torrent não é aceito (a lib baixaria o metadado sem teto;
-abra o arquivo, teto de 16 MiB), limites de velocidade valem para
-torrents novos e mudar o limite não afeta já adicionados até a próxima abertura
-(mínimo 16 KiB/s), torrent não segue o "somente Wi-Fi" nem o proxy
-dos downloads comuns, semear continua até pausar (sem teto de razão/
-tempo), adicionar pausado ainda resolve metadados via peers, e dois
-torrents com o mesmo nome de arquivo na pasta Torrent podem colidir.
-No torrent, o IP do aparelho fica visível para peers, trackers e
-DHT; a tela avisa isso sempre e a prévia só busca metadados após
-toque explícito.
-
-**Aviso — torrent privado não é respeitado:** a librqbit 8.0.0
-ignora a flag `private` do metainfo; DHT e PEX continuam ligados
-mesmo em torrent privado (não há opção pública por torrent para
-desligar). O detalhe mostra esse aviso quando o torrent é
-privado. Não use o FluxDL para torrent de tracker privado se a
-descoberta por DHT/PEX for um problema.
-
-Detalhe do torrent (mesma tela única): status com baixado/
-restante/ETA sobre os arquivos **selecionados** (rótulo muda para
-"(total)" quando não há seleção conhecida), velocidades, enviado,
-razão, tempo ativo/semeando medido nesta sessão do app; árvore de
-arquivos/pastas com checkbox tri-state, expandir/recolher, busca
-sem acento, filtro concluídos/pendentes, progresso por arquivo,
-selecionar todos/nenhum, aplicar seleção sem pausar e abrir
-arquivo concluído (teto de 2.000 linhas renderizadas, declarado
-na tela); trackers mascarados como `esquema://host[:porta]`
-(caminho/query/userinfo, que podem conter passkey, nunca são
-exibidos nem guardados; host com underscore é exibido, host
-IDN/Unicode não é mascarável com segurança e entra na
-contagem declarada de não exibidos, junto com o que passar
-do teto de 64 trackers exibidos — lista vazia só significa
-"nenhum tracker" quando nada foi omitido; registro antigo
-ou cortado é declarado como lista possivelmente incompleta)
-e estado de DHT/PEX/LSD — os trackers
-exibidos espelham a fonte que a biblioteca recebeu (arquivo
-`.torrent` ⇒ só o announce dele; magnet ⇒ só os `tr=`), e
-re-adicionar um torrent já existente não troca esse registro;
-peers só como totais (ativos/conectando/fila/mortos/vistos) e só
-com o torrent ativo — pausado/inicializando mostra "—", nunca
-zero inventado; partes verificadas/total, tamanho da parte e
-gráfico de **proporção** (o mapa parte a parte não é exposto pela
-biblioteca, então a posição de cada parte não é mostrada).
-Seeders/leechers separados, disponibilidade, peers individuais,
-estado por tracker e prioridade por arquivo também não são
-expostos pela librqbit 8.0.0 e são declarados como limite na
-tela, nunca estimados.
-
-## Vídeo HLS e DASH
-
-Vídeo transmitido em partes (HLS/.m3u8) baixa de verdade: na folha de
-vídeos do navegador (ou colando o link), escolha a qualidade
-(resolução/bitrate) e o FluxDL baixa os segmentos — com chave AES-128
-pública quando a playlist declara, init fMP4 e byte-range — e junta
-num arquivo tocável. É item da lista única (mesmo card/detalhe, chip
-HLS), com progresso por segmentos/bytes, pausar/retomar/cancelar/
-excluir, background/notificação compartilhados e retomada após morte
-do processo (segmentos prontos não rebaixam).
-
-Decisão de formato (honesta, nunca fingir MP4): o arquivo final é o
-formato real dos pedaços, declarado no download — segmentos TS viram
-`.ts` concatenado (abre em VLC/MX Player; o player padrão nem sempre
-abre), fMP4 (EXT-X-MAP) vira `.mp4` fragmentado, AAC/MP3 puros viram
-`.aac`/`.mp3`. Remux TS→MP4 via MediaExtractor/MediaMuxer foi
-descartado neste ciclo: depende do codec (H.264/AAC ok, HEVC/AC-3
-falham por aparelho), exige reescrever timestamps/B-frames e, sem
-aparelho para provar, entregaria MP4 quebrado com nome bonito;
-biblioteca de mux (ffmpeg) é pesada e de licença incompatível com o
-rumo F-Droid.
-
-Limites declarados: transmissão ao vivo (sem fim declarado), DRM
-(SAMPLE-AES/FairPlay/Widevine) e qualidade com áudio em trilha
-separada são recusados com explicação; legendas separadas não são
-baixadas; na importação em lote o .m3u8 baixa na melhor qualidade sem
-áudio separado; 1 conexão por vídeo HLS (até 2 ao mesmo tempo), sem o
-limite de velocidade/agendamento do motor HTTP; com proxy ligado nas
-Configurações o HLS recusa/pausa em vez de vazar fora do proxy
-(ressalva: ligar o proxy no meio pausa antes do próximo pedaço, mas
-o pedido já em voo naquele instante pode terminar fora do proxy).
-Vídeo DASH (.mpd) também baixa de verdade, no mesmo motor de
-segmentos do HLS: na folha de vídeos do navegador, colando o link,
-pelo clipboard ou na importação (melhor qualidade), escolha a
-qualidade (resolução/bitrate/codecs) e o FluxDL baixa init+segmentos
-fMP4 de vídeo e áudio (SegmentTemplate com $Number$/$Time$/
-$RepresentationID$/$Bandwidth$, SegmentTimeline, SegmentList,
-SegmentBase/arquivo único, BaseURL em cascata) e junta vídeo+áudio
-num MP4 único via MediaMuxer do Android quando os codecs são os
-típicos (H.264/H.265 + AAC). É item da lista única (chip DASH), com
-a mesma política de segurança do HLS (redirect https→http
-recusado no manifesto e nos pedaços, anti-SSRF, cookie só por
-origem, token fora de UI/log), progresso
-por segmentos/bytes, pausar/retomar/cancelar/excluir,
-background/notificação e retomada após morte do processo.
-
-Limites declarados do DASH: o mux via MediaMuxer **não foi provado
-em aparelho neste ciclo** — se ele falhar no aparelho, ou se os
-codecs em MP4 não forem juntáveis pelo Android (VP9/AV1/Opus/AC-3
-em `video/mp4`/`audio/mp4`), a entrega é em **dois arquivos
-declarados no item** (vídeo `.mp4` + áudio `-audio.m4a` ao lado),
-nunca vídeo mudo sem aviso; só vídeo entrega o MP4 fragmentado e
-só áudio entrega `.m4a`. Trilha **WebM é recusada** com explicação
-(não vira dois arquivos). Transmissão ao vivo (type=dynamic), DRM
-(ContentProtection em vídeo/áudio; só em legenda não derruba o
-vídeo), manifesto com vários Periods, SegmentTemplate/SegmentList
-sem `initialization` e pedaço/arquivo único (SegmentBase) acima de
-**1 GiB** são recusados com explicação; legendas não são baixadas;
-de vários idiomas de áudio baixa o principal (Role main, senão o
-primeiro), declarado na folha de qualidade e no rótulo; BaseURL ou
-segmento `http` a partir de manifesto `https` é recusado, e
-redirect https→http de manifesto/pedaço também é recusado (sem
-downgrade de conteúdo; vale p/ HLS pelo mesmo motor); tetos de
-manifesto/segmentos (por trilha e **global, somando todas as
-qualidades** — o áudio principal é reservado antes do vídeo, então
-manifesto com qualidades demais oferece as maiores que cabem no
-teto **com áudio**, e a folha avisa quantas menores foram
-cortadas)/duração (declarada e calculada) recusam com explicação,
-nunca truncam em silêncio; a montagem pré-checa espaço livre
-(pico de ~2× os pedaços em qualquer entrega, contando a cópia p/
-o destino no mesmo volume; espaço livre desconhecido/0 não pula
-a checagem) e apaga temporários ao consumir.
