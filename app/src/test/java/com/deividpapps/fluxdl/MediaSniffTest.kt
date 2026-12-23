@@ -180,6 +180,35 @@ class MediaSniffTest {
         assertEquals(true, isLocalOrPrivateHost("fd00::1"))
         assertEquals(false, isLocalOrPrivateHost("example.com"))
         assertEquals(false, isLocalOrPrivateHost("2606:4700:4700::1111"))
+        // Formas alternativas que o resolver aceita (bypass SSRF):
+        for (host in listOf(
+            "127.1", "2130706433", "0x7f000001", "0177.0.0.1",
+            "0x7f.1", "192.168.257", "3232235521", "localhost.",
+            "foo.localhost", "%31%32%37.0.0.1", "::ffff:192.168.0.1",
+            "::ffff:c0a8:1", "::ffff:7f00:1", "fe80::1%wlan0",
+            "ff02::1", "2001:db8::1", "[::1]", "100.64.0.1",
+            "198.18.0.1", "224.0.0.1", "intranet",
+            "64:ff9b::c0a8:101", "64:ff9b:1::c0a8:101", "64:ff9b:1:c0a8:101::",
+            "2001::c0a8:101", "2002:c0a8:101::", "::ffff:0:c0a8:101"
+        )) {
+            assertEquals(host, true, isLocalOrPrivateHost(host))
+        }
+        for (host in listOf(
+            "8.8.8.8", "134744072", "::ffff:808:808",
+            "2001:4860:4860::8888", "cdn.example.com",
+            "64:ff9b::808:808", "::ffff:0:808:808"
+        )) {
+            assertEquals(host, false, isLocalOrPrivateHost(host))
+        }
+        // Poster em forma alternativa de loopback também não baixa.
+        assertNull(
+            posterRequestHeaders(
+                posterUrl = "http://2130706433/p.jpg",
+                videoUrl = "https://cdn.example.com/v.mp4",
+                pageUrl = "https://example.com/watch",
+                videoHeaders = emptyMap()
+            )
+        )
         assertEquals(
             false,
             posterRedirectAllowed(

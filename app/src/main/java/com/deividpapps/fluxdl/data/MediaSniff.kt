@@ -235,26 +235,186 @@ internal fun extractJsonStrings(json: String): List<String> {
     return out
 }
 
-/** Host local/privado (loopback, RFC1918, link-local, .local, sem ponto). */
+/**
+ * Host local/privado/não-público: loopback, RFC1918, link-local, CGNAT,
+ * multicast, documentação, .local/.localhost, nome sem ponto — e as
+ * FORMAS ALTERNATIVAS de IP que o resolver aceita e o check ingênuo
+ * deixava passar: inet_aton (127.1, 2130706433, 0x7f000001, 0177.0.0.1),
+ * IPv4-mapeado em IPv6 (::ffff:192.168.0.1, ::ffff:c0a8:1), localhost.
+ * com ponto final, host percent-encoded (%31%32%37.0.0.1).
+ *
+ * Limite declarado: nome público que RESOLVE pra IP privado (DNS
+ * rebinding) não é detectável só pela forma do host. Poster e prévia
+ * resolvem e conferem cada salto antes de conectar (com TOCTOU
+ * residual declarado lá); esta função é a barreira por forma.
+ */
 fun isLocalOrPrivateHost(host: String?): Boolean {
-    val h = host?.trim()?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return true
-    if (h.isEmpty() || h == "localhost" || h.endsWith(".local")) return true
+    var h = host?.trim()?.lowercase(Locale.ROOT)?.trim('[', ']')
+        ?: return true
+    if (h.isEmpty()) return true
+    h = percentDecodeHost(h)
+    h = h.substringBefore('%') // zone id IPv6 (fe80::1%wlan0)
+    h = h.trimEnd('.')
+    if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") ||
+        h.endsWith(".local") || h.endsWith(".internal") ||
+        h.endsWith(".home.arpa")
+    ) {
+        return true
+    }
     if (h.contains(':')) {
-        // IPv6: só loopback, link-local e ULA são locais; o resto é público.
-        return h == "::1" || h == "::" || h.startsWith("fe8") ||
-            h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") ||
-            h.startsWith("fc") || h.startsWith("fd")
+        val groups = parseIpv6Groups(h) ?: return true
+        return isNonPublicIpv6(groups)
     }
-    val parts = h.split('.')
-    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-        val a = parts[0].toInt()
-        val b = parts[1].toInt()
-        return a == 10 || a == 127 || a == 0 ||
-            (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
-            (a == 169 && b == 254) || (a == 100 && b in 64..127)
-    }
-    // Nome sem ponto (intranet/mDNS) não é host público.
+    parseInetAtonIpv4(h)?.let { return isNonPublicIpv4(it) }
+    // Nome sem ponto (intranet/mDNS) não é host público. Nome com ponto
+    // que não é IP é tratado como público (rebinding: ver limite acima).
     return !h.contains('.')
+}
+
+private fun percentDecodeHost(host: String): String {
+    if (!host.contains('%')) return host
+    val sb = StringBuilder()
+    var i = 0
+    while (i < host.length) {
+        if (host[i] == '%' && i + 2 < host.length) {
+            val code = host.substring(i + 1, i + 3).toIntOrNull(16)
+            if (code != null && code in 32..126) {
+                sb.append(code.toChar())
+                i += 3
+                continue
+            }
+        }
+        sb.append(host[i])
+        i++
+    }
+    return sb.toString()
+}
+
+/** Um número inet_aton: decimal, octal (0...) ou hex (0x...). */
+private fun parseInetNumber(part: String): Long? {
+    if (part.isEmpty()) return null
+    return when {
+        part.startsWith("0x") -> part.substring(2)
+            .takeIf { it.isNotEmpty() }?.toLongOrNull(16)
+        part.length > 1 && part.startsWith("0") ->
+            // 08/09: octal inválido; navegadores leem decimal.
+            part.toLongOrNull(8) ?: part.toLongOrNull(10)
+        else -> part.toLongOrNull(10)
+    }?.takeIf { it >= 0 }
+}
+
+/**
+ * IPv4 nas formas inet_aton: 1-4 partes; a última preenche os bytes
+ * restantes (127.1 == 127.0.0.1, 2130706433 == 127.0.0.1). Null se não
+ * for número IP (nome DNS comum).
+ */
+private fun parseInetAtonIpv4(host: String): Long? {
+    val parts = host.split('.')
+    if (parts.size > 4) return null
+    val numbers = parts.map { parseInetNumber(it) ?: return null }
+    for (i in 0 until numbers.size - 1) {
+        if (numbers[i] > 255) return null
+    }
+    val lastMax = (1L shl (8 * (5 - numbers.size))) - 1
+    if (numbers.last() > lastMax) return null
+    var value = numbers.last()
+    for (i in 0 until numbers.size - 1) {
+        value += numbers[i] shl (8 * (3 - i))
+    }
+    return value
+}
+
+private fun isNonPublicIpv4(value: Long): Boolean {
+    val a = (value shr 24).toInt()
+    val b = (value shr 16).toInt() and 0xFF
+    val c = (value shr 8).toInt() and 0xFF
+    return a == 0 || a == 10 || a == 127 ||
+        (a == 100 && b in 64..127) || // CGNAT
+        (a == 169 && b == 254) || // link-local
+        (a == 172 && b in 16..31) ||
+        (a == 192 && b == 0 && c == 0) || // IETF special
+        (a == 192 && b == 0 && c == 2) || // TEST-NET-1
+        (a == 192 && b == 88 && c == 99) || // 6to4 relay (deprecated)
+        (a == 192 && b == 168) ||
+        (a == 198 && b in 18..19) || // benchmarking
+        (a == 198 && b == 51 && c == 100) || // TEST-NET-2
+        (a == 203 && b == 0 && c == 113) || // TEST-NET-3
+        a >= 224 // multicast + reservado + broadcast
+}
+
+/** 8 grupos de 16 bits de um IPv6 (com :: e IPv4 embutido), ou null. */
+private fun parseIpv6Groups(host: String): IntArray? {
+    var text = host
+    // IPv4 embutido no fim (::ffff:192.168.0.1): vira dois grupos hex.
+    if (text.contains('.')) {
+        val lastColon = text.lastIndexOf(':')
+        if (lastColon < 0) return null
+        val v4 = parseInetAtonIpv4(text.substring(lastColon + 1))
+            ?: return null
+        text = text.substring(0, lastColon + 1) +
+            ((v4 shr 16).toInt()).toString(16) + ":" +
+            (v4 and 0xFFFF).toInt().toString(16)
+    }
+    val halves = text.split("::")
+    if (halves.size > 2) return null
+    fun side(part: String): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        return part.split(':').map {
+            it.toIntOrNull(16)?.takeIf { g -> g in 0..0xFFFF }
+                ?: return null
+        }
+    }
+    val left = side(halves[0]) ?: return null
+    val right = if (halves.size == 2) side(halves[1]) ?: return null
+        else emptyList()
+    val groups = when {
+        halves.size == 1 -> left.takeIf { it.size == 8 } ?: return null
+        left.size + right.size > 7 -> return null
+        else -> left + List(8 - left.size - right.size) { 0 } + right
+    }
+    return groups.toIntArray()
+}
+
+private fun isNonPublicIpv6(g: IntArray): Boolean {
+    // IPv4-translated ::ffff:0:a.b.c.d: julga o IPv4 embutido.
+    if (g.sliceArray(0..3).all { it == 0 } && g[4] == 0xFFFF &&
+        g[5] == 0
+    ) {
+        return isNonPublicIpv4((g[6].toLong() shl 16) or g[7].toLong())
+    }
+    // IPv4-mapeado/compatível (::ffff:a.b.c.d, ::a.b.c.d): julga o IPv4.
+    if (g.sliceArray(0..4).all { it == 0 } &&
+        (g[5] == 0xFFFF || g[5] == 0)
+    ) {
+        val v4 = (g[6].toLong() shl 16) or g[7].toLong()
+        if (v4 != 0L && v4 != 1L) return isNonPublicIpv4(v4)
+        return true // :: e ::1
+    }
+    val first = g[0]
+    return when {
+        first in 0xFE80..0xFEBF -> true // link-local fe80::/10
+        first in 0xFC00..0xFDFF -> true // ULA fc00::/7
+        first in 0xFF00..0xFFFF -> true // multicast
+        first == 0x2001 && g[1] == 0x0DB8 -> true // documentação
+        first == 0x2001 && g[1] == 0x0002 -> true // benchmarking
+        first == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0 ->
+            true // discard 100::/64
+        // 6to4 2002::/16 embute o IPv4 nos grupos 1-2.
+        first == 0x2002 -> isNonPublicIpv4(
+            (g[1].toLong() shl 16) or g[2].toLong()
+        )
+        // NAT64 64:ff9b::/96 embute o IPv4 nos grupos 6-7;
+        // 64:ff9b:1::/48 é local-use.
+        first == 0x0064 && g[1] == 0xFF9B && g[2] == 1 -> true
+        first == 0x0064 && g[1] == 0xFF9B &&
+            g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 ->
+            isNonPublicIpv4(
+            (g[6].toLong() shl 16) or g[7].toLong()
+        )
+        // Teredo 2001::/32: túnel, poster/prévia não precisam dele.
+        first == 0x2001 && g[1] == 0 -> true
+        else -> false
+    }
 }
 
 private fun originOf(url: String): String? {

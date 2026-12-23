@@ -96,6 +96,41 @@ class BrowserPendingPolicyTest {
     }
 
     @Test
+    fun downgradeAndLocalDownloadsConfirmFirst() {
+        // Mesmo site mas https->http: confirma antes do probe.
+        assertEquals(
+            BrowserDownloadDisposition.PEND_CONFIRMATION,
+            disposition(downloadUrl = "http://example.com/arquivo.zip")
+        )
+        // Público -> rede local confirma mesmo com gesto.
+        assertEquals(
+            BrowserDownloadDisposition.PEND_CONFIRMATION,
+            disposition(downloadUrl = "http://192.168.0.10/arquivo.zip")
+        )
+        assertEquals(
+            BrowserDownloadDisposition.PEND_CONFIRMATION,
+            disposition(downloadUrl = "http://2130706433/arquivo.zip")
+        )
+        // Popup downgrade mesmo site confirma (não abre folha direto).
+        assertEquals(
+            BrowserDownloadDisposition.PEND_CONFIRMATION,
+            disposition(
+                downloadUrl = "http://example.com/arquivo.zip",
+                fromPopup = true
+            )
+        )
+        assertEquals(
+            BrowserPopupOutcome.POPUP_CONFIRMATION,
+            browserPopupOutcome(
+                pageUrl = "https://example.com/pagina",
+                popupUrl = "http://example.com/outra",
+                hasGesture = true,
+                ownerPageVisible = true
+            )
+        )
+    }
+
+    @Test
     fun popunderAndAdDownloadsConfirmFirst() {
         assertEquals(
             BrowserDownloadDisposition.PEND_CONFIRMATION,

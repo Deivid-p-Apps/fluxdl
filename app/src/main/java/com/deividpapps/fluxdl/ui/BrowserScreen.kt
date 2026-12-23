@@ -115,12 +115,17 @@ import com.deividpapps.fluxdl.data.BrowserPopupLimiter
 import com.deividpapps.fluxdl.data.BrowserPopupOutcome
 import com.deividpapps.fluxdl.data.BrowserTabState
 import com.deividpapps.fluxdl.data.BrowserTabsState
+import com.deividpapps.fluxdl.data.BrowserDestinationSummary
+import com.deividpapps.fluxdl.data.BrowserDestinationWarning
+import com.deividpapps.fluxdl.data.browserDestinationSummary
 import com.deividpapps.fluxdl.data.browserDownloadDisposition
+import com.deividpapps.fluxdl.data.parseBrowserIntentUrl
 import com.deividpapps.fluxdl.data.browserPendingCountsByTab
 import com.deividpapps.fluxdl.data.browserPendingDownloadEnqueueDecision
 import com.deividpapps.fluxdl.data.browserPopupOutcome
 import com.deividpapps.fluxdl.data.canEnqueueBrowserPending
 import com.deividpapps.fluxdl.data.frontBrowserPendingKind
+import com.deividpapps.fluxdl.data.isBrowserPendingExpired
 import com.deividpapps.fluxdl.data.isBrowserUserNavChainActive
 import com.deividpapps.fluxdl.data.pruneExpiredBrowserPendings
 import com.deividpapps.fluxdl.data.shouldStampUserNavigation
@@ -311,6 +316,11 @@ fun BrowserScreen(
     var pendingCrossHosts by remember {
         mutableStateOf<List<PendingCrossHost>>(emptyList())
     }
+    // Pedido de arquivo aguardando confirmação com origem visível:
+    // seletor do sistema só abre depois do "Escolher arquivo".
+    var pendingFileChooser by remember {
+        mutableStateOf<PendingFileChooser?>(null)
+    }
     // Teto global de WebViews de captura de popup vivas (todas as guias).
     val popupLimiter = remember { BrowserPopupLimiter() }
     // Contador atômico: shouldInterceptRequest roda em thread de fundo e
@@ -403,11 +413,23 @@ fun BrowserScreen(
         )
     }
 
+    /**
+     * Chooser é o diálogo da frente? Definição ÚNICA pra poda, timer,
+     * voltar e renderização — divergir fazia o TTL acordar, não podar
+     * nada e nunca mais disparar atrás de folha.
+     */
+    fun isFileChooserFront(): Boolean =
+        liveState.snapshot().visible && frontPendingKind() == null &&
+            pendingFileChooser?.tabId == tabsState.activeId &&
+            !showLinks && !showVideos && !showTabs &&
+            !showHistory && !showMenu
+
     /** Pendências por guia (badge da grade e da barra de guias). */
     fun pendingCountsByTab(): Map<String, Int> = browserPendingCountsByTab(
         pendingDownloads.map { it.tabId },
         pendingExternals.map { it.tabId },
-        pendingCrossHosts.map { it.tabId }
+        pendingCrossHosts.map { it.tabId },
+        listOfNotNull(pendingFileChooser?.tabId)
     )
 
     /**
@@ -446,6 +468,13 @@ fun BrowserScreen(
         pendingDownloads = pruneExpiredBrowserPendings(
             pendingDownloads, nowMs, { it.enqueuedAtMs }
         ) { it === frontDownload }
+        val chooser = pendingFileChooser
+        if (chooser != null &&
+            isBrowserPendingExpired(chooser.enqueuedAtMs, nowMs) &&
+            !isFileChooserFront()
+        ) {
+            deliverFileChooser(null)
+        }
     }
 
     /**
@@ -513,7 +542,7 @@ fun BrowserScreen(
         }
     }
 
-    fun enqueueExternal(uri: Uri, tabId: String) {
+    fun enqueueExternal(uri: Uri, tabId: String, sourceUrl: String = "") {
         if (!isTabAlive(tabId)) return
         pruneExpiredPendings()
         if (pendingExternals.any { it.tabId == tabId && it.uri == uri }) return
@@ -525,17 +554,24 @@ fun BrowserScreen(
             return
         }
         pendingExternals = pendingExternals + PendingExternal(
-            uri, tabId, SystemClock.elapsedRealtime()
+            uri, tabId, SystemClock.elapsedRealtime(), sourceUrl
         )
     }
 
     fun enqueueCrossHost(pending: PendingCrossHost) {
         if (!isTabAlive(pending.tabId)) return
         pruneExpiredPendings()
-        if (pendingCrossHosts.any {
-                it.tabId == pending.tabId && it.url == pending.url
+        val existing = pendingCrossHosts.firstOrNull {
+            it.tabId == pending.tabId && it.url == pending.url
+        }
+        if (existing != null) {
+            // POST depois de GET no mesmo URL: a nota de formulário
+            // não se perde no dedupe.
+            if (pending.isPost && !existing.isPost) {
+                pendingCrossHosts = pendingCrossHosts.map {
+                    if (it === existing) it.copy(isPost = true) else it
+                }
             }
-        ) {
             return
         }
         if (!canEnqueueBrowserPending(
@@ -855,6 +891,7 @@ fun BrowserScreen(
     }
 
     fun deliverFileChooser(uris: Array<Uri>?) {
+        pendingFileChooser = null
         val callback = fileChooserHolder.callback
         fileChooserHolder.callback = null
         fileChooserHolder.tabId = null
@@ -902,6 +939,7 @@ fun BrowserScreen(
     ): Map<String, String> {
         val ref = referer?.takeIf { it.isNotBlank() && it != url }
         return buildBrowserHeaders(
+            destinationUrl = url,
             userAgent = holders[tabId]?.webView?.settings?.userAgentString,
             cookie = try {
                 CookieManager.getInstance().getCookie(url)
@@ -922,6 +960,7 @@ fun BrowserScreen(
     fun headersForConfirmedDownload(
         download: PendingBrowserDownload
     ): Map<String, String> = buildBrowserHeaders(
+        destinationUrl = download.url,
         userAgent = download.userAgent
             ?: holders[download.tabId]?.webView?.settings?.userAgentString,
         cookie = try {
@@ -1185,23 +1224,41 @@ fun BrowserScreen(
         uri: Uri,
         isForMainFrame: Boolean,
         hasGesture: Boolean,
-        isRedirect: Boolean
+        isRedirect: Boolean,
+        method: String = "GET"
     ): Boolean {
         val url = uri.toString()
         if (!holder.isCurrent(generation) || !isTabAlive(tabId)) return true
+        val sourceUrl = holder.pageUrl
         val lastNav = tabById(tabId)?.lastUserNavAtMs ?: 0L
         val inUserChain = isBrowserUserNavChainActive(
             lastNav, SystemClock.elapsedRealtime()
         )
+        // POST chega via shouldInterceptRequest (thread de fundo): a
+        // DECISÃO é síncrona e pura, mas efeito em estado Compose só na
+        // main — postar e responder barrado já, sem esperar o frame.
+        fun onMain(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post {
+                    if (holder.isCurrent(generation) && isTabAlive(tabId)) {
+                        block()
+                    }
+                }
+            }
+        }
         return when (
             decideBrowserNavigation(
-                currentPageUrl = holder.pageUrl,
+                currentPageUrl = sourceUrl,
                 targetUrl = url,
                 isForMainFrame = isForMainFrame,
                 hasGesture = hasGesture,
                 isRedirect = isRedirect,
                 userInitiatedChain = inUserChain,
-                snapshot = AdBlockFilterStore.snapshot()
+                snapshot = AdBlockFilterStore.snapshot(),
+                isPost = !method.equals("GET", ignoreCase = true) &&
+                    !method.equals("HEAD", ignoreCase = true)
             )
         ) {
             BrowserNavigationDecision.ALLOW -> {
@@ -1214,8 +1271,13 @@ fun BrowserScreen(
                         isForMainFrame, hasGesture, isRedirect, url
                     )
                 ) {
-                    updateTab(tabId) {
-                        it.copy(lastUserNavAtMs = SystemClock.elapsedRealtime())
+                    onMain {
+                        updateTab(tabId) {
+                            it.copy(
+                                lastUserNavAtMs =
+                                    SystemClock.elapsedRealtime()
+                            )
+                        }
                     }
                 }
                 false
@@ -1226,17 +1288,23 @@ fun BrowserScreen(
             }
             BrowserNavigationDecision.IGNORE -> true
             BrowserNavigationDecision.CONFIRM_EXTERNAL -> {
-                enqueueExternal(uri, tabId)
+                onMain { enqueueExternal(uri, tabId, sourceUrl) }
                 true
             }
             BrowserNavigationDecision.CONFIRM_CROSS_HOST -> {
-                enqueueCrossHost(
-                    PendingCrossHost(
-                        url = url,
-                        host = hostFromUrl(url) ?: url,
-                        tabId = tabId
+                onMain {
+                    enqueueCrossHost(
+                        PendingCrossHost(
+                            url = url,
+                            host = hostFromUrl(url) ?: url,
+                            tabId = tabId,
+                            sourceUrl = sourceUrl,
+                            isPost = !method.equals(
+                                "GET", ignoreCase = true
+                            ) && !method.equals("HEAD", ignoreCase = true)
+                        )
                     )
-                )
+                }
                 true
             }
         }
@@ -1296,12 +1364,13 @@ fun BrowserScreen(
                         host = hostFromUrl(url) ?: url,
                         tabId = tabId,
                         openInNewTab = true,
-                        isPopup = true
+                        isPopup = true,
+                        sourceUrl = holder.pageUrl
                     )
                 )
             }
             BrowserPopupOutcome.EXTERNAL_CONFIRMATION -> {
-                enqueueExternal(Uri.parse(url), tabId)
+                enqueueExternal(Uri.parse(url), tabId, holder.pageUrl)
             }
             BrowserPopupOutcome.BLOCK -> countBlocked()
         }
@@ -1367,6 +1436,7 @@ fun BrowserScreen(
             null
         }
         when {
+            isFileChooserFront() -> deliverFileChooser(null)
             front == BrowserPendingKind.CROSS_HOST -> {
                 pendingCrossHosts = pendingCrossHosts.filterNot {
                     it === pendingCrossHosts.first { p -> p.tabId == active.id }
@@ -1550,7 +1620,8 @@ fun BrowserScreen(
     // Chaves = listas + visibilidade + guia ativa: qualquer mudança
     // recalcula o próximo vencimento.
     LaunchedEffect(pendingDownloads, pendingExternals, pendingCrossHosts,
-        visible, activeTab.id) {
+        pendingFileChooser, visible, activeTab.id,
+        showLinks, showVideos, showTabs, showHistory, showMenu) {
         // A da frente exibida é protegida na poda: o próximo vencimento
         // que importa é o das que ESPERAM (senão o timer acordaria no
         // vencimento dela, não podaria nada e nunca mais acordaria pras
@@ -1574,6 +1645,11 @@ fun BrowserScreen(
                     pending === pendingDownloads
                         .firstOrNull { it.tabId == activeTab.id }
                 if (!isFront) add(pending.enqueuedAtMs)
+            }
+            // Chooser exibido na frente (sem pendente maior) é
+            // protegido; atrás de diálogo/folha/fundo, vence no TTL.
+            pendingFileChooser?.let { chooser ->
+                if (!isFileChooserFront()) add(chooser.enqueuedAtMs)
             }
         }
         if (enqueuedAts.isEmpty()) return@LaunchedEffect
@@ -1826,10 +1902,11 @@ fun BrowserScreen(
                                         .isPageVisible(tabId),
                                     popupLimiter = popupLimiter,
                                     callbacks = BrowserWebViewCallbacks(
-                                        onNavigation = { uri, mainFrame, gesture, redirect ->
+                                        onNavigation = { uri, mainFrame, gesture, redirect, method ->
                                             handleNavigation(
                                                 tabId, holder, generation, uri,
-                                                mainFrame, gesture, redirect
+                                                mainFrame, gesture, redirect,
+                                                method
                                             )
                                         },
                                         onPopupUrl = { url, gesture ->
@@ -2133,22 +2210,22 @@ fun BrowserScreen(
                                     }
                                     val multiple = params?.mode ==
                                         WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
-                                    try {
-                                        if (multiple) {
-                                            fileChooserMultipleLauncher.launch(mimeTypes)
-                                        } else {
-                                            fileChooserSingleLauncher.launch(mimeTypes)
-                                        }
-                                        true
-                                    } catch (_: Exception) {
-                                        fileChooserHolder.callback = null
-                                        fileChooserHolder.tabId = null
-                                        try {
-                                            callback.onReceiveValue(null)
-                                        } catch (_: Exception) {
-                                        }
-                                        true
-                                    }
+                                    // Origem visível antes do seletor: o
+                                    // FileChooserParams não diz se o pedido
+                                    // veio de iframe cross-origin, então a
+                                    // confirmação nomeia a página e declara
+                                    // esse limite — arquivo não sai calado.
+                                    pendingFileChooser = PendingFileChooser(
+                                        tabId = tabId,
+                                        originHost = hostFromUrl(
+                                            holder.pageUrl
+                                        ) ?: holder.pageUrl,
+                                        mimeTypes = mimeTypes,
+                                        multiple = multiple,
+                                        enqueuedAtMs =
+                                            SystemClock.elapsedRealtime()
+                                    )
+                                    true
                                     }
                                 }
                                     )
@@ -2392,15 +2469,28 @@ fun BrowserScreen(
                 )
             },
             text = {
+                val summary = browserDestinationSummary(
+                    pendingHost.url, pendingHost.sourceUrl
+                )
+                val warnings = destinationWarningsText(summary)
+                val postNote = if (pendingHost.isPost) {
+                    stringResource(R.string.browser_post_confirm_note)
+                } else {
+                    ""
+                }
                 Text(
-                    stringResource(
-                        if (pendingHost.isPopup) {
-                            R.string.browser_popup_message
-                        } else {
-                            R.string.browser_cross_host_message
-                        },
-                        pendingHost.host
-                    )
+                    listOf(
+                        stringResource(
+                            if (pendingHost.isPopup) {
+                                R.string.browser_popup_message
+                            } else {
+                                R.string.browser_cross_host_message
+                            },
+                            summary.destination
+                        ),
+                        warnings,
+                        postNote
+                    ).filter { it.isNotBlank() }.joinToString("\n\n")
                 )
             },
             confirmButton = {
@@ -2445,21 +2535,95 @@ fun BrowserScreen(
     if (frontKind == BrowserPendingKind.EXTERNAL) {
         pendingExternals.firstOrNull { it.tabId == activeTab.id }?.let { pendingExt ->
         val uri = pendingExt.uri
-        val scheme = rawSchemeFromUrl(uri.toString()).orEmpty()
         AlertDialog(
             onDismissRequest = { pendingExternals = pendingExternals - pendingExt },
             title = { Text(stringResource(R.string.browser_external_title)) },
             text = {
-                Text(stringResource(R.string.browser_external_message, scheme))
+                val summary = browserDestinationSummary(
+                    uri.toString(), pendingExt.sourceUrl
+                )
+                val warnings = destinationWarningsText(summary)
+                Text(
+                    listOf(
+                        stringResource(
+                            R.string.browser_external_message,
+                            summary.destination
+                        ),
+                        warnings
+                    ).filter { it.isNotBlank() }.joinToString("\n\n")
+                )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
                         pendingExternals = pendingExternals - pendingExt
+                        val raw = uri.toString()
+                        val intentTarget = parseBrowserIntentUrl(raw)
+                        var opened = false
+                        val innerBlocked = intentTarget?.innerScheme in
+                            setOf(
+                                "javascript", "file", "content",
+                                "view-source", "filesystem"
+                            )
                         try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            if (innerBlocked) {
+                                throw IllegalStateException("blocked")
+                            }
+                            val launch = if (intentTarget != null) {
+                                // intent:// parseado e SANITIZADO:
+                                // componente/seletor explícitos fora —
+                                // página web não escolhe Activity interna
+                                // de outro app.
+                                Intent.parseUri(raw, Intent.URI_INTENT_SCHEME)
+                                    .apply {
+                                        component = null
+                                        selector = null
+                                        // Grant de URI declarado pela
+                                        // página não vale: quem concede
+                                        // acesso a arquivo somos nós.
+                                        // Flags declaradas pela página
+                                        // fora por inteiro (grant, clear
+                                        // task, etc.): só a abertura
+                                        // comum, decidida aqui.
+                                        flags = 0
+                                        // Extras/categorias/type da
+                                        // página não viajam invisíveis
+                                        // pro app alvo.
+                                        extras?.keySet()?.toList()
+                                            ?.forEach { removeExtra(it) }
+                                        categories?.toList()
+                                            ?.forEach { removeCategory(it) }
+                                        // setType() limpa o data (e
+                                        // vice-versa): reaplica o data
+                                        // com type nulo pra não apagar o
+                                        // destino interno do intent.
+                                        setDataAndType(data, null)
+                                        addCategory(Intent.CATEGORY_BROWSABLE)
+                                    }
+                            } else {
+                                Intent(Intent.ACTION_VIEW, uri)
+                            }
+                            context.startActivity(launch)
+                            opened = true
                         } catch (_: Exception) {
-                            toast(externalFailedMsg)
+                        }
+                        if (!opened) {
+                            // Sem app pro intent: fallback web declarado
+                            // abre na guia; sem fallback, aviso honesto.
+                            // Inner bloqueado não abre NEM a reserva,
+                            // como o aviso declara.
+                            val fallback = if (innerBlocked) {
+                                null
+                            } else {
+                                intentTarget?.fallbackUrl
+                            }
+                            if (fallback != null &&
+                                isTabAlive(pendingExt.tabId)
+                            ) {
+                                navigateTo(fallback, pendingExt.tabId)
+                            } else {
+                                toast(externalFailedMsg)
+                            }
                         }
                     }
                 ) {
@@ -2649,6 +2813,56 @@ fun BrowserScreen(
         )
     }
 
+    // Arquivo pedido pela página: confirmação com origem ANTES do
+    // seletor do sistema abrir.
+    if (isFileChooserFront()) {
+        pendingFileChooser?.let { chooser ->
+            AlertDialog(
+                onDismissRequest = { deliverFileChooser(null) },
+                title = {
+                    Text(stringResource(R.string.browser_file_chooser_title))
+                },
+                text = {
+                    Text(
+                        stringResource(
+                            R.string.browser_file_chooser_message,
+                            chooser.originHost
+                        )
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingFileChooser = null
+                            try {
+                                if (chooser.multiple) {
+                                    fileChooserMultipleLauncher
+                                        .launch(chooser.mimeTypes)
+                                } else {
+                                    fileChooserSingleLauncher
+                                        .launch(chooser.mimeTypes)
+                                }
+                            } catch (_: Exception) {
+                                deliverFileChooser(null)
+                            }
+                        }
+                    ) {
+                        Text(
+                            stringResource(
+                                R.string.browser_file_chooser_open
+                            )
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deliverFileChooser(null) }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            )
+        }
+    }
+
     // Download da frente: se precisa confirmação, o diálogo vem ANTES da
     // folha — nenhum probe, nenhum Cookie/Referer, URL de uso único
     // intacta até o usuário tocar em Baixar. Confirmado (ou clique
@@ -2671,12 +2885,21 @@ fun BrowserScreen(
                             )
                         },
                         text = {
+                            val summary = browserDestinationSummary(
+                                download.url, download.referer
+                            )
+                            val warnings = destinationWarningsText(summary)
                             Text(
-                                stringResource(
-                                    R.string.browser_download_confirm_message,
-                                    download.fileName,
-                                    hostFromUrl(download.url) ?: download.url
-                                )
+                                listOf(
+                                    stringResource(
+                                        R.string
+                                            .browser_download_confirm_message,
+                                        download.fileName,
+                                        summary.destination
+                                    ),
+                                    warnings
+                                ).filter { it.isNotBlank() }
+                                    .joinToString("\n\n")
                             )
                         },
                         confirmButton = {
@@ -2747,3 +2970,27 @@ fun BrowserScreen(
             }
     }
 }
+
+// Avisos do destino em PT-BR, um por linha, depois da mensagem.
+@Composable
+private fun destinationWarningsText(summary: BrowserDestinationSummary): String =
+    summary.warnings.joinToString("\n") { warning ->
+        stringResource(
+            when (warning) {
+                BrowserDestinationWarning.DOWNGRADE ->
+                    R.string.browser_destination_warning_downgrade
+                BrowserDestinationWarning.INSECURE_HTTP ->
+                    R.string.browser_destination_warning_insecure
+                BrowserDestinationWarning.LOCAL_NETWORK ->
+                    R.string.browser_destination_warning_local
+                BrowserDestinationWarning.NON_STANDARD_PORT ->
+                    R.string.browser_destination_warning_port
+                BrowserDestinationWarning.EMBEDDED_CREDENTIALS ->
+                    R.string.browser_destination_warning_credentials
+                BrowserDestinationWarning.LOOKALIKE_HOST ->
+                    R.string.browser_destination_warning_lookalike
+                BrowserDestinationWarning.BLOCKED_INNER_SCHEME ->
+                    R.string.browser_destination_warning_blocked_scheme
+            }
+        )
+    }

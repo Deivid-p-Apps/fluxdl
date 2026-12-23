@@ -45,7 +45,9 @@ internal data class PendingBrowserDownload(
 internal data class PendingExternal(
     val uri: Uri,
     val tabId: String,
-    val enqueuedAtMs: Long = 0L
+    val enqueuedAtMs: Long = 0L,
+    /** Página que pediu (avisos de destino são relativos a ela). */
+    val sourceUrl: String = ""
 )
 
 /** Teto de WebViews vivas: além disso a guia antiga é descartada e recarrega ao voltar. */
@@ -62,7 +64,11 @@ internal data class PendingCrossHost(
     val tabId: String,
     val openInNewTab: Boolean = false,
     val isPopup: Boolean = false,
-    val enqueuedAtMs: Long = 0L
+    val enqueuedAtMs: Long = 0L,
+    /** Página que pediu (downgrade/rede local relativos a ela). */
+    val sourceUrl: String = "",
+    /** Formulário POST barrado: confirmar abre sem reenviar os dados. */
+    val isPost: Boolean = false
 )
 
 /**
@@ -84,6 +90,15 @@ internal class FileChooserHolder {
     var callback: ValueCallback<Array<Uri>>? = null
     var tabId: String? = null
 }
+
+/** Pedido de arquivo aguardando confirmação com a origem visível. */
+internal data class PendingFileChooser(
+    val tabId: String,
+    val originHost: String,
+    val mimeTypes: Array<String>,
+    val multiple: Boolean,
+    val enqueuedAtMs: Long = 0L
+)
 
 internal class WebViewHolder {
     var webView: WebView? = null

@@ -35,6 +35,7 @@ import com.deividpapps.fluxdl.data.isDownloadableUrl
 import com.deividpapps.fluxdl.data.isKnownPopunderUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
+import com.deividpapps.fluxdl.data.browserSubframeHardBlock
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
 import java.io.ByteArrayInputStream
 import java.util.Collections
@@ -43,7 +44,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Callbacks e factory da WebView do navegador (proteções incluídas). */
 internal class BrowserWebViewCallbacks(
-    val onNavigation: (Uri, Boolean, Boolean, Boolean) -> Boolean,
+    // uri, framePrincipal, gesto, redirect, método HTTP.
+    val onNavigation: (Uri, Boolean, Boolean, Boolean, String) -> Boolean,
     val onPopupUrl: (String, Boolean) -> Unit,
     val onPageStarted: (WebView?, String) -> Unit,
     val onPageFinished: (WebView?, String) -> Unit,
@@ -271,7 +273,8 @@ internal fun createBrowserWebView(
                 uri,
                 request.isForMainFrame,
                 request.hasGesture(),
-                request.isRedirect
+                request.isRedirect,
+                request.method ?: "GET"
             )
         }
 
@@ -374,8 +377,46 @@ internal fun createBrowserWebView(
                     ByteArrayInputStream(ByteArray(0))
                 )
             }
-            if (request?.isForMainFrame == true) return null
+            if (request?.isForMainFrame == true) {
+                // POST de formulário NÃO passa por
+                // shouldOverrideUrlLoading: sem interceptar aqui, form
+                // cross-host/LAN/downgrade navegava sem confirmação.
+                // A decisão é a mesma da navegação; barrado/confirmando
+                // responde 403 vazio (o corpo do form não sai) e a
+                // confirmação abre a página sem reenviar os dados —
+                // declarado no diálogo. GET do frame principal segue
+                // livre (decisão já foi no shouldOverride).
+                val method = request.method ?: "GET"
+                if (!method.equals("GET", ignoreCase = true) &&
+                    !method.equals("HEAD", ignoreCase = true)
+                ) {
+                    val handled = callbacks.onNavigation(
+                        request.url, true, request.hasGesture(),
+                        request.isRedirect, method
+                    )
+                    if (handled) {
+                        return WebResourceResponse(
+                            "text/plain", "utf-8", 403, "Forbidden",
+                            emptyMap(), ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                }
+                return null
+            }
             val pageUrl = page.url
+            // Subframe qualquer método (form target=iframe, fetch/img
+            // GET pra LAN): regra dura pura sobre o snapshot atômico —
+            // sem decisão de navegação completa (adblock é só o
+            // shouldBlockBrowserSubRequest abaixo, com isenção do
+            // host da página) e sem ler estado Compose da thread de
+            // fundo. Barra com 403 antes de sair.
+            if (browserSubframeHardBlock(pageUrl, page.host, reqUrl)) {
+                callbacks.onBlockedRequest()
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 403, "Forbidden",
+                    emptyMap(), ByteArrayInputStream(ByteArray(0))
+                )
+            }
             if (shouldBlockBrowserSubRequest(
                     reqUrl, page.host,
                     AdBlockFilterStore.snapshot()

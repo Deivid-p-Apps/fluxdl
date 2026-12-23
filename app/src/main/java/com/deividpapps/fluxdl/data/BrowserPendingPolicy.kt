@@ -152,7 +152,13 @@ fun browserDownloadDisposition(
     val downloadHost = hostFromUrl(downloadUrl)
         ?: return BrowserDownloadDisposition.BLOCK
     val suspicious = isKnownPopunderHost(downloadHost) ||
-        isAdOrTrackerHost(downloadUrl, snapshot, pageHost)
+        isAdOrTrackerHost(downloadUrl, snapshot, pageHost) ||
+        // Downgrade/público->local nunca abre folha direto: o probe
+        // falaria com a LAN ou sem criptografia sem o usuário ver.
+        (schemeFromUrl(pageUrl) == "https" &&
+            schemeFromUrl(downloadUrl) == "http") ||
+        (pageHost != null && !isLocalOrPrivateHost(pageHost) &&
+            isLocalOrPrivateHost(downloadHost))
     val sameSite = isSameSiteHost(downloadHost, pageHost)
     return if (sameSite && recentUserGesture && ownerPageVisible &&
         !suspicious

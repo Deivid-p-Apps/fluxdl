@@ -252,11 +252,17 @@ fun deriveDownloadFileName(url: String, contentDisposition: String?): String {
     return sanitizeFileName(fileNameFromUrl(url))
 }
 
-/** Monta os headers que o motor Rust deve usar (ordem estável, só presentes). */
+/**
+ * Monta os headers que o motor Rust deve usar (ordem estável, só
+ * presentes). Com [destinationUrl], o Referer é reduzido pela política
+ * de destino ([refererForDestination]): cross-host só origem,
+ * downgrade suprime — caminho/query da página não vaza pra outro site.
+ */
 fun buildBrowserHeaders(
     userAgent: String?,
     cookie: String?,
-    referer: String?
+    referer: String?,
+    destinationUrl: String? = null
 ): Map<String, String> {
     // Remove CR/LF (o motor Rust rejeita valores com quebra de linha).
     fun clean(value: String?): String? = value
@@ -268,7 +274,12 @@ fun buildBrowserHeaders(
     val out = LinkedHashMap<String, String>()
     clean(userAgent)?.let { out["User-Agent"] = it }
     clean(cookie)?.let { out["Cookie"] = it }
-    clean(referer)?.let { out["Referer"] = it }
+    val safeReferer = if (destinationUrl != null) {
+        refererForDestination(referer, destinationUrl)
+    } else {
+        clean(referer)
+    }
+    clean(safeReferer)?.let { out["Referer"] = it }
     return out
 }
 
@@ -1500,6 +1511,30 @@ enum class BrowserNavigationDecision {
 }
 
 /**
+ * Regra dura de sub-recurso/subframe (intercept, thread de fundo):
+ * SÓ downgrade, público->local e alvo local de outro host. Não é a
+ * decisão de navegação completa — adblock continua sendo só
+ * [shouldBlockBrowserSubRequest] (com a isenção do host da página:
+ * script do próprio site em path de lista não quebra) e nenhum estado
+ * Compose é lido aqui, só o snapshot atômico da página.
+ * Residual declarado: página local com iframe público ainda alcança o
+ * MESMO host local (origem do frame é desconhecida do WebView).
+ */
+fun browserSubframeHardBlock(
+    pageUrl: String,
+    pageHost: String?,
+    targetUrl: String
+): Boolean {
+    if (!isHttpUrl(targetUrl)) return false
+    val targetHost = hostFromUrl(targetUrl) ?: return true
+    val downgrade = schemeFromUrl(pageUrl) == "https" &&
+        schemeFromUrl(targetUrl) == "http"
+    val localOtherHost = isLocalOrPrivateHost(targetHost) &&
+        targetHost != pageHost
+    return downgrade || localOtherHost
+}
+
+/**
  * Decisão pura de navegação do navegador interno.
  *
  * - Iframe: http(s) carrega (anúncio conhecido barra, conforme o
@@ -1526,10 +1561,36 @@ fun decideBrowserNavigation(
     isRedirect: Boolean,
     isPopup: Boolean = false,
     userInitiatedChain: Boolean = false,
-    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly()
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly(),
+    isPost: Boolean = false
 ): BrowserNavigationDecision {
     val kind = classifyBrowserScheme(targetUrl)
     if (!isForMainFrame) {
+        // Regra dura também em subframe, qualquer método: form
+        // target=iframe (GET ou POST) pra LAN/downgrade não fura a
+        // política só porque não é o frame principal. Navegação
+        // cross-host https em iframe (pagamento embutido) segue livre
+        // — declarado. Sem diálogo: iframe nunca confirma, só barra.
+        if (isHttpUrl(targetUrl)) {
+            val targetHost = hostFromUrl(targetUrl)
+            val currentHost = hostFromUrl(currentPageUrl)
+            val downgrade = schemeFromUrl(currentPageUrl) == "https" &&
+                schemeFromUrl(targetUrl) == "http"
+            val publicToLocal = currentHost != null &&
+                targetHost != null &&
+                !isLocalOrPrivateHost(currentHost) &&
+                isLocalOrPrivateHost(targetHost)
+            // Origem do frame não é conhecida (só a página principal):
+            // alvo local em subframe só passa se for o MESMO host da
+            // página — página local com iframe público não vira ponte
+            // pra outro aparelho da LAN.
+            val localOtherHost = targetHost != null &&
+                isLocalOrPrivateHost(targetHost) &&
+                targetHost != currentHost
+            if (downgrade || publicToLocal || localOtherHost) {
+                return BrowserNavigationDecision.BLOCK
+            }
+        }
         return when (kind) {
             BrowserSchemeKind.INTERNAL ->
                 if (isHttpUrl(targetUrl) &&
@@ -1550,7 +1611,19 @@ fun decideBrowserNavigation(
         BrowserSchemeKind.BLOCKED -> BrowserNavigationDecision.BLOCK
         BrowserSchemeKind.EXTERNAL -> BrowserNavigationDecision.CONFIRM_EXTERNAL
         BrowserSchemeKind.INTERNAL -> {
-            if (!isHttpUrl(targetUrl)) return BrowserNavigationDecision.ALLOW
+            if (!isHttpUrl(targetUrl)) {
+                // data:/blob: no frame principal = página sem host na
+                // barra (phishing perfeito): barra. about:blank só na
+                // carga inicial; página http não é jogada fora por ele.
+                val scheme = rawSchemeFromUrl(targetUrl)
+                return when {
+                    scheme == "about" && !isHttpUrl(currentPageUrl) ->
+                        BrowserNavigationDecision.ALLOW
+                    scheme == "about" && hasGesture && !isRedirect ->
+                        BrowserNavigationDecision.ALLOW
+                    else -> BrowserNavigationDecision.BLOCK
+                }
+            }
             val targetHost = hostFromUrl(targetUrl)
                 ?: return BrowserNavigationDecision.BLOCK
             val currentHost = hostFromUrl(currentPageUrl)
@@ -1568,11 +1641,32 @@ fun decideBrowserNavigation(
             ) {
                 return BrowserNavigationDecision.BLOCK
             }
-            if (currentHost == null || isSameSiteHost(targetHost, currentHost)) {
+            // Downgrade https->http e salto público->rede local pedem
+            // confirmação SEMPRE (mesmo site, mesmo com gesto): clique
+            // em link "Baixar" não é consentimento pra falar com o
+            // roteador nem pra perder a criptografia. Endereço digitado
+            // não passa por aqui (navigateTo é ação explícita).
+            val downgrade = schemeFromUrl(currentPageUrl) == "https" &&
+                schemeFromUrl(targetUrl) == "http"
+            val publicToLocal = currentHost != null &&
+                !isLocalOrPrivateHost(currentHost) &&
+                isLocalOrPrivateHost(targetHost)
+            if (downgrade || publicToLocal) {
+                return BrowserNavigationDecision.CONFIRM_CROSS_HOST
+            }
+            if (currentHost == null) {
+                return BrowserNavigationDecision.ALLOW
+            }
+            if (isSameSiteHost(targetHost, currentHost)) {
                 return BrowserNavigationDecision.ALLOW
             }
             when {
                 isPopup -> BrowserNavigationDecision.CONFIRM_CROSS_HOST
+                // POST cross-host (formulário pra outro site/LAN):
+                // shouldOverrideUrlLoading nem roda em POST — quem
+                // chama intercepta e confirma; gesto de submit não é
+                // consentimento pra enviar dados a outro site.
+                isPost -> BrowserNavigationDecision.CONFIRM_CROSS_HOST
                 hasGesture && !isRedirect -> BrowserNavigationDecision.ALLOW
                 isRedirect && userInitiatedChain -> BrowserNavigationDecision.ALLOW
                 else -> BrowserNavigationDecision.CONFIRM_CROSS_HOST

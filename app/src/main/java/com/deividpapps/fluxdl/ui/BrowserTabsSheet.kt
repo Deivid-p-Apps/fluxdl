@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,7 +84,12 @@ import com.deividpapps.fluxdl.data.formatAddressForDisplay
 import com.deividpapps.fluxdl.data.formatVideoDuration
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.hostFromUrl
+import com.deividpapps.fluxdl.data.isLocalOrPrivateHost
+import com.deividpapps.fluxdl.data.browserPreviewAllowed
+import com.deividpapps.fluxdl.data.isPlaylistBodyPrefix
 import com.deividpapps.fluxdl.data.posterRedirectAllowed
+import com.deividpapps.fluxdl.data.previewHeaders
+import com.deividpapps.fluxdl.data.refererForDestination
 import com.deividpapps.fluxdl.data.posterRequestHeaders
 import java.net.HttpURLConnection
 import java.net.URI
@@ -417,7 +423,7 @@ internal fun VideosSheet(
                     item {
                         VideoPreview(
                             video = current,
-                            headers = remember(current.url) { headersFor(current) },
+                            headers = remember(current.url) { previewHeaders(headersFor(current)) },
                             onClose = { preview = null }
                         )
                         Spacer(Modifier.height(12.dp))
@@ -489,7 +495,13 @@ private fun VideoRow(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(onClick = onPreview, enabled = !isPreviewing) {
+            // Prévia só de arquivo direto: playlist HLS/DASH buscaria
+            // segmentos sem política (ver resolvePreviewUrl).
+            OutlinedButton(
+                onClick = onPreview,
+                enabled = !isPreviewing &&
+                    video.kind == DetectedMediaKind.VIDEO
+            ) {
                 Icon(
                     Icons.Filled.PlayArrow,
                     contentDescription = null,
@@ -577,6 +589,9 @@ private fun loadPosterBitmap(
             pageUrl = video.pageUrl,
             videoHeaders = videoHeaders
         ) ?: return null
+        if (resolvesToPrivateFromPublicPage(current, video.pageUrl)) {
+            return null
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(current).openConnection() as HttpURLConnection).apply {
@@ -631,7 +646,136 @@ private fun loadPosterBitmap(
     }
 }
 
-/** Prévia com VideoView/MediaPlayer; para ao fechar, trocar ou sair. */
+
+/**
+ * DNS rebinding: nome público resolvendo pra IP privado não é buscado
+ * a partir de página pública. TOCTOU residual declarado: a conexão
+ * resolve de novo e um TTL 0 pode trocar a resposta entre as duas —
+ * fechar isso exigiria conectar no IP validado com SNI/Host manuais.
+ */
+private fun resolvesToPrivateFromPublicPage(
+    url: String,
+    pageUrl: String
+): Boolean {
+    if (isLocalOrPrivateHost(hostFromUrl(pageUrl))) return false
+    return try {
+        java.net.InetAddress.getAllByName(hostFromUrl(url))
+            .any { isLocalOrPrivateHost(it.hostAddress) }
+    } catch (_: Exception) {
+        true
+    }
+}
+
+/**
+ * Resolve redirects da prévia MANUALMENTE (teto 3) com a mesma
+ * política do poster: sem downgrade, sem público->local, DNS-check por
+ * salto. O MediaPlayer recebe só a URL final já validada. GET Range
+ * 0-4095 (não HEAD: servidor pode responder HEAD 200 e GET 302 pra LAN;
+ * o método validado é o método que o player usa), corpo nunca lido.
+ * Só arquivo direto: HLS/DASH NÃO têm prévia — segmento de playlist é
+ * buscado pelo player sem política, então playlist público apontando
+ * pra LAN ficaria fora do controle; Content-Type final de playlist
+ * numa URL .mp4 também barra. Referer recalculado POR SALTO e pro
+ * host final entregue ao player (redirect cross-host não recebe
+ * caminho/query da página). Residual declarado: servidor que
+ * diferencia Range 0-4095 do GET do player pode redirecionar só o
+ * segundo — mesma classe do TOCTOU de DNS, sem garantia absoluta.
+ * Null = barrada/falhou.
+ */
+private fun resolvePreviewUrl(
+    video: DetectedVideo,
+    headers: Map<String, String>
+): Pair<String, Map<String, String>>? {
+    if (video.kind != DetectedMediaKind.VIDEO) return null
+    var current = video.url
+    var hops = 0
+    while (true) {
+        if (!browserPreviewAllowed(current, video.pageUrl)) return null
+        if (resolvesToPrivateFromPublicPage(current, video.pageUrl)) {
+            return null
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            val hopHeaders = headers.toMutableMap()
+            val safeReferer = refererForDestination(
+                headers["Referer"], current
+            )
+            if (safeReferer == null) {
+                hopHeaders.remove("Referer")
+            } else {
+                hopHeaders["Referer"] = safeReferer
+            }
+            conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                instanceFollowRedirects = false
+                setRequestProperty("Range", "bytes=0-4095")
+                hopHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+            }
+            val code = conn.responseCode
+            if (code in intArrayOf(301, 302, 303, 307, 308)) {
+                if (hops >= 3) return null
+                val location = conn.getHeaderField("Location")
+                    ?: return null
+                val next = try {
+                    URI(current).resolve(location).toString()
+                } catch (_: Exception) {
+                    return null
+                }
+                if (!posterRedirectAllowed(current, next, video.pageUrl)) {
+                    return null
+                }
+                current = next
+                hops++
+                continue
+            }
+            if (code !in 200..299) return null
+            val contentType = conn.contentType
+                ?.substringBefore(';')?.trim()?.lowercase()
+            if (contentType == "application/vnd.apple.mpegurl" ||
+                contentType == "application/x-mpegurl" ||
+                contentType == "audio/mpegurl" ||
+                contentType == "audio/x-mpegurl" ||
+                contentType == "application/dash+xml"
+            ) {
+                return null
+            }
+            // Magic bytes: playlist com Content-Type forjado/ausente
+            // (#EXTM3U / <MPD) também não vira prévia.
+            val prefix = try {
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(4096)
+                    var total = 0
+                    while (total < buffer.size) {
+                        val read = input.read(
+                            buffer, total, buffer.size - total
+                        )
+                        if (read < 0) break
+                        total += read
+                    }
+                    String(buffer, 0, total, Charsets.UTF_8)
+                }
+            } catch (_: Exception) {
+                // Falha de leitura barra, nunca aprova (fail-closed).
+                return null
+            }
+            if (isPlaylistBodyPrefix(prefix)) {
+                return null
+            }
+            return current to hopHeaders
+        } catch (_: Exception) {
+            return null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+}
+
+/**
+ * Prévia com VideoView/MediaPlayer; para ao fechar, trocar ou sair.
+ * Sem Cookie nos headers e sem salto público->local (ver
+ * browserPreviewAllowed/previewHeaders).
+ */
 @Composable
 private fun VideoPreview(
     video: DetectedVideo,
@@ -640,13 +784,25 @@ private fun VideoPreview(
 ) {
     val context = LocalContext.current
     var error by remember(video.url) { mutableStateOf(false) }
+    // Redirect resolvido por nós antes do MediaPlayer (ver
+    // resolvePreviewUrl e o residual declarado lá).
+    val resolved by produceState<Pair<String, Map<String, String>>?>(
+        null, video.url
+    ) {
+        value = withContext(Dispatchers.IO) {
+            resolvePreviewUrl(video, headers)
+        }
+        if (value == null) error = true
+    }
+    val resolvedUrl = resolved?.first
     Column {
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                 .clip(MaterialTheme.shapes.medium)
                 .background(Color.Black)
         ) {
-            key(video.url) {
+            val playableUrl = resolvedUrl
+            if (playableUrl != null) key(playableUrl) {
                 AndroidView(
                     factory = { ctx ->
                         VideoView(ctx).apply {
@@ -658,8 +814,13 @@ private fun VideoPreview(
                                 true
                             }
                             setOnPreparedListener { it.start() }
+                            // URL final já validada salto a salto;
+                            // headers sem Cookie.
                             try {
-                                setVideoURI(Uri.parse(video.url), headers)
+                                setVideoURI(
+                                    Uri.parse(playableUrl),
+                                    resolved?.second ?: headers
+                                )
                             } catch (_: Exception) {
                                 error = true
                             }
@@ -673,6 +834,14 @@ private fun VideoPreview(
                     },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+            if (resolvedUrl == null && !error) {
+                Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                }
             }
             if (error) {
                 Box(

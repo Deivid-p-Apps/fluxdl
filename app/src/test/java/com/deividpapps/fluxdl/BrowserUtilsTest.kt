@@ -59,15 +59,16 @@ import com.deividpapps.fluxdl.data.rawSchemeFromUrl
 import com.deividpapps.fluxdl.data.shouldBlockBrowserRequest
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
 import com.deividpapps.fluxdl.data.BrowserNavigationDecision
+import com.deividpapps.fluxdl.data.browserSubframeHardBlock
 import com.deividpapps.fluxdl.data.decideBrowserNavigation
 import com.deividpapps.fluxdl.data.isSameSiteHost
 import com.deividpapps.fluxdl.data.readableFolderName
 import com.deividpapps.fluxdl.data.sanitizeBrowserHistoryUrl
 import com.deividpapps.fluxdl.data.sanitizeBrowserTitle
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BrowserUtilsTest {
@@ -1367,6 +1368,138 @@ class BrowserUtilsTest {
         assertEquals(
             BrowserNavigationDecision.ALLOW,
             decide("https://example.com/", current = "")
+        )
+        // Downgrade mesmo site confirma mesmo com gesto.
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("http://vikingfile.com/f/outro", gesture = true)
+        )
+        // Público -> rede local confirma mesmo com gesto (inclusive
+        // forma alternativa de IP).
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("http://192.168.0.1/admin", gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decide("http://2130706433/admin", gesture = true)
+        )
+        // data:/blob: no frame principal barra (phishing sem host);
+        // em iframe carrega. about:blank não joga página http fora.
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("data:text/html,<h1>login</h1>", gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("data:text/html,oi", main = false)
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("blob:https://vikingfile.com/1", gesture = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide("about:blank", redirect = true)
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decide("about:blank", current = "")
+        )
+        // POST cross-host confirma mesmo com gesto de submit; POST
+        // mesmo site passa; POST público->local confirma.
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decideBrowserNavigation(
+                viking, "https://outro.example/form", true,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decideBrowserNavigation(
+                viking, "https://vikingfile.com/form", true,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.CONFIRM_CROSS_HOST,
+            decideBrowserNavigation(
+                viking, "http://192.168.0.1/form", true,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        // Subframe POST pra LAN/downgrade barra (form target=iframe);
+        // POST cross-host https em iframe (pagamento) segue livre.
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decideBrowserNavigation(
+                viking, "http://192.168.0.1/form", false,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decideBrowserNavigation(
+                viking, "http://vikingfile.com/form", false,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decideBrowserNavigation(
+                viking, "https://pagamento.example/form", false,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        // GET subframe pra LAN barra; página local com iframe público
+        // não vira ponte pra outro host local; mesmo host local passa.
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decide(
+                "http://192.168.0.1/x", main = false, gesture = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.BLOCK,
+            decideBrowserNavigation(
+                "http://localhost:8080/pagina",
+                "http://192.168.0.1/form", false,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        assertEquals(
+            BrowserNavigationDecision.ALLOW,
+            decideBrowserNavigation(
+                "http://localhost:8080/pagina",
+                "http://localhost:8080/form", false,
+                hasGesture = true, isRedirect = false, isPost = true
+            )
+        )
+        // Regra dura de sub-recurso: LAN/downgrade barra, público e
+        // mesmo host passam (adblock same-host é isenção separada).
+        assertTrue(
+            browserSubframeHardBlock(
+                viking, "vikingfile.com", "http://192.168.0.1/x.png"
+            )
+        )
+        assertTrue(
+            browserSubframeHardBlock(
+                viking, "vikingfile.com",
+                "http://vikingfile.com/ads/x.js"
+            )
+        )
+        assertFalse(
+            browserSubframeHardBlock(
+                viking, "vikingfile.com",
+                "https://vikingfile.com/ads/x.js"
+            )
+        )
+        assertFalse(
+            browserSubframeHardBlock(
+                viking, "vikingfile.com",
+                "https://cdn.outro.example/x.js"
+            )
         )
     }
 
