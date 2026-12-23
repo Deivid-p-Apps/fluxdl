@@ -137,6 +137,7 @@ fun FluxAppRoute(
     onClipboardConsume: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     // Sem init bloqueante na composição: o motor sobe em IO desde a
     // Application; aqui só preparamos o barato e o repositório espera
     // o motor nas ações (em IO), nunca no toque.
