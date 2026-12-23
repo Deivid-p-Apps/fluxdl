@@ -72,6 +72,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -739,7 +740,7 @@ fun FluxAppRoute(
                                     (pendingFailedLinks + failedUrls)
                                         .distinct()
                                 feedback(
-                                    context.getString(
+                                    resources.getString(
                                         R.string.import_failed_queued,
                                         pendingFailedLinks.size
                                     )

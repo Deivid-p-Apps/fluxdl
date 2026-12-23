@@ -609,6 +609,7 @@ fun ExportLinksDialog(
 ) {
     val context = LocalContext.current
     val copied = stringResource(R.string.export_copied)
+    val exportTitle = stringResource(R.string.export_links_title)
     val shareFailed = stringResource(R.string.share_failed)
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -627,7 +628,7 @@ fun ExportLinksDialog(
                         context.startActivity(
                             Intent.createChooser(
                                 intent,
-                                context.getString(R.string.export_links_title)
+                                exportTitle
                             )
                         )
                         onDismiss()
