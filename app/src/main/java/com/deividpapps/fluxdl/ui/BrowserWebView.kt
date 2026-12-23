@@ -8,9 +8,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.HttpAuthHandler
+import android.webkit.PermissionRequest
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
@@ -25,14 +30,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.RequiresApi
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
+import com.deividpapps.fluxdl.data.BrowserBlockedBody
+import com.deividpapps.fluxdl.data.BrowserContextTarget
+import com.deividpapps.fluxdl.data.BrowserPermissionKind
+import com.deividpapps.fluxdl.data.browserBlockedResponseFor
+import com.deividpapps.fluxdl.data.browserContextTarget
+import com.deividpapps.fluxdl.data.browserPermissionKinds
+import com.deividpapps.fluxdl.data.hostFromUrl
+import com.deividpapps.fluxdl.data.shouldExcludeSniffCandidate
 import com.deividpapps.fluxdl.data.BROWSER_POPUP_CAPTURE_TIMEOUT_MS
 import com.deividpapps.fluxdl.data.BrowserPageSnapshot
 import com.deividpapps.fluxdl.data.BrowserPopupCaptureGate
 import com.deividpapps.fluxdl.data.BrowserPopupLimiter
 import com.deividpapps.fluxdl.data.desktopUserAgentFrom
-import com.deividpapps.fluxdl.data.isAdOrTrackerHost
 import com.deividpapps.fluxdl.data.isDownloadableUrl
-import com.deividpapps.fluxdl.data.isKnownPopunderUrl
 import com.deividpapps.fluxdl.data.isLikelyDownload
 import com.deividpapps.fluxdl.data.mobileUserAgentFrom
 import com.deividpapps.fluxdl.data.browserSubframeHardBlock
@@ -72,8 +83,105 @@ internal class BrowserWebViewCallbacks(
     val onFileChooser: (
         ValueCallback<Array<Uri>>,
         WebChromeClient.FileChooserParams?
-    ) -> Boolean
+    ) -> Boolean,
+    // Permissão de mídia pedida pela página: já negada aqui, a tela só
+    // avisa o usuário nomeando o que foi pedido (nunca concede).
+    val onPermissionDenied: (List<BrowserPermissionKind>, String) -> Unit,
+    val onGeolocationDenied: (String) -> Unit,
+    // Fullscreen de vídeo (HTML5): a tela exibe a view e devolve o
+    // callback ao sair; onHideFullscreen limpa o estado dela.
+    val onShowFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
+    val onHideFullscreen: () -> Unit,
+    // Desafio 401: host, realm, usuário salvo (só o nome, nunca a
+    // senha) e o handler vinculado a esse host/realm pela plataforma.
+    val onHttpAuth: (String, String?, String?, HttpAuthHandler) -> Unit,
+    // Toque longo em link/imagem já classificado (só http/https).
+    val onLongPress: (BrowserContextTarget) -> Unit
 )
+
+/** GIF transparente 1x1: placeholder declarado pra imagem bloqueada. */
+private val TRANSPARENT_PIXEL_GIF: ByteArray = byteArrayOf(
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0xF9, 0x04,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
+)
+
+/**
+ * Resposta sintética do bloqueio por tipo (ver browserBlockedResponseFor):
+ * 204 vazio com o mime esperado, pixel transparente só pra imagem, e
+ * no-store sempre — bloqueio cacheado fingiria ser o recurso real e
+ * sobreviveria a desligar o bloqueador.
+ */
+internal fun blockedSubResourceResponse(
+    url: String,
+    acceptHeader: String?
+): WebResourceResponse {
+    val spec = browserBlockedResponseFor(url, acceptHeader)
+    val body = if (spec.body == BrowserBlockedBody.TRANSPARENT_PIXEL) {
+        TRANSPARENT_PIXEL_GIF
+    } else {
+        ByteArray(0)
+    }
+    return WebResourceResponse(
+        spec.mimeType,
+        "utf-8",
+        spec.statusCode,
+        spec.reasonPhrase,
+        mapOf("Cache-Control" to "no-store"),
+        ByteArrayInputStream(body)
+    )
+}
+
+/**
+ * Service worker também passa pelo bloqueador no que a plataforma
+ * expõe: ServiceWorkerClient intercepta as requisições de rede do SW
+ * (global, uma vez). Limites declarados: resposta servida do CACHE do
+ * SW não toca a rede e não é interceptada; sem Referer, só regras de
+ * escopo ALL valem (a página dona do SW não é conhecida aqui);
+ * WebSocket não tem interceptação na plataforma. Bloqueio daqui não
+ * entra no contador da tela (sem guia dona pra atribuir).
+ */
+private val serviceWorkerClientInstalled = AtomicBoolean(false)
+
+internal fun installServiceWorkerAdBlock() {
+    if (!serviceWorkerClientInstalled.compareAndSet(false, true)) return
+    try {
+        ServiceWorkerController.getInstance().setServiceWorkerClient(
+            object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val url = request?.url?.toString().orEmpty()
+                    if (url.isBlank()) return null
+                    val referer = request?.requestHeaders
+                        ?.entries?.firstOrNull {
+                            it.key.equals("Referer", ignoreCase = true)
+                        }?.value
+                    val pageHost = referer?.let { hostFromUrl(it) }
+                    val accept = request?.requestHeaders
+                        ?.entries?.firstOrNull {
+                            it.key.equals("Accept", ignoreCase = true)
+                        }?.value
+                    // Navegação/documento não é sub-recurso: quem
+                    // decide é a política de navegação, não o SW.
+                    if (accept?.contains("text/html") == true) return null
+                    if (!shouldBlockBrowserSubRequest(
+                            url, pageHost, AdBlockFilterStore.snapshot()
+                        )
+                    ) {
+                        return null
+                    }
+                    return blockedSubResourceResponse(url, accept)
+                }
+            }
+        )
+    } catch (_: Exception) {
+        // Sem SW client a navegação segue normal; o limite já está
+        // declarado na tela de filtros.
+        serviceWorkerClientInstalled.set(false)
+    }
+}
 
 /**
  * WebViews vivas do navegador (referência fraca: nunca segura uma
@@ -212,6 +320,7 @@ internal fun createBrowserWebView(
     popupLimiter: BrowserPopupLimiter,
     callbacks: BrowserWebViewCallbacks
 ): WebView {
+    installServiceWorkerAdBlock()
     val webView = WebView(ctx)
     // Fundo do tema ANTES de settings/load: WebView nasce branca e o
     // primeiro frame vazava como flash branco em tema escuro.
@@ -354,7 +463,10 @@ internal fun createBrowserWebView(
             val reqUrl = request?.url?.toString().orEmpty()
             val pageUrl = callbacks.pageSnapshotProvider().url
             if (reqUrl.isNotBlank() &&
-                isLikelyDownload(reqUrl, null, errorResponse?.mimeType)
+                isLikelyDownload(reqUrl, null, errorResponse?.mimeType) &&
+                !shouldExcludeSniffCandidate(
+                    reqUrl, pageUrl, AdBlockFilterStore.snapshot()
+                )
             ) {
                 callbacks.onSniffCandidate(reqUrl, pageUrl)
                 callbacks.onMediaCandidate(reqUrl, pageUrl, errorResponse?.mimeType, null)
@@ -376,13 +488,15 @@ internal fun createBrowserWebView(
             super.onLoadResource(view, url)
             if (!holder.isCurrent(generation)) return
             val resUrl = url?.trim().orEmpty()
-            // Popunder conhecido fica fora do sniff mesmo com o
-            // bloqueador desligado (proteção de navegação).
+            val pageUrl = callbacks.pageSnapshotProvider().url
+            // Sniff com a MESMA decisão do bloqueio de sub-recurso
+            // (host da página incluso: $third-party vale igual) +
+            // popunder fora mesmo com o bloqueador desligado.
             if (resUrl.isNotEmpty() && isDownloadableUrl(resUrl) &&
-                !isKnownPopunderUrl(resUrl) &&
-                !isAdOrTrackerHost(resUrl, AdBlockFilterStore.snapshot())
+                !shouldExcludeSniffCandidate(
+                    resUrl, pageUrl, AdBlockFilterStore.snapshot()
+                )
             ) {
-                val pageUrl = callbacks.pageSnapshotProvider().url
                 callbacks.onSniffCandidate(resUrl, pageUrl)
                 callbacks.onMediaCandidate(resUrl, pageUrl, null, null)
             }
@@ -453,10 +567,11 @@ internal fun createBrowserWebView(
                 )
             ) {
                 callbacks.onBlockedRequest()
-                return WebResourceResponse(
-                    "text/plain",
-                    "utf-8",
-                    ByteArrayInputStream(ByteArray(0))
+                return blockedSubResourceResponse(
+                    reqUrl,
+                    request?.requestHeaders?.entries?.firstOrNull {
+                        it.key.equals("Accept", ignoreCase = true)
+                    }?.value
                 )
             }
             val isGet = request?.method.equals("GET", ignoreCase = true)
@@ -465,6 +580,30 @@ internal fun createBrowserWebView(
                 callbacks.onMediaCandidate(reqUrl, pageUrl, null, null)
             }
             return null
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView?,
+            handler: HttpAuthHandler?,
+            host: String?,
+            realm: String?
+        ) {
+            // 401: diálogo da tela nomeando o host do desafio; senha
+            // digitada vai só nesse handler (vinculado a host/realm
+            // pela plataforma) e não é persistida por nós. Guia morta
+            // cancela limpo, sem diálogo fantasma.
+            if (handler == null) return
+            if (!holder.isCurrent(generation) || host.isNullOrBlank()) {
+                try { handler.cancel() } catch (_: Exception) { }
+                return
+            }
+            val savedUsername = try {
+                view?.getHttpAuthUsernamePassword(host, realm)
+                    ?.firstOrNull()?.takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            }
+            callbacks.onHttpAuth(host, realm, savedUsername, handler)
         }
 
         @RequiresApi(Build.VERSION_CODES.O)
@@ -690,6 +829,61 @@ internal fun createBrowserWebView(
             return true
         }
 
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            // Câmera/microfone/DRM/MIDI: negado por padrão, na hora
+            // (página não fica esperando) e com aviso informado. Sem
+            // permissão do Android pedida e sem conceder silencioso.
+            if (request == null) return
+            try { request.deny() } catch (_: Exception) { }
+            if (holder.isCurrent(generation)) {
+                val kinds = browserPermissionKinds(
+                    request.resources?.toList().orEmpty()
+                )
+                val originHost = request.origin?.host.orEmpty()
+                callbacks.onPermissionDenied(kinds, originHost)
+            }
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String?,
+            callback: GeolocationPermissions.Callback?
+        ) {
+            // Localização negada por padrão (settings já desliga; se o
+            // prompt chegar mesmo assim, nega e avisa, sem travar).
+            try {
+                callback?.invoke(origin, false, false)
+            } catch (_: Exception) {
+            }
+            if (holder.isCurrent(generation)) {
+                callbacks.onGeolocationDenied(
+                    origin?.let { hostFromUrl(it) }.orEmpty()
+                )
+            }
+        }
+
+        override fun onShowCustomView(
+            view: View?,
+            callback: CustomViewCallback?
+        ) {
+            // Fullscreen de vídeo de verdade: a tela exibe a view em
+            // tela cheia com botão de sair; sem view/callback, devolve
+            // o controle pra página em vez de botão morto.
+            if (view == null || callback == null ||
+                !holder.isCurrent(generation)
+            ) {
+                try { callback?.onCustomViewHidden() } catch (_: Exception) { }
+                return
+            }
+            callbacks.onShowFullscreen(view, callback)
+        }
+
+        override fun onHideCustomView() {
+            super.onHideCustomView()
+            if (holder.isCurrent(generation)) {
+                callbacks.onHideFullscreen()
+            }
+        }
+
         override fun onShowFileChooser(
             webView: WebView?,
             filePathCallback: ValueCallback<Array<Uri>>?,
@@ -704,6 +898,26 @@ internal fun createBrowserWebView(
                 return true
             }
             return callbacks.onFileChooser(callback, fileChooserParams)
+        }
+    }
+
+    // Toque longo em link/imagem: menu nosso (baixar/copiar/nova guia
+    // pelo fluxo existente). Texto/campo/e-mail/telefone: false, o
+    // comportamento padrão (seleção de texto) fica intacto.
+    webView.setOnLongClickListener { view ->
+        if (!holder.isCurrent(generation)) {
+            false
+        } else {
+            val hit = (view as? WebView)?.hitTestResult
+            val target = hit?.let {
+                browserContextTarget(it.type, it.extra)
+            }
+            if (target == null) {
+                false
+            } else {
+                callbacks.onLongPress(target)
+                true
+            }
         }
     }
 

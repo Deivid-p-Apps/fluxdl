@@ -1,5 +1,6 @@
 package com.deividpapps.fluxdl
 
+import com.deividpapps.fluxdl.data.AD_FILTER_MAX_TOTAL_RULES
 import com.deividpapps.fluxdl.data.AdBlockSnapshot
 import com.deividpapps.fluxdl.data.BUILTIN_FILTER_DOMAINS
 import com.deividpapps.fluxdl.data.BrowserNavigationDecision
@@ -13,6 +14,8 @@ import com.deividpapps.fluxdl.data.fallbackFilterListName
 import com.deividpapps.fluxdl.data.filterContentEncodingError
 import com.deividpapps.fluxdl.data.filterDownloadIntegrityError
 import com.deividpapps.fluxdl.data.filterListSanityError
+import com.deividpapps.fluxdl.data.filterCapOtherRules
+import com.deividpapps.fluxdl.data.filterTotalRulesError
 import com.deividpapps.fluxdl.data.filterRedirectToLocalAllowed
 import com.deividpapps.fluxdl.data.isFilterListStale
 import com.deividpapps.fluxdl.data.isKnownPopunderUrl
@@ -20,9 +23,11 @@ import com.deividpapps.fluxdl.data.isLocalOrPrivateFilterHost
 import com.deividpapps.fluxdl.data.normalizeFilterDomain
 import com.deividpapps.fluxdl.data.parseFilterList
 import com.deividpapps.fluxdl.data.shouldBlockBrowserSubRequest
+import com.deividpapps.fluxdl.data.shouldExcludeSniffCandidate
 import com.deividpapps.fluxdl.data.validateFilterListUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -153,6 +158,142 @@ class AdBlockFiltersTest {
         val snapshot = snapshotOf("||github.com^\n||youtube.com^")
         assertFalse(snapshot.shouldBlock("github.com", "/", "site.com"))
         assertFalse(snapshot.shouldBlock("www.youtube.com", "/", "site.com"))
+    }
+
+    @Test
+    fun essencialNaoAnulaRegraExplicitaEmSubdominio() {
+        // Regra ampla no domínio essencial: CDN/desafio protegido.
+        val ampla = snapshotOf("||cloudflare.com^\n||googlevideo.com^")
+        assertFalse(
+            ampla.shouldBlock("challenges.cloudflare.com", "/", "site.com")
+        )
+        assertFalse(
+            ampla.shouldBlock("rr1.googlevideo.com", "/", "site.com")
+        )
+        // Regra explícita mais específica que o essencial: bloqueia
+        // esse subdomínio (antes o pai essencial anulava a regra).
+        val explicita = snapshotOf(
+            "||ads.cloudflare.com^\n||tracker.youtube.com^"
+        )
+        assertTrue(
+            explicita.shouldBlock("ads.cloudflare.com", "/", "site.com")
+        )
+        assertTrue(
+            explicita.shouldBlock("x.ads.cloudflare.com", "/", "site.com")
+        )
+        assertTrue(
+            explicita.shouldBlock("tracker.youtube.com", "/", "site.com")
+        )
+        // Subdomínio essencial sem regra explícita continua livre.
+        assertFalse(
+            explicita.shouldBlock("challenges.cloudflare.com", "/", "site.com")
+        )
+        // Exceção no nível essencial vence o bloqueio específico.
+        val comExcecao = snapshotOf(
+            "||ads.cloudflare.com^\n@@||cloudflare.com^"
+        )
+        assertFalse(
+            comExcecao.shouldBlock("ads.cloudflare.com", "/", "site.com")
+        )
+        // Host exato essencial (login) intocável mesmo com regra nele.
+        val login = snapshotOf("||accounts.google.com^")
+        assertFalse(
+            login.shouldBlock("accounts.google.com", "/", "site.com")
+        )
+    }
+
+    @Test
+    fun sniffUsaMesmaDecisaoDoSubRecurso() {
+        val snapshot = snapshotOf(
+            "||ads.example.com^\n" +
+                "||third.example.com^\$third-party\n" +
+                "||first.example.com^\$first-party"
+        )
+        val page = "https://site.com/watch"
+        // Anúncio detectado não entra na lista.
+        assertTrue(
+            shouldExcludeSniffCandidate(
+                "https://ads.example.com/v.mp4", page, snapshot
+            )
+        )
+        // $third-party vale igual no sniff (antes sem pageHost não valia).
+        assertTrue(
+            shouldExcludeSniffCandidate(
+                "https://third.example.com/v.mp4", page, snapshot
+            )
+        )
+        assertFalse(
+            shouldExcludeSniffCandidate(
+                "https://first.example.com/v.mp4", page, snapshot
+            )
+        )
+        // Mesmo site: $first-party exclui, $third-party não.
+        val ownPage = "https://www.example.com/watch"
+        assertTrue(
+            shouldExcludeSniffCandidate(
+                "https://first.example.com/v.mp4", ownPage, snapshot
+            )
+        )
+        assertFalse(
+            shouldExcludeSniffCandidate(
+                "https://third.example.com/v.mp4", ownPage, snapshot
+            )
+        )
+        // Host exato da página isento igual ao sub-recurso; popunder
+        // fora mesmo com snapshot vazio/desligado.
+        assertFalse(
+            shouldExcludeSniffCandidate(
+                "https://ads.example.com/v.mp4",
+                "https://ads.example.com/",
+                snapshot
+            )
+        )
+        assertTrue(
+            shouldExcludeSniffCandidate(
+                "https://popads.net/v.mp4", page,
+                AdBlockSnapshot.disabled()
+            )
+        )
+        // Consistência direta com a decisão de sub-recurso.
+        assertEquals(
+            shouldBlockBrowserSubRequest(
+                "https://third.example.com/v.mp4", "site.com", snapshot
+            ),
+            shouldExcludeSniffCandidate(
+                "https://third.example.com/v.mp4", page, snapshot
+            )
+        )
+    }
+
+    @Test
+    fun tetoAgregadoDeRegras() {
+        // Instalação: soma das outras + nova acima do teto recusa.
+        assertNull(
+            filterTotalRulesError(AD_FILTER_MAX_TOTAL_RULES - 10, 10)
+        )
+        assertTrue(
+            filterTotalRulesError(AD_FILTER_MAX_TOTAL_RULES - 10, 11) != null
+        )
+        // Snapshot: trunca contando, duplicada não consome orçamento.
+        val big = parseFilterList(
+            (1..50).joinToString("\n") { "||ads$it.example.com^" }
+        )
+        val snapshot = buildAdBlockSnapshot(
+            enabled = true,
+            builtinEnabled = false,
+            activeLists = listOf(big, big)
+        )
+        assertEquals(50, snapshot.activeBlockRuleCount)
+        assertEquals(0, snapshot.truncatedRuleCount)
+        // Acima do teto: entra até o teto e conta o excedente.
+        val capped = buildAdBlockSnapshot(
+            enabled = true,
+            builtinEnabled = false,
+            activeLists = listOf(big),
+            maxTotalRules = 30
+        )
+        assertEquals(30, capped.activeBlockRuleCount)
+        assertEquals(20, capped.truncatedRuleCount)
     }
 
     @Test
@@ -534,5 +675,37 @@ class AdBlockFiltersTest {
         )
         assertEquals(1, parsed.blockRuleCount)
         assertEquals(1, parsed.unsupportedRuleCount)
+    }
+
+    @Test
+    fun tetoContaMetadadoDuranteCargaInicial() {
+        // Instalar durante a carga inicial: parse ainda vazio não pode
+        // ler zero — metadado salvo conta. Depois da carga, parse real
+        // maior vence metadado velho. Desativada conta igual (ids vêm
+        // de todas as instaladas, quem chama não filtra por enabled).
+        assertEquals(
+            300_000,
+            filterCapOtherRules(
+                otherListIds = listOf("a", "b"),
+                parsedRuleCounts = emptyMap(),
+                metadataRuleCounts = mapOf("a" to 200_000, "b" to 100_000)
+            )
+        )
+        assertEquals(
+            320_000,
+            filterCapOtherRules(
+                otherListIds = listOf("a", "b"),
+                parsedRuleCounts = mapOf("a" to 220_000, "b" to 90_000),
+                metadataRuleCounts = mapOf("a" to 200_000, "b" to 100_000)
+            )
+        )
+        assertEquals(
+            0,
+            filterCapOtherRules(emptyList(), emptyMap(), emptyMap())
+        )
+        // Mensagem do teto não sugere desativar (não libera teto).
+        val msg = filterTotalRulesError(AD_FILTER_MAX_TOTAL_RULES, 1)
+        assertTrue(msg != null && "Remova" in msg)
+        assertTrue(msg != null && "desativ" !in msg.lowercase())
     }
 }

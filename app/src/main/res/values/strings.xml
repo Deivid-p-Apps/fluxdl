@@ -389,4 +389,45 @@
         <item quantity="one">Guias, %1$d aberta</item>
         <item quantity="other">Guias, %1$d abertas</item>
     </plurals>
+
+    <!-- Ciclo navegador 7: permissão negada, fullscreen, auth HTTP,
+         menu de contexto, prévia e limites honestos do bloqueador. -->
+    <string name="browser_permission_denied">O site %1$s pediu acesso a %2$s. O FluxDL negou por padrão: página web não usa câmera nem microfone aqui.</string>
+    <string name="browser_permission_denied_other">O site %1$s pediu acesso a %2$s. O FluxDL negou por padrão: página web não usa esse recurso aqui.</string>
+    <string name="browser_permission_denied_mixed">O site %1$s pediu acesso a %2$s. O FluxDL negou tudo por padrão.</string>
+    <string name="browser_permission_camera">câmera</string>
+    <string name="browser_permission_microphone">microfone</string>
+    <string name="browser_permission_protected_media">mídia protegida (DRM)</string>
+    <string name="browser_permission_midi">dispositivos MIDI</string>
+    <string name="browser_permission_other">um recurso do aparelho</string>
+    <string name="browser_geolocation_denied">O site %1$s pediu sua localização. O FluxDL negou por padrão.</string>
+    <string name="browser_fullscreen_exit">Sair da tela cheia</string>
+    <string name="browser_http_auth_title">Senha pedida pelo site</string>
+    <string name="browser_http_auth_message">%1$s pediu usuário e senha. A senha vai só para esse endereço. O navegador pode guardá-la para este site, como em outros navegadores; limpar os dados do navegador apaga esse registro.</string>
+    <string name="browser_http_auth_realm">Área protegida: %1$s</string>
+    <string name="browser_http_auth_cross_host">Atenção: quem pede a senha é %1$s, um site diferente da página que você está vendo.</string>
+    <string name="browser_http_auth_insecure">Atenção: esta página está sem criptografia (HTTP). Usuário e senha viajariam legíveis na rede — só continue se confiar nesta rede e neste endereço.</string>
+    <string name="browser_http_auth_username">Usuário</string>
+    <string name="browser_http_auth_password">Senha</string>
+    <string name="browser_http_auth_confirm">Entrar</string>
+    <string name="browser_context_link_title">Link de %1$s</string>
+    <string name="browser_context_image_title">Imagem de %1$s</string>
+    <string name="browser_context_image_link_title">Imagem de %1$s (dentro de um link)</string>
+    <string name="browser_context_download">Baixar</string>
+    <string name="browser_context_download_image">Baixar imagem</string>
+    <string name="browser_context_open_new_tab">Abrir em nova guia</string>
+    <string name="browser_context_copy_link">Copiar link</string>
+    <string name="browser_context_copy_image_link">Copiar link da imagem</string>
+    <string name="browser_context_blocked">Esse destino é de uma rede popunder conhecida e foi barrado. Copiar o link continua permitido.</string>
+    <string name="browser_video_preview_buffering">Carregando prévia…</string>
+    <string name="browser_video_preview_retry">Tentar de novo</string>
+    <string name="browser_video_preview_cleartext_error">A prévia foi barrada: a página é segura (HTTPS), mas o vídeo está sem criptografia (HTTP). Você ainda pode tentar baixar.</string>
+    <string name="browser_video_preview_local_error">A prévia foi barrada: o vídeo aponta para a sua rede local a partir de uma página pública. Você ainda pode tentar baixar com confirmação.</string>
+    <string name="browser_video_preview_playlist_error">Este vídeo é uma playlist (HLS/DASH) disfarçada de arquivo direto, então não tem prévia. Você ainda pode tentar baixar.</string>
+    <string name="adblocker_limits_title">Limites do bloqueio</string>
+    <string name="adblocker_limits_desc">O bloqueio vale para as requisições HTTP(S) da página e dos quadros incorporados, incluindo as feitas por service workers — nas de service worker, sem a página de origem, só valem as regras gerais (as específicas de um site podem não se aplicar). Não alcança: conexões WebSocket (a plataforma não expõe interceptação), respostas já guardadas no cache do site antes da lista existir e regras cosméticas de esconder elemento. Host essencial de download/CDN é protegido contra regra ampla, mas regra explícita sua num subdomínio específico dele bloqueia esse subdomínio; hosts exatos de login/download continuam intocáveis.</string>
+    <string name="adblocker_loading_note">Carregando as listas instaladas: a proteção embutida já está valendo e as suas listas entram em instantes, sem travar a abertura do app.</string>
+    <string name="adblocker_truncated_note">Bloqueio parcial: %1$d regras ativas ficaram fora pelo limite total de %2$d regras. Desativar uma lista libera espaço entre as regras ativas, mas as regras instaladas continuam contando para o limite ao instalar outra lista; remover uma lista libera os dois limites.</string>
+    <string name="adblocker_toggle_main">Ativar ou desativar o bloqueador de anúncios</string>
+    <string name="adblocker_toggle_builtin">Ativar ou desativar a proteção embutida do FluxDL</string>
 </resources>

@@ -29,6 +29,18 @@ const val AD_FILTER_MAX_SUPPORTED_RULES: Int = 250_000
 const val AD_FILTER_MAX_LINE_CHARS: Int = 4_096
 const val AD_FILTER_MAX_LISTS: Int = 20
 const val AD_FILTER_MAX_TOTAL_BYTES: Long = 50L * 1024 * 1024
+
+/**
+ * Teto AGREGADO de regras suportadas parseadas (todas as listas
+ * instaladas somadas; o snapshot ativo respeita o mesmo teto). Sem
+ * ele, 20 listas x 250 mil regras = 5 milhões de strings parseadas em
+ * memória. Ao exceder: instalar/atualizar é recusado com o número na
+ * mensagem (cache bom fica), lista já salva além do teto não carrega
+ * (erro no card dela) e o snapshot trunca contando o excedente pra
+ * tela mostrar — nunca estoura memória nem finge que protege tudo.
+ * 400 mil cobre EasyList + EasyPrivacy + annoyance com folga.
+ */
+const val AD_FILTER_MAX_TOTAL_RULES: Int = 400_000
 const val AD_FILTER_STALE_MS: Long = 7L * 24 * 60 * 60 * 1000
 
 /**
@@ -115,7 +127,13 @@ class AdBlockSnapshot(
     private val blockPaths: Map<FilterScope, Map<String, List<String>>>,
     private val exceptionPaths: Map<FilterScope, Map<String, List<String>>>,
     /** Listas que compõem este snapshot (embutida conta 1); 0 desligado. */
-    val activeListCount: Int = 0
+    val activeListCount: Int = 0,
+    /**
+     * Regras ativas que ficaram FORA deste snapshot pelo teto agregado
+     * ([AD_FILTER_MAX_TOTAL_RULES]). >0 a tela de filtros mostra: o
+     * bloqueio está parcial e o usuário decide o que remover/desativar.
+     */
+    val truncatedRuleCount: Int = 0
 ) {
     /** Regras de bloqueio ativas neste snapshot (pra tela de filtros). */
     val activeBlockRuleCount: Int =
@@ -124,17 +142,28 @@ class AdBlockSnapshot(
 
     /**
      * True se [host]/[path] deve ser bloqueado vindo de uma página em
-     * [pageHost] (null = sem página, ex.: primeira navegação). Hosts
-     * essenciais (download/CDN/desafio) nunca bloqueiam, exceção vence
-     * bloqueio e o geral desligado não bloqueia nada aqui — popunder
-     * conhecido no frame principal e fora do sniff é proteção de
-     * navegação separada e continua valendo mesmo desligado.
+     * [pageHost] (null = sem página, ex.: primeira navegação). Exceção
+     * vence bloqueio e o geral desligado não bloqueia nada aqui —
+     * popunder conhecido no frame principal e fora do sniff é proteção
+     * de navegação separada e continua valendo mesmo desligado.
+     *
+     * Host essencial (download/CDN/desafio) protege o host exato e os
+     * subdomínios contra regra AMPLA (no domínio essencial ou acima:
+     * `||cloudflare.com^` não derruba o CDN/desafio), mas NÃO anula
+     * regra explícita mais específica que o domínio essencial
+     * (`||ads.cloudflare.com^` de lista instalada bloqueia esse
+     * subdomínio). Antes o pai essencial anulava qualquer regra do
+     * usuário em subdomínio de anúncio. Host exato essencial
+     * (accounts.google.com etc.) continua intocável mesmo com regra
+     * explícita nele: é o login/download em si, declarado na tela.
      *
      * Caminho quente: uma única subida pelos rótulos do host conferindo
      * nunca-bloquear, exceções e bloqueios dos dois escopos aplicáveis
      * (ALL + third/first-party), sem lista de escopos nem subidas
      * repetidas. Bloqueio achado num nível só decide no fim da subida,
-     * porque exceção num domínio pai ainda vence.
+     * porque exceção num domínio pai ainda vence — exceto ao cruzar o
+     * domínio essencial, onde o bloqueio mais específico já achado
+     * decide na hora (regra no nível essencial ou acima não conta).
      */
     fun shouldBlock(host: String?, path: String, pageHost: String?): Boolean {
         if (!enabled) return false
@@ -153,7 +182,20 @@ class AdBlockSnapshot(
         var blockFound = false
         var candidate = h
         while (true) {
-            if (candidate in BROWSER_NEVER_BLOCK_DOMAINS) return false
+            // Domínio essencial: só o bloqueio JÁ achado em nível mais
+            // específico (subdomínio explícito) vence a proteção; o
+            // nível essencial em si ainda não foi conferido como regra
+            // de bloqueio, então regra ampla nele/acima nunca derruba o
+            // essencial. Exceção NO nível essencial ainda vence o
+            // bloqueio específico (@@ explícito do usuário manda).
+            if (candidate in BROWSER_NEVER_BLOCK_DOMAINS) {
+                val excepted =
+                    domainRuleMatches(candidate, exceptionDomains, extraScope) ||
+                        pathRuleMatches(
+                            candidate, cleanPath, exceptionPaths, extraScope
+                        )
+                return blockFound && !excepted
+            }
             if (domainRuleMatches(candidate, exceptionDomains, extraScope) ||
                 pathRuleMatches(candidate, cleanPath, exceptionPaths, extraScope)
             ) {
@@ -247,7 +289,8 @@ class AdBlockSnapshot(
 fun buildAdBlockSnapshot(
     enabled: Boolean,
     builtinEnabled: Boolean,
-    activeLists: List<ParsedFilterList>
+    activeLists: List<ParsedFilterList>,
+    maxTotalRules: Int = AD_FILTER_MAX_TOTAL_RULES
 ): AdBlockSnapshot {
     // Desligado não monta conjunto nenhum: estatística zero e rebuild
     // barato; religar reconstrói do parse em memória.
@@ -265,12 +308,28 @@ fun buildAdBlockSnapshot(
     val exceptionPaths =
         mutableMapOf<FilterScope, MutableMap<String, MutableSet<String>>>()
 
+    // Teto agregado do snapshot: embutida entra inteira (é pequena e é
+    // a proteção mínima), listas instaladas somam até o teto na ordem
+    // recebida (determinística: ordem das listas, ordem do arquivo) e
+    // o excedente é CONTADO pra tela mostrar bloqueio parcial — nunca
+    // truncamento silencioso. Regra duplicada entre listas não consome
+    // orçamento nem conta como truncada.
+    var budget = maxTotalRules
+    var truncated = 0
+
     fun addDomains(
         target: MutableMap<FilterScope, MutableSet<String>>,
         source: Map<FilterScope, Set<String>>
     ) {
         for ((scope, domains) in source) {
-            target.getOrPut(scope) { mutableSetOf() }.addAll(domains)
+            val set = target.getOrPut(scope) { mutableSetOf() }
+            for (domain in domains) {
+                when {
+                    domain in set -> Unit
+                    budget > 0 -> { set.add(domain); budget-- }
+                    else -> truncated++
+                }
+            }
         }
     }
 
@@ -279,13 +338,22 @@ fun buildAdBlockSnapshot(
         source: Map<String, List<String>>
     ) {
         for ((domain, prefixes) in source) {
-            target.getOrPut(domain) { mutableSetOf() }.addAll(prefixes)
+            val set = target.getOrPut(domain) { mutableSetOf() }
+            for (prefix in prefixes) {
+                when {
+                    prefix in set -> Unit
+                    budget > 0 -> { set.add(prefix); budget-- }
+                    else -> truncated++
+                }
+            }
         }
     }
 
     if (builtinEnabled) {
+        val builtin = BUILTIN_FILTER_DOMAINS
         blockDomains.getOrPut(FilterScope.ALL) { mutableSetOf() }
-            .addAll(BUILTIN_FILTER_DOMAINS)
+            .addAll(builtin)
+        budget -= builtin.size
     }
     for (list in activeLists) {
         addDomains(blockDomains, list.blockDomains)
@@ -316,7 +384,8 @@ fun buildAdBlockSnapshot(
         exceptionDomains = freezeDomains(exceptionDomains),
         blockPaths = freezePaths(blockPaths),
         exceptionPaths = freezePaths(exceptionPaths),
-        activeListCount = activeLists.size + if (builtinEnabled) 1 else 0
+        activeListCount = activeLists.size + if (builtinEnabled) 1 else 0,
+        truncatedRuleCount = truncated
     )
 }
 
@@ -776,6 +845,39 @@ fun fallbackFilterListName(url: String): String {
         host.isNotBlank() -> host
         else -> "Lista de filtros"
     }.take(80)
+}
+
+/**
+ * Teto agregado na instalação/atualização: [otherListsRules] é a soma
+ * das regras parseadas das OUTRAS listas instaladas (a que está sendo
+ * substituída não conta duas vezes). O teto conta TODAS as listas
+ * instaladas, ativadas ou não (o parse desativado também ocupa
+ * memória): desativar não libera teto de instalação, só remover —
+ * a mensagem diz exatamente isso. Exceder recusa com os números, o
+ * cache bom fica; nunca instala truncando escondido. Null = dentro.
+ */
+/**
+ * Regras das OUTRAS listas pro teto de instalação: por lista, o maior
+ * entre parse em memória e metadado salvo. Durante a carga inicial o
+ * parse ainda não existe (contar só ele lia zero e instalava acima do
+ * teto); metadado sozinho pode estar velho. O maior dos dois fecha a
+ * janela sem subcontar — e quem instala ainda espera a carga terminar
+ * (ver AdBlockFilterStore), isto é a rede de segurança.
+ */
+fun filterCapOtherRules(
+    otherListIds: Collection<String>,
+    parsedRuleCounts: Map<String, Int>,
+    metadataRuleCounts: Map<String, Int>
+): Int = otherListIds.sumOf { id ->
+    maxOf(parsedRuleCounts[id] ?: 0, metadataRuleCounts[id] ?: 0)
+}
+
+fun filterTotalRulesError(otherListsRules: Int, newListRules: Int): String? {
+    val total = otherListsRules + newListRules
+    if (total <= AD_FILTER_MAX_TOTAL_RULES) return null
+    return "Limite total de regras atingido: as listas instaladas " +
+        "somariam $total regras (máximo $AD_FILTER_MAX_TOTAL_RULES). " +
+        "Remova uma lista para instalar esta; a salva foi mantida."
 }
 
 /** Lista vencida pra atualização automática ao abrir a tela (> 7 dias). */

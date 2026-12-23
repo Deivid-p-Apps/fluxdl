@@ -353,34 +353,34 @@ fun refererForDestination(referer: String?, destinationUrl: String): String? {
  */
 fun browserPreviewAllowed(videoUrl: String, pageUrl: String): Boolean {
     if (!isHttpUrl(videoUrl)) return false
-    // Downgrade inicial igual ao de redirect: página https não prévia
-    // vídeo http sem criptografia.
-    if (schemeFromUrl(pageUrl) == "https" &&
-        schemeFromUrl(videoUrl) == "http"
-    ) {
-        return false
-    }
+    // Cleartext pela política única: página https não prévia vídeo
+    // http (downgrade); página http que o usuário abriu prévia vídeo
+    // http no mesmo contexto sem criptografia já aceito.
+    if (!cleartextFetchAllowed(videoUrl, pageUrl)) return false
     val videoLocal = isLocalOrPrivateHost(hostFromUrl(videoUrl))
     if (!videoLocal) return true
     return isLocalOrPrivateHost(hostFromUrl(pageUrl))
 }
 
 /**
- * Headers da prévia: SEM Cookie. O MediaPlayer segue redirect/segmentos
- * fora do nosso controle — cookie entregue a ele pode vazar pra host de
- * redirect que nunca aprovamos. UA + Referer já reduzido por destino.
- * Prévia que exigia login falha com erro honesto; baixar (motor, com
- * política de redirect) continua com cookie escopado.
+ * Headers da prévia: SEM Cookie. O MediaPlayer só fala com o proxy
+ * loopback (nunca recebe URL/header real), e o proxy reaplica a
+ * política a cada salto — mesmo assim cookie não entra: prévia não é
+ * download autenticado e host de redirect não recebe credencial que
+ * nunca aprovamos. UA + Referer já reduzido por destino. Prévia que
+ * exigia login falha com erro honesto; baixar (motor, com política de
+ * redirect) continua com cookie escopado.
  */
 fun previewHeaders(headers: Map<String, String>): Map<String, String> =
     headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
 
 /**
  * Prefixo de corpo é playlist HLS/DASH disfarçada? Magic bytes com
- * BOM/espaços iniciais tolerados. Puro pra teste; quem lê o prefixo
- * pede Range 0-4095 (Range 0-0 traria 1 byte e nunca casaria).
+ * BOM/espaços/comentário XML iniciais pulados (ver
+ * [playlistPrefixVerdict]). Puro pra teste; quem lê o prefixo de
+ * verdade continua lendo enquanto o veredito é NEED_MORE, até o teto
+ * de varredura — prefixo fixo curto escapava com padding.
  */
-fun isPlaylistBodyPrefix(prefix: String): Boolean {
-    val trimmed = prefix.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
-    return trimmed.startsWith("#EXTM3U") || trimmed.contains("<MPD")
-}
+fun isPlaylistBodyPrefix(prefix: String): Boolean =
+    playlistPrefixVerdict(prefix, endOfBody = false) ==
+        PlaylistPrefixVerdict.PLAYLIST

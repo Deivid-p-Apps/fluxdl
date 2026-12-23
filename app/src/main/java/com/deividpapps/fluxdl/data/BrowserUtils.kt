@@ -1338,9 +1338,11 @@ val BROWSER_POPUNDER_TRACKER_DOMAINS: Set<String> = setOf(
 )
 
 /**
- * Hosts nunca bloqueados (download legítimo, CDN, desafio anti-bot, vídeo):
- * host exato e subdomínios, com precedência sobre a lista de anúncios.
- * Subdomínios de anúncio do Google ficam fora: Google entra por host exato.
+ * Domínios essenciais (download legítimo, CDN, desafio anti-bot, vídeo):
+ * protegidos contra regra ampla no domínio ou acima, mas regra
+ * explícita de lista instalada num subdomínio específico bloqueia
+ * esse subdomínio (ver AdBlockSnapshot.shouldBlock). Subdomínios de
+ * anúncio do Google ficam fora: Google entra por host exato abaixo.
  */
 val BROWSER_NEVER_BLOCK_DOMAINS: Set<String> = setOf(
     "vikingfile.com", "cloudflare.com", "ovh.net", "ovhcloud.com",
@@ -1848,3 +1850,25 @@ fun shouldBlockBrowserSubRequest(
         requestHost, snapshot, pathFromUrl(requestUrl), pageHost
     )
 }
+
+/**
+ * Candidato de sniff (link/vídeo detectado) fica fora das listas?
+ * MESMA decisão do bloqueio real de sub-recurso
+ * ([shouldBlockBrowserSubRequest], com o host da página: regra
+ * $third-party/$first-party vale igual e o host exato da página é
+ * isento igual) + popunder conhecido (proteção de navegação, mesmo
+ * com o bloqueador desligado). Antes o sniff chamava o bloqueador
+ * sem o host da página — regra de terceiro não filtrava a lista
+ * detectada e anúncio aparecia como "vídeo nesta página" — e o scan
+ * de DOM nem filtrava links. Uma fonte de verdade pras duas coisas:
+ * se o sub-recurso seria bloqueado, ele não é sugerido pra download.
+ */
+fun shouldExcludeSniffCandidate(
+    candidateUrl: String,
+    pageUrl: String,
+    snapshot: AdBlockSnapshot = AdBlockSnapshot.builtinOnly()
+): Boolean =
+    isKnownPopunderUrl(candidateUrl) ||
+        shouldBlockBrowserSubRequest(
+            candidateUrl, hostFromUrl(pageUrl), snapshot
+        )

@@ -1,10 +1,15 @@
 package com.deividpapps.fluxdl.ui
 
 import android.net.Uri
+import android.view.View
+import android.webkit.HttpAuthHandler
 import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.compose.runtime.saveable.Saver
 import com.deividpapps.fluxdl.data.BrowserCaptureKind
+import com.deividpapps.fluxdl.data.BrowserContextTarget
+import com.deividpapps.fluxdl.data.BrowserUpdateThrottle
 import com.deividpapps.fluxdl.data.BrowserLiveSnapshot
 import com.deividpapps.fluxdl.data.BrowserPageSnapshot
 import com.deividpapps.fluxdl.data.BrowserTabState
@@ -108,6 +113,35 @@ internal data class PendingFileChooser(
     val filenameHint: String = "arquivo"
 )
 
+/**
+ * Desafio 401 aguardando o diálogo (só o da frente; pedido novo cancela
+ * o anterior). O handler é vinculado a host/realm pela plataforma:
+ * proceed só entrega a credencial pra esse destino. Senha digitada
+ * vive só no estado do diálogo, nunca persistida por nós.
+ */
+internal data class PendingHttpAuth(
+    val tabId: String,
+    val host: String,
+    val realm: String,
+    val savedUsername: String?,
+    val handler: HttpAuthHandler,
+    /** Desafio em página HTTP do mesmo host: senha sem criptografia. */
+    val insecure: Boolean = false
+)
+
+/** Vídeo em tela cheia (HTML5) da guia dona, com o callback de saída. */
+internal data class BrowserFullscreen(
+    val tabId: String,
+    val view: View,
+    val callback: WebChromeClient.CustomViewCallback
+)
+
+/** Menu de toque longo aguardando a escolha (link/imagem da guia). */
+internal data class PendingContextMenu(
+    val tabId: String,
+    val target: BrowserContextTarget
+)
+
 internal class WebViewHolder {
     var webView: WebView? = null
     var mobileUserAgent: String = ""
@@ -139,6 +173,19 @@ internal class WebViewHolder {
      * posta pra main sem parar. Limpa junto com videoSeen. */
     val videoEnrichSeen: MutableSet<String> =
         Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Freio de spam de document.title/pushState: título e URL da barra
+     * aplicam no máximo a cada janela do throttle, com o valor final
+     * pendente guardado pro flush (nunca se perde). Só main thread.
+     */
+    val titleThrottle = BrowserUpdateThrottle()
+    var pendingTitle: String? = null
+    val visitedUrlThrottle = BrowserUpdateThrottle()
+    var pendingVisitedUrl: String? = null
+    var pendingVisitedClearsError: Boolean = false
+    /** Último aviso de permissão negada (anti-spam de pedido em loop). */
+    var lastPermissionNoticeAtMs: Long = 0L
 
     /**
      * Cadeia da navegação atual (inicial/semeada + redirects + documento

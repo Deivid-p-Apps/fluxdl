@@ -67,6 +67,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -104,10 +105,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -180,9 +184,17 @@ import com.deividpapps.fluxdl.data.extractDomCandidates
 import com.deividpapps.fluxdl.data.fileNameFromContentDisposition
 import com.deividpapps.fluxdl.data.formatAddressForDisplay
 import com.deividpapps.fluxdl.data.hostFromUrl
-import com.deividpapps.fluxdl.data.isAdOrTrackerHost
+import com.deividpapps.fluxdl.data.BrowserContextTargetKind
+import com.deividpapps.fluxdl.data.BrowserPermissionKind
+import com.deividpapps.fluxdl.data.BrowserThrottleAction
+import com.deividpapps.fluxdl.data.browserContextActionBlocked
+import com.deividpapps.fluxdl.data.BrowserPermissionDeniedVariant
+import com.deividpapps.fluxdl.data.browserPermissionDeniedVariant
+import com.deividpapps.fluxdl.data.httpAuthCrossHost
+import com.deividpapps.fluxdl.data.httpAuthInsecure
 import com.deividpapps.fluxdl.data.isHttpUrl
-import com.deividpapps.fluxdl.data.isKnownPopunderUrl
+import com.deividpapps.fluxdl.data.sanitizeHttpAuthRealm
+import com.deividpapps.fluxdl.data.shouldExcludeSniffCandidate
 import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import com.deividpapps.fluxdl.data.rawSchemeFromUrl
 import java.util.concurrent.atomic.AtomicInteger
@@ -210,7 +222,6 @@ import kotlinx.coroutines.delay
 fun BrowserScreen(
     vm: FluxViewModel,
     settings: AppSettings,
-    initialUrl: String? = null,
     onExitToHome: () -> Unit = {},
     // Avisos pelo Snackbar padrão do app (nada de Toast fora do padrão).
     onFeedback: (String) -> Unit = {},
@@ -237,40 +248,41 @@ fun BrowserScreen(
     val tabsLimitMsg = stringResource(R.string.browser_tabs_limit, BROWSER_MAX_TABS)
     val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
     val dataClearedMsg = stringResource(R.string.settings_history_cleared)
+    val permissionDeniedFmt =
+        stringResource(R.string.browser_permission_denied)
+    val permissionDeniedOtherFmt =
+        stringResource(R.string.browser_permission_denied_other)
+    val permissionDeniedMixedFmt =
+        stringResource(R.string.browser_permission_denied_mixed)
+    val geolocationDeniedFmt =
+        stringResource(R.string.browser_geolocation_denied)
+    val permissionKindLabels = mapOf(
+        BrowserPermissionKind.CAMERA to
+            stringResource(R.string.browser_permission_camera),
+        BrowserPermissionKind.MICROPHONE to
+            stringResource(R.string.browser_permission_microphone),
+        BrowserPermissionKind.PROTECTED_MEDIA to
+            stringResource(R.string.browser_permission_protected_media),
+        BrowserPermissionKind.MIDI to
+            stringResource(R.string.browser_permission_midi),
+        BrowserPermissionKind.OTHER to
+            stringResource(R.string.browser_permission_other)
+    )
+    val contextBlockedMsg = stringResource(R.string.browser_context_blocked)
 
-    val startUrl = remember(initialUrl) { normalizeBrowserInput(initialUrl.orEmpty()) }
     // Guias restauradas do processo anterior (URL/título/desktop por guia);
     // WebView de cada uma nasce preguiçosa ao ser exibida. Sem restauração,
-    // uma guia inicial (home interna ou URL de entrada).
+    // uma guia inicial na home interna.
     val initialTabs = remember {
-        val restored = decodeBrowserTabs(settings.browserTabs)
-        val base = restored ?: BrowserTabsState(
+        decodeBrowserTabs(settings.browserTabs) ?: BrowserTabsState(
             listOf(
                 BrowserTabState(
                     id = "tab-1",
-                    url = startUrl.orEmpty(),
-                    showHome = startUrl == null,
-                    webViewCreated = startUrl != null,
                     desktopMode = settings.browserDesktopMode
                 )
             ),
             activeId = "tab-1"
         )
-        if (startUrl != null && restored != null &&
-            base.tabs.none { it.url == startUrl }
-        ) {
-            val id = "tab-" + System.nanoTime().toString(36)
-            openBrowserTab(
-                base,
-                BrowserTabState(
-                    id = id, url = startUrl, showHome = false,
-                    webViewCreated = true,
-                    desktopMode = settings.browserDesktopMode
-                )
-            ) ?: base
-        } else {
-            base
-        }
     }
     var tabsState by rememberSaveable(stateSaver = BrowserTabsSaver) {
         mutableStateOf(initialTabs)
@@ -393,6 +405,14 @@ fun BrowserScreen(
     // atrás do modal. Esperam aqui — sem duplicar idêntico — e saem
     // quando o modal fecha (efeito junto ao frontKind).
     var deferredMessages by remember { mutableStateOf<List<String>>(emptyList()) }
+    // Vídeo HTML5 em tela cheia (view da página + callback de saída).
+    var fullscreen by remember { mutableStateOf<BrowserFullscreen?>(null) }
+    // Desafio 401 aguardando diálogo (um por vez; novo cancela o velho).
+    var pendingHttpAuth by remember { mutableStateOf<PendingHttpAuth?>(null) }
+    // Menu de toque longo aguardando escolha.
+    var pendingContextMenu by remember {
+        mutableStateOf<PendingContextMenu?>(null)
+    }
 
     val historyEntries = remember(settings.browserHistory) {
         decodeBrowserHistory(settings.browserHistory)
@@ -453,7 +473,9 @@ fun BrowserScreen(
         liveState.snapshot().visible && frontPendingKind() == null &&
             pendingFileChooser?.tabId == tabsState.activeId &&
             !showLinks && !showVideos && !showTabs &&
-            !showHistory && !showMenu && !showClearDataConfirm
+            !showHistory && !showMenu && !showClearDataConfirm &&
+            pendingHttpAuth == null && pendingContextMenu == null &&
+            fullscreen == null
 
     /** Pendências por guia (badge da grade e da barra de guias). */
     fun pendingCountsByTab(): Map<String, Int> = browserPendingCountsByTab(
@@ -644,7 +666,9 @@ fun BrowserScreen(
         // cai direto no Snackbar.
         val overlayOpen = !visible || showLinks || showVideos ||
             showTabs || showHistory || showMenu || showClearDataConfirm ||
-            frontPendingKind() != null || isFileChooserFront()
+            frontPendingKind() != null || isFileChooserFront() ||
+            pendingHttpAuth != null || pendingContextMenu != null ||
+            fullscreen != null
         if (overlayOpen) {
             if (message !in deferredMessages) {
                 deferredMessages = deferredMessages + message
@@ -652,6 +676,42 @@ fun BrowserScreen(
         } else {
             onFeedback(message)
         }
+    }
+
+    /** Sai da tela cheia devolvendo o controle pra página. */
+    fun exitFullscreen() {
+        val current = fullscreen ?: return
+        fullscreen = null
+        (current.view.parent as? ViewGroup)?.removeView(current.view)
+        try {
+            current.callback.onCustomViewHidden()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Cancela o desafio 401 pendente (fechar guia, pedido novo, sair). */
+    fun cancelPendingHttpAuth(tabId: String? = null) {
+        val pending = pendingHttpAuth ?: return
+        if (tabId != null && pending.tabId != tabId) return
+        pendingHttpAuth = null
+        try {
+            pending.handler.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Aviso de permissão negada com freio: página pedindo em loop não
+     * vira spam de Snackbar (1 aviso a cada 10s por guia).
+     */
+    fun noticePermissionDenied(
+        holder: WebViewHolder,
+        message: String
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - holder.lastPermissionNoticeAtMs < 10_000L) return
+        holder.lastPermissionNoticeAtMs = now
+        showMessage(message)
     }
 
     fun clipboardTextOrNull(): String? = try {
@@ -676,6 +736,38 @@ fun BrowserScreen(
             addressField = TextFieldValue(
                 formatAddressForDisplay(tabsState.active.url)
             )
+        }
+    }
+
+    /**
+     * Aplica JÁ título/URL pendentes do throttle de uma guia (dispose,
+     * evicção): sair <300ms após um pushState/document.title não perde
+     * o valor final persistido. Limpa o agendamento junto — runnable
+     * atrasado depois disso cai no token velho e não reaplica nada.
+     */
+    fun flushPendingTabState(tabId: String, holder: WebViewHolder) {
+        val now = SystemClock.elapsedRealtime()
+        holder.visitedUrlThrottle.flushPendingNow(now)
+        holder.titleThrottle.flushPendingNow(now)
+        val pendingUrl = holder.pendingVisitedUrl
+        val clearsError = holder.pendingVisitedClearsError
+        holder.pendingVisitedUrl = null
+        holder.pendingVisitedClearsError = false
+        val pendingTitle = holder.pendingTitle
+        holder.pendingTitle = null
+        if (!isTabAlive(tabId)) return
+        if (pendingUrl != null || pendingTitle != null) {
+            updateTab(tabId) {
+                it.copy(
+                    url = pendingUrl ?: it.url,
+                    title = pendingTitle ?: it.title,
+                    error = if (clearsError) null else it.error,
+                    errorKind = if (clearsError) null else it.errorKind,
+                    canGoBack = holder.webView?.canGoBack() == true,
+                    canGoForward = holder.webView?.canGoForward() == true
+                )
+            }
+            if (tabId == tabsState.activeId) syncAddressDisplay()
         }
     }
 
@@ -799,6 +891,9 @@ fun BrowserScreen(
     fun evictTabWebView(tabId: String) {
         val holder = holders[tabId] ?: return
         val webView = holder.webView ?: return
+        // Valor final do throttle entra antes de descartar a WebView:
+        // guia evictada volta com a URL/título certos, não os de 300ms atrás.
+        flushPendingTabState(tabId, holder)
         holder.webView = null
         // Sem WebView, a URL da página não vale mais como referer/host de
         // decisão e callback tardio não pode ressuscitar a guia evictada:
@@ -989,6 +1084,9 @@ fun BrowserScreen(
         // não enfileira pendência e não repovoa sniff/vídeos da guia.
         rememberClosedTabId(closedTabIds, tabId)
         dropPendingsOf(tabId)
+        cancelPendingHttpAuth(tabId)
+        if (fullscreen?.tabId == tabId) exitFullscreen()
+        if (pendingContextMenu?.tabId == tabId) pendingContextMenu = null
         if (fileChooserHolder.tabId == tabId) {
             deliverFileChooser(null)
         }
@@ -1079,8 +1177,14 @@ fun BrowserScreen(
         video: DetectedVideo
     ) {
         if (!holder.isCurrent(generation)) return
-        if (isKnownPopunderUrl(video.url)) return
-        if (isAdOrTrackerHost(video.url, AdBlockFilterStore.snapshot())) {
+        // Mesma decisão do bloqueio de sub-recurso (host da página
+        // incluso): vídeo de anúncio/tracker não entra na lista.
+        if (shouldExcludeSniffCandidate(
+                video.url,
+                video.pageUrl.ifBlank { holder.pageUrl },
+                AdBlockFilterStore.snapshot()
+            )
+        ) {
             countBlocked()
             return
         }
@@ -1159,7 +1263,11 @@ fun BrowserScreen(
                     pageUrl == holder.pageUrl
                 ) {
                     val json = raw.orEmpty()
+                    val snapshot = AdBlockFilterStore.snapshot()
                     val urls = extractDomCandidates(json, pageUrl)
+                        .filterNot {
+                            shouldExcludeSniffCandidate(it, pageUrl, snapshot)
+                        }
                     if (urls.isNotEmpty()) {
                         sniffedByTab[tabId] = addSniffCandidates(
                             sniffedByTab[tabId] ?: emptyList(), urls, pageUrl
@@ -1167,9 +1275,10 @@ fun BrowserScreen(
                         urls.forEach { addBoundedSeen(holder.sniffSeen, it) }
                     }
                     val domVideos = extractDomVideos(json, pageUrl)
-                        .filterNot { isKnownPopunderUrl(it.url) }
                         .filterNot {
-                            isAdOrTrackerHost(it.url, AdBlockFilterStore.snapshot())
+                            shouldExcludeSniffCandidate(
+                                it.url, pageUrl, snapshot
+                            )
                         }
                     if (domVideos.isNotEmpty()) {
                         domVideos.forEach {
@@ -1553,6 +1662,7 @@ fun BrowserScreen(
             null
         }
         when {
+            fullscreen != null -> exitFullscreen()
             isFileChooserFront() -> deliverFileChooser(null)
             front == BrowserPendingKind.CROSS_HOST -> {
                 pendingCrossHosts = pendingCrossHosts.filterNot {
@@ -1713,7 +1823,16 @@ fun BrowserScreen(
     // destrói todas as WebViews; guias voltam do estado salvo recarregando.
     DisposableEffect(Unit) {
         onDispose {
+            // Pendentes do throttle aplicam e persistem ANTES de
+            // remover os callbacks: sair <300ms após um pushState não
+            // perde a URL/título final das guias salvas.
+            holders.forEach { (tabId, holder) ->
+                flushPendingTabState(tabId, holder)
+            }
+            vm.saveBrowserTabs(encodeBrowserTabs(tabsState))
             mainHandler.removeCallbacksAndMessages(null)
+            cancelPendingHttpAuth()
+            exitFullscreen()
             deliverFileChooser(null)
             flushBrowserCookies()
             holders.keys.toList().forEach { destroyTabWebView(it) }
@@ -1734,6 +1853,14 @@ fun BrowserScreen(
                 // é no ON_STOP (app fora da tela).
                 Lifecycle.Event.ON_PAUSE -> flushBrowserCookies()
                 Lifecycle.Event.ON_STOP -> {
+                    // Flush do throttle ANTES de pausar/persistir:
+                    // pushState/título <300ms antes de ir pra segundo
+                    // plano (e o processo morrer lá) não perde o valor
+                    // final — aplica e grava as guias já.
+                    holders.forEach { (tabId, holder) ->
+                        flushPendingTabState(tabId, holder)
+                    }
+                    vm.saveBrowserTabs(encodeBrowserTabs(tabsState))
                     holders.keys.toList().forEach { pauseTab(it) }
                     flushBrowserCookies()
                 }
@@ -2229,6 +2356,9 @@ fun BrowserScreen(
                                                     holder.resetNavChain(url)
                                                 }
                                                 holder.pageUrl = url
+                                                holder.pendingTitle = null
+                                                holder.pendingVisitedUrl = null
+                                                holder.pendingVisitedClearsError = false
                                                 // Progresso da página anterior
                                                 // não vale pra esta: histórico
                                                 // ao exibir exige finish real.
@@ -2262,6 +2392,15 @@ fun BrowserScreen(
                                         },
                                         onPageFinished = { view, url ->
                                             if (isHttpUrl(url)) {
+                                                holder.titleThrottle.reset(
+                                                    SystemClock.elapsedRealtime()
+                                                )
+                                                holder.pendingTitle = null
+                                                holder.visitedUrlThrottle.reset(
+                                                    SystemClock.elapsedRealtime()
+                                                )
+                                                holder.pendingVisitedUrl = null
+                                                holder.pendingVisitedClearsError = false
                                                 val title = view?.title?.trim().orEmpty()
                                                     .ifBlank {
                                                         tabById(tabId)?.title.orEmpty()
@@ -2328,6 +2467,9 @@ fun BrowserScreen(
                                                             isBrowserRouteFragmentChange(
                                                                 previousUrl, url
                                                             ))
+                                                // pageUrl imediato (decisão de
+                                                // segurança usa o atual); só a
+                                                // UI/persistência tem freio.
                                                 holder.pageUrl = url
                                                 if (documentChanged || isReload) {
                                                     // SPA trocou de documento
@@ -2338,25 +2480,100 @@ fun BrowserScreen(
                                                     // era barrado pelo dedupe).
                                                     resetSniffState(tabId, holder)
                                                 }
-                                                updateTab(tabId) {
-                                                    it.copy(
-                                                        url = url,
-                                                        error = if (documentChanged) {
-                                                            null
-                                                        } else {
-                                                            it.error
-                                                        },
-                                                        errorKind = if (documentChanged) {
-                                                            null
-                                                        } else {
-                                                            it.errorKind
-                                                        },
-                                                        canGoBack = view?.canGoBack() == true,
-                                                        canGoForward =
-                                                            view?.canGoForward() == true
-                                                    )
+                                                fun applyVisited(
+                                                    visitedUrl: String,
+                                                    clearsError: Boolean
+                                                ) {
+                                                    updateTab(tabId) {
+                                                        it.copy(
+                                                            url = visitedUrl,
+                                                            error = if (clearsError) {
+                                                                null
+                                                            } else {
+                                                                it.error
+                                                            },
+                                                            errorKind = if (clearsError) {
+                                                                null
+                                                            } else {
+                                                                it.errorKind
+                                                            },
+                                                            canGoBack = holder.webView
+                                                                ?.canGoBack() == true,
+                                                            canGoForward = holder.webView
+                                                                ?.canGoForward() == true
+                                                        )
+                                                    }
+                                                    if (tabId == liveState.snapshot().activeId) syncAddressDisplay()
                                                 }
-                                                if (tabId == liveState.snapshot().activeId) syncAddressDisplay()
+                                                // Spam de pushState não
+                                                // recompõe nem regrava as
+                                                // guias a cada chamada; o
+                                                // valor final aplica no flush.
+                                                when (val action = holder
+                                                    .visitedUrlThrottle
+                                                    .offer(SystemClock.elapsedRealtime())
+                                                ) {
+                                                    BrowserThrottleAction.ApplyNow -> {
+                                                        holder.pendingVisitedUrl = null
+                                                        holder.pendingVisitedClearsError = false
+                                                        applyVisited(url, documentChanged)
+                                                    }
+                                                    is BrowserThrottleAction.ScheduleFlush -> {
+                                                        holder.pendingVisitedUrl = url
+                                                        holder.pendingVisitedClearsError =
+                                                            documentChanged
+                                                        mainHandler.postDelayed({
+                                                            // Flush do token é
+                                                            // INCONDICIONAL:
+                                                            // geração morta
+                                                            // descarta valor
+                                                            // velho (pageStarted
+                                                            // já limpou o
+                                                            // pendente dela),
+                                                            // nunca deixa
+                                                            // flushScheduled
+                                                            // órfão. Pendente
+                                                            // presente é o
+                                                            // valor final do
+                                                            // holder (pode ser
+                                                            // da geração nova
+                                                            // via
+                                                            // AlreadyScheduled)
+                                                            // e aplica se a
+                                                            // guia vive.
+                                                            val flushed = holder
+                                                                .visitedUrlThrottle
+                                                                .flush(
+                                                                    SystemClock
+                                                                        .elapsedRealtime(),
+                                                                    action.token
+                                                                )
+                                                            if (flushed) {
+                                                                val pending =
+                                                                    holder.pendingVisitedUrl
+                                                                val clears =
+                                                                    holder.pendingVisitedClearsError
+                                                                holder.pendingVisitedUrl = null
+                                                                holder.pendingVisitedClearsError =
+                                                                    false
+                                                                if (pending != null &&
+                                                                    isTabAlive(tabId)
+                                                                ) {
+                                                                    applyVisited(
+                                                                        pending,
+                                                                        clears
+                                                                    )
+                                                                }
+                                                            }
+                                                        }, action.delayMs)
+                                                    }
+                                                    BrowserThrottleAction.AlreadyScheduled -> {
+                                                        holder.pendingVisitedUrl = url
+                                                        holder.pendingVisitedClearsError =
+                                                            holder.pendingVisitedClearsError ||
+                                                                documentChanged
+                                                    }
+                                                }
                                                 if (!isReload &&
                                                     holder.progress >= 100
                                                 ) {
@@ -2374,8 +2591,60 @@ fun BrowserScreen(
                                             if (title.isNotBlank()) {
                                                 val safeTitle =
                                                     sanitizeBrowserTitle(title)
-                                                updateTab(tabId) {
-                                                    it.copy(title = safeTitle)
+                                                // Spam de document.title:
+                                                // freio com flush do valor
+                                                // final (nunca se perde).
+                                                if (safeTitle ==
+                                                    tabById(tabId)?.title
+                                                ) {
+                                                    holder.pendingTitle = null
+                                                } else when (val action = holder
+                                                    .titleThrottle
+                                                    .offer(SystemClock.elapsedRealtime())
+                                                ) {
+                                                    BrowserThrottleAction.ApplyNow -> {
+                                                        holder.pendingTitle = null
+                                                        updateTab(tabId) {
+                                                            it.copy(title = safeTitle)
+                                                        }
+                                                    }
+                                                    is BrowserThrottleAction.ScheduleFlush -> {
+                                                        holder.pendingTitle = safeTitle
+                                                        mainHandler.postDelayed({
+                                                            // Idem URL: flush
+                                                            // do token sempre,
+                                                            // mesmo com
+                                                            // geração morta —
+                                                            // órfão aqui fazia
+                                                            // todo título
+                                                            // seguinte virar
+                                                            // AlreadyScheduled
+                                                            // sem flush.
+                                                            val flushed = holder
+                                                                .titleThrottle
+                                                                .flush(
+                                                                    SystemClock
+                                                                        .elapsedRealtime(),
+                                                                    action.token
+                                                                )
+                                                            if (flushed) {
+                                                                val pending =
+                                                                    holder.pendingTitle
+                                                                holder.pendingTitle = null
+                                                                if (pending != null &&
+                                                                    isTabAlive(tabId)
+                                                                ) {
+                                                                    updateTab(tabId) {
+                                                                        it.copy(
+                                                                            title = pending
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }, action.delayMs)
+                                                    }
+                                                    BrowserThrottleAction.AlreadyScheduled ->
+                                                        holder.pendingTitle = safeTitle
                                                 }
                                             }
                                         },
@@ -2421,9 +2690,19 @@ fun BrowserScreen(
                                             }
                                         },
                                         onSniffCandidate = { url, pageUrl ->
+                                            // Portão único do sniff: mesma
+                                            // decisão do sub-recurso +
+                                            // popunder, qualquer que seja a
+                                            // fonte (intercept/DOM/erro).
+                                            val excluded =
+                                                shouldExcludeSniffCandidate(
+                                                    url, pageUrl,
+                                                    AdBlockFilterStore.snapshot()
+                                                )
                                             // Fundo: holder direto + set
                                             // sincronizado; mapa só na main.
-                                            if (holder.isCurrent(generation) &&
+                                            if (!excluded &&
+                                                holder.isCurrent(generation) &&
                                                 addBoundedSeen(holder.sniffSeen, url)
                                             ) {
                                                 mainHandler.post {
@@ -2552,6 +2831,114 @@ fun BrowserScreen(
                                             )
                                     )
                                     true
+                                    }
+                                },
+                                onPermissionDenied = { kinds, originHost ->
+                                    if (holder.isCurrent(generation) &&
+                                        isTabAlive(tabId)
+                                    ) {
+                                        val what = kinds.joinToString(", ") {
+                                            permissionKindLabels[it].orEmpty()
+                                        }
+                                        val deniedFmt = when (
+                                            browserPermissionDeniedVariant(kinds)
+                                        ) {
+                                            BrowserPermissionDeniedVariant
+                                                .CAMERA_MICROPHONE ->
+                                                permissionDeniedFmt
+                                            BrowserPermissionDeniedVariant
+                                                .OTHER_RESOURCE ->
+                                                permissionDeniedOtherFmt
+                                            BrowserPermissionDeniedVariant
+                                                .MIXED ->
+                                                permissionDeniedMixedFmt
+                                        }
+                                        noticePermissionDenied(
+                                            holder,
+                                            deniedFmt.format(
+                                                originHost.ifBlank {
+                                                    hostFromUrl(holder.pageUrl)
+                                                        .orEmpty()
+                                                },
+                                                what
+                                            )
+                                        )
+                                    }
+                                },
+                                onGeolocationDenied = { originHost ->
+                                    if (holder.isCurrent(generation) &&
+                                        isTabAlive(tabId)
+                                    ) {
+                                        noticePermissionDenied(
+                                            holder,
+                                            geolocationDeniedFmt.format(
+                                                originHost.ifBlank {
+                                                    hostFromUrl(holder.pageUrl)
+                                                        .orEmpty()
+                                                }
+                                            )
+                                        )
+                                    }
+                                },
+                                onShowFullscreen = { view, callback ->
+                                    if (holder.isCurrent(generation) &&
+                                        isTabAlive(tabId) &&
+                                        liveState.snapshot()
+                                            .isPageVisible(tabId)
+                                    ) {
+                                        // Um fullscreen por vez: o
+                                        // anterior sai antes.
+                                        exitFullscreen()
+                                        fullscreen = BrowserFullscreen(
+                                            tabId, view, callback
+                                        )
+                                    } else {
+                                        try {
+                                            callback.onCustomViewHidden()
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                },
+                                onHideFullscreen = {
+                                    if (fullscreen?.tabId == tabId) {
+                                        val current = fullscreen
+                                        fullscreen = null
+                                        (current?.view?.parent as? ViewGroup)
+                                            ?.removeView(current.view)
+                                    }
+                                },
+                                onHttpAuth = { host, realm, savedUsername, handler ->
+                                    if (!holder.isCurrent(generation) ||
+                                        !isTabAlive(tabId)
+                                    ) {
+                                        try {
+                                            handler.cancel()
+                                        } catch (_: Exception) {
+                                        }
+                                    } else {
+                                        // Um desafio por vez: o novo
+                                        // cancela o anterior limpo.
+                                        cancelPendingHttpAuth()
+                                        pendingHttpAuth = PendingHttpAuth(
+                                            tabId = tabId,
+                                            host = host,
+                                            realm = sanitizeHttpAuthRealm(realm),
+                                            savedUsername = savedUsername,
+                                            handler = handler,
+                                            insecure = httpAuthInsecure(
+                                                holder.pageUrl, host
+                                            )
+                                        )
+                                    }
+                                },
+                                onLongPress = { target ->
+                                    if (holder.isCurrent(generation) &&
+                                        isTabAlive(tabId) &&
+                                        liveState.snapshot()
+                                            .isPageVisible(tabId)
+                                    ) {
+                                        pendingContextMenu =
+                                            PendingContextMenu(tabId, target)
                                     }
                                 }
                                     )
@@ -2813,7 +3200,9 @@ fun BrowserScreen(
     // frente (folha fechou e nenhum pendente tomou o lugar dela).
     val messageOverlayOpen = !visible || showLinks || showVideos ||
         showTabs || showHistory || showMenu || showClearDataConfirm ||
-        frontKind != null || isFileChooserFront()
+        frontKind != null || isFileChooserFront() ||
+        pendingHttpAuth != null || pendingContextMenu != null ||
+        fullscreen != null
     LaunchedEffect(messageOverlayOpen, deferredMessages) {
         if (!messageOverlayOpen && deferredMessages.isNotEmpty()) {
             val toShow = deferredMessages
@@ -3426,6 +3815,325 @@ fun BrowserScreen(
                     }
                 }
             }
+    }
+
+    // Vídeo HTML5 em tela cheia de verdade: view da página ocupando a
+    // tela, botão de sair acessível (48dp) e voltar também sai.
+    fullscreen?.let { current ->
+        if (visible && current.tabId == activeTab.id) {
+            Dialog(
+                onDismissRequest = { exitFullscreen() },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false
+                )
+            ) {
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(androidx.compose.ui.graphics.Color.Black)
+                ) {
+                    key(current.view) {
+                        AndroidView(
+                            factory = {
+                                (current.view.parent as? ViewGroup)
+                                    ?.removeView(current.view)
+                                current.view
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    IconButton(
+                        onClick = { exitFullscreen() },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(12.dp)
+                            .size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(
+                                R.string.browser_fullscreen_exit
+                            ),
+                            tint = androidx.compose.ui.graphics.Color.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Desafio 401: diálogo nomeando o host que pede a senha (com aviso
+    // se é outro site), usuário pré-preenchido só com o nome salvo,
+    // senha nunca persistida por nós nem em saved-state. Espera a
+    // frente livre como as outras pendências (não empilha).
+    val authFront = pendingHttpAuth?.takeIf {
+        visible && it.tabId == activeTab.id && frontKind == null &&
+            !showLinks && !showVideos && !showTabs && !showHistory &&
+            !showMenu && !showClearDataConfirm && fullscreen == null &&
+            pendingContextMenu == null && !isFileChooserFront()
+    }
+    authFront?.let { auth ->
+        key(auth.tabId, auth.host, auth.realm) {
+            var username by remember {
+                mutableStateOf(auth.savedUsername.orEmpty())
+            }
+            var password by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { cancelPendingHttpAuth() },
+                title = {
+                    Text(stringResource(R.string.browser_http_auth_title))
+                },
+                text = {
+                    Column {
+                        Text(
+                            stringResource(
+                                R.string.browser_http_auth_message, auth.host
+                            )
+                        )
+                        if (auth.realm.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                stringResource(
+                                    R.string.browser_http_auth_realm,
+                                    auth.realm
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            )
+                        }
+                        if (httpAuthCrossHost(
+                                auth.host, hostFromUrl(currentUrl)
+                            )
+                        ) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                stringResource(
+                                    R.string.browser_http_auth_cross_host,
+                                    auth.host
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        if (auth.insecure) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                stringResource(
+                                    R.string.browser_http_auth_insecure
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        R.string.browser_http_auth_username
+                                    )
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = {
+                                Text(
+                                    stringResource(
+                                        R.string.browser_http_auth_password
+                                    )
+                                )
+                            },
+                            singleLine = true,
+                            visualTransformation =
+                                PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val pending = pendingHttpAuth
+                            pendingHttpAuth = null
+                            // Proceed só neste handler (host/realm do
+                            // desafio): credencial não vaza cross-host.
+                            try {
+                                pending?.handler?.proceed(
+                                    username.trim(), password
+                                )
+                            } catch (_: Exception) {
+                            }
+                            password = ""
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            stringResource(
+                                R.string.browser_http_auth_confirm
+                            )
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { cancelPendingHttpAuth() },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            )
+        }
+    }
+
+    // Menu de toque longo: baixar pelo fluxo existente (ação explícita
+    // com host visível = folha direta), abrir em nova guia ou copiar.
+    // Popunder conhecido barra baixar/abrir (copiar continua).
+    pendingContextMenu?.takeIf {
+        visible && it.tabId == activeTab.id && fullscreen == null
+    }?.let { menu ->
+        val target = menu.target
+        val targetHost = hostFromUrl(target.url) ?: target.url
+        AlertDialog(
+            onDismissRequest = { pendingContextMenu = null },
+            title = {
+                Text(
+                    stringResource(
+                        when (target.kind) {
+                            BrowserContextTargetKind.LINK ->
+                                R.string.browser_context_link_title
+                            BrowserContextTargetKind.IMAGE ->
+                                R.string.browser_context_image_title
+                            BrowserContextTargetKind.IMAGE_LINK ->
+                                R.string.browser_context_image_link_title
+                        },
+                        targetHost
+                    )
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        text = formatAddressForDisplay(target.url),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(
+                        onClick = {
+                            pendingContextMenu = null
+                            if (browserContextActionBlocked(target.url)) {
+                                countBlocked()
+                                showMessage(contextBlockedMsg)
+                            } else if (!enqueueDownload(
+                                    PendingBrowserDownload(
+                                        url = target.url,
+                                        fileName = deriveDownloadFileName(
+                                            target.url, null
+                                        ),
+                                        userAgent = holders[menu.tabId]
+                                            ?.webView?.settings
+                                            ?.userAgentString,
+                                        referer = holders[menu.tabId]
+                                            ?.pageUrl
+                                            ?.takeIf {
+                                                it.isNotBlank() &&
+                                                    it != target.url
+                                            },
+                                        tabId = menu.tabId
+                                    )
+                                )
+                            ) {
+                                showMessage(pendingLimitMsg)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            stringResource(
+                                if (target.kind ==
+                                    BrowserContextTargetKind.LINK
+                                ) {
+                                    R.string.browser_context_download
+                                } else {
+                                    R.string.browser_context_download_image
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingContextMenu = null
+                            if (browserContextActionBlocked(target.url)) {
+                                countBlocked()
+                                showMessage(contextBlockedMsg)
+                            } else {
+                                newTab(
+                                    target.url,
+                                    refuseAtLimit = true,
+                                    seedUserGesture = true
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            stringResource(
+                                R.string.browser_context_open_new_tab
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingContextMenu = null
+                            copyToClipboard(target.url)
+                            showMessage(linkCopiedMsg)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            stringResource(
+                                if (target.kind ==
+                                    BrowserContextTargetKind.LINK
+                                ) {
+                                    R.string.browser_context_copy_link
+                                } else {
+                                    R.string.browser_context_copy_image_link
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingContextMenu = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
     }
 }
 

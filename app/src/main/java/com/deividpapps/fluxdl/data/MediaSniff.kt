@@ -495,9 +495,12 @@ private fun originOf(url: String): String? {
  * Headers pra baixar o POSTER sem vazar credencial: os headers nasceram
  * para a URL do vídeo, então Cookie só viaja se o poster for o MESMO host
  * (mesma porta efetiva, sem downgrade — mesma política do motor); para
- * outro host vão só User-Agent e Referer reduzido à origem da página
- * (suprimido em downgrade https -> http). Null = não baixar: poster em
- * host local/privado quando a página é pública (SSRF via <video poster>).
+ * outro host vão só User-Agent e Referer reduzido à origem da página.
+ * Null = não baixar: poster em host local/privado quando a página é
+ * pública (SSRF via <video poster>) ou cleartext fora do contexto
+ * confirmado ([cleartextFetchAllowed]: página HTTPS não busca poster
+ * HTTP — mixed-content igual ao do WebView; página HTTP que o usuário
+ * abriu busca poster HTTP normalmente).
  */
 fun posterRequestHeaders(
     posterUrl: String,
@@ -506,6 +509,7 @@ fun posterRequestHeaders(
     videoHeaders: Map<String, String>
 ): Map<String, String>? {
     if (!isHttpUrl(posterUrl)) return null
+    if (!cleartextFetchAllowed(posterUrl, pageUrl)) return null
     val posterLocal = isLocalOrPrivateHost(hostFromUrl(posterUrl))
     val pageLocal = isLocalOrPrivateHost(hostFromUrl(pageUrl))
     if (posterLocal && !pageLocal) return null

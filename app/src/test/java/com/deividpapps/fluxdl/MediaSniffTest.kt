@@ -151,15 +151,25 @@ class MediaSniffTest {
             videoHeaders = headers
         )!!
         assertEquals("session=secret", same["Cookie"])
-        // Downgrade https -> http: sem cookie e sem referer.
-        val down = posterRequestHeaders(
-            posterUrl = "http://cdn.example.com/p.jpg",
-            videoUrl = "https://cdn.example.com/v.mp4",
-            pageUrl = "https://example.com/watch",
+        // Downgrade https -> http: nem baixa (mixed-content coerente
+        // com o WebView; antes buscava sem cookie/referer).
+        assertNull(
+            posterRequestHeaders(
+                posterUrl = "http://cdn.example.com/p.jpg",
+                videoUrl = "https://cdn.example.com/v.mp4",
+                pageUrl = "https://example.com/watch",
+                videoHeaders = headers
+            )
+        )
+        // Página HTTP aberta pelo usuário: poster HTTP no mesmo
+        // contexto sem criptografia baixa (sem cookie cross-host).
+        val httpPage = posterRequestHeaders(
+            posterUrl = "http://img.other.com/p.jpg",
+            videoUrl = "http://cdn.example.com/v.mp4",
+            pageUrl = "http://example.com/watch",
             videoHeaders = headers
         )!!
-        assertNull(down["Cookie"])
-        assertNull(down["Referer"])
+        assertNull(httpPage["Cookie"])
         // Poster local com página pública: nem baixa.
         assertNull(
             posterRequestHeaders(

@@ -9,8 +9,21 @@
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Cleartext (HTTP) liberado na PLATAFORMA, travado na POLÍTICA do
+         app: networkSecurityConfig não é dinâmico por host confirmado,
+         e sem isto poster/prévia (HttpURLConnection do app; o
+         MediaPlayer só fala com o proxy loopback da prévia) e
+         lista de filtros HTTP confirmada morriam no targetSdk 36
+         enquanto a página HTTP e o motor Rust funcionavam. Todo
+         caminho de busca HTTP fora do WebView passa por
+         cleartextFetchAllowed (só página HTTP já aberta pelo usuário
+         ou destino HTTP confirmado explicitamente; downgrade
+         HTTPS->HTTP sempre barrado, inclusive em cada salto de
+         redirect do proxy da prévia) e o WebView mantém
+         MIXED_CONTENT_NEVER_ALLOW. -->
     <application
         android:name=".FluxApplication"
+        android:usesCleartextTraffic="true"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

@@ -10,6 +10,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,8 +20,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -41,7 +46,9 @@ data class AdBlockFiltersState(
      * Geral desligado publica zero.
      */
     val publishedListCount: Int = 0,
-    val publishedRuleCount: Int = 0
+    val publishedRuleCount: Int = 0,
+    /** Regras ativas fora do snapshot pelo teto agregado (>0 = parcial). */
+    val publishedTruncatedRuleCount: Int = 0
 ) {
     val totalSizeBytes: Long get() = lists.sumOf { it.sizeBytes }
 }
@@ -66,6 +73,9 @@ object AdBlockFilterStore {
 
     /** Deadline total do download de uma lista (redirects inclusos). */
     private const val DOWNLOAD_DEADLINE_MS = 60_000L
+
+    /** Parse simultâneo na carga inicial (pico de memória). */
+    private const val MAX_PARALLEL_PARSES: Int = 3
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -125,6 +135,24 @@ object AdBlockFilterStore {
     private val parsedById = mutableMapOf<String, ParsedFilterList>()
     private val parsedLock = Any()
 
+    /** Carga inicial/recarga em curso (instalar espera ela terminar). */
+    @Volatile
+    private var loadJob: Job? = null
+
+    /**
+     * Espera a carga das listas salvas terminar: instalar/atualizar
+     * durante a carga lia parsedById vazio e o teto agregado de regras
+     * passava batido (só o truncamento do snapshot segurava depois).
+     * Loop porque uma recarga pode começar enquanto esperávamos a
+     * anterior. Carga que falhou põe loading=false e libera.
+     */
+    private suspend fun awaitListsLoaded() {
+        while (_state.value.loading) {
+            val job = loadJob ?: break
+            job.join()
+        }
+    }
+
     /**
      * Prepara o barato na main (metadados/toggles) e carrega o texto das
      * listas em IO. Idempotente: chamadas seguintes não recarregam.
@@ -150,92 +178,108 @@ object AdBlockFilterStore {
             publishedListCount = initial.activeListCount,
             publishedRuleCount = initial.activeBlockRuleCount
         )
-        scope.launch { loadCachedLists() }
+        loadJob = scope.launch { loadCachedLists() }
     }
 
     /** Recarrega do disco (retry da tela após erro de leitura). */
     fun reload() {
         if (appContext == null) return
         _state.update { it.copy(loading = true, loadError = null) }
-        scope.launch { loadCachedLists() }
+        loadJob = scope.launch { loadCachedLists() }
     }
 
+    /**
+     * Carrega as listas salvas o mais cedo possível (init na
+     * Application) e em PARALELO (parse de cada uma em Default): a
+     * janela inicial em que só a embutida bloqueia é a do parse da
+     * maior lista, não a soma de todas. Não trava a abertura do app;
+     * enquanto carrega, a tela de filtros declara isso e a embutida
+     * já vale. Teto agregado também aqui: lista salva além do teto
+     * (instalada antes dele existir) não é parseada/carregada e o
+     * card dela explica — arquivo fica, remover outra e recarregar
+     * recupera.
+     */
     private suspend fun loadCachedLists() {
         val ctx = appContext ?: return
         mutex.withLock {
             try {
+                // Pré-seleção pelo metadado: quem já estoura o teto
+                // agregado nem é parseado (memória). Contagem real é
+                // reconferida depois do parse, na ordem das listas.
+                var metaBudget = AD_FILTER_MAX_TOTAL_RULES
+                val fitsByMeta = _state.value.lists.associate { info ->
+                    // Arquivo ausente/oversize não consome orçamento:
+                    // ele nem vai ser parseado.
+                    val file = listFile(ctx, info.id)
+                    val loadable = file.isFile &&
+                        file.length() <= AD_FILTER_MAX_BYTES
+                    val fits = !loadable ||
+                        info.supportedRuleCount <= metaBudget
+                    if (fits && loadable) {
+                        metaBudget -= info.supportedRuleCount
+                    }
+                    info.id to fits
+                }
                 // Parse novo montado à parte e trocado de uma vez no fim:
                 // falha no meio não deixa o snapshot seguinte sem listas.
-                val loadedParsed = mutableMapOf<String, ParsedFilterList>()
-                val lists = _state.value.lists.map { info ->
-                    val file = listFile(ctx, info.id)
-                    when {
-                        // Arquivo ausente não mente tamanho nem regras:
-                        // zera os dois até baixar de novo.
-                        !file.isFile -> info.copy(
-                            sizeBytes = 0L,
-                            blockRuleCount = 0,
-                            exceptionRuleCount = 0,
-                            ignoredRuleCount = 0,
-                            cosmeticRuleCount = 0,
-                            lastError = "Arquivo da lista não encontrado " +
-                                "no armazenamento local. Atualize para baixar de novo."
-                        )
-                        file.length() > AD_FILTER_MAX_BYTES -> info.copy(
-                            sizeBytes = file.length(),
-                            blockRuleCount = 0,
-                            exceptionRuleCount = 0,
-                            ignoredRuleCount = 0,
-                            cosmeticRuleCount = 0,
-                            lastError = "Arquivo da lista acima do limite " +
-                                "de tamanho e foi ignorado."
-                        )
-                        else -> {
-                            val parsed = withContext(Dispatchers.Default) {
-                                parseFilterList(
-                                    file.readText(Charsets.UTF_8)
-                                )
-                            }
-                            if (parsed.supportedRuleCount == 0) {
-                                info.copy(
-                                    sizeBytes = file.length(),
-                                    blockRuleCount = 0,
-                                    exceptionRuleCount = 0,
-                                    ignoredRuleCount = parsed.ignoredRuleCount,
-                                    cosmeticRuleCount =
-                                        parsed.cosmeticRuleCount,
-                                    lastError = "A lista salva não tem " +
-                                        "regras suportadas e foi ignorada."
-                                )
-                            } else {
-                                loadedParsed[info.id] = parsed
-                                info.copy(
-                                    sizeBytes = file.length(),
-                                    blockRuleCount = parsed.blockRuleCount,
-                                    exceptionRuleCount =
-                                        parsed.exceptionRuleCount,
-                                    ignoredRuleCount = parsed.ignoredRuleCount,
-                                    cosmeticRuleCount =
-                                        parsed.cosmeticRuleCount,
-                                    lastError = null
+                // Paralelismo limitado (3): 20 listas parseando juntas
+                // estouravam o pico de memória em aparelho fraco — texto
+                // + conjuntos de cada uma vivos ao mesmo tempo.
+                val parsePermits = Semaphore(MAX_PARALLEL_PARSES)
+                val loaded = coroutineScope {
+                    _state.value.lists.map { info ->
+                        async(Dispatchers.Default) {
+                            parsePermits.withPermit {
+                                loadOneCachedList(
+                                    ctx, info,
+                                    fitsByMeta[info.id] == true
                                 )
                             }
                         }
+                    }.awaitAll()
+                }
+                val loadedParsed = mutableMapOf<String, ParsedFilterList>()
+                var parsedBudget = AD_FILTER_MAX_TOTAL_RULES
+                val lists = loaded.map { (info, parsed) ->
+                    when {
+                        parsed == null -> info
+                        parsed.supportedRuleCount > parsedBudget -> info.copy(
+                            blockRuleCount = 0,
+                            exceptionRuleCount = 0,
+                            lastError = totalRulesCapMessage()
+                        )
+                        else -> {
+                            parsedBudget -= parsed.supportedRuleCount
+                            loadedParsed[info.id] = parsed
+                            info
+                        }
                     }
                 }
+                val loadedIds = lists.map { it.id }.toSet()
                 synchronized(parsedLock) {
+                    // Lista instalada DURANTE a carga (recarga em
+                    // paralelo) não some: parse dela é preservado.
+                    val preserved = parsedById.filterKeys {
+                        it !in loadedIds
+                    }
                     parsedById.clear()
                     parsedById.putAll(loadedParsed)
+                    parsedById.putAll(preserved)
                 }
                 _state.update { st ->
                     // Toggle mexido durante a carga vence o metadado
-                    // capturado no início; lista removida não ressuscita.
+                    // capturado no início; lista removida não ressuscita;
+                    // lista instalada durante a carga fica.
                     val enabledById = st.lists.associate { it.id to it.enabled }
+                    val kept = lists
+                        .filter { it.id in enabledById }
+                        .map { it.copy(enabled = enabledById.getValue(it.id)) }
+                    val installedDuringLoad = st.lists
+                        .filter { it.id !in loadedIds }
                     st.copy(
                         loading = false,
-                        lists = lists
-                            .filter { it.id in enabledById }
-                            .map { it.copy(enabled = enabledById.getValue(it.id)) },
+                        lists = (kept + installedDuringLoad)
+                            .sortedBy { it.name.lowercase() },
                         loadError = null
                     )
                 }
@@ -251,6 +295,71 @@ object AdBlockFilterStore {
                             "Toque em tentar de novo; se continuar, " +
                             "reinstale as listas."
                     )
+                }
+            }
+        }
+    }
+
+    private fun totalRulesCapMessage(): String =
+        "Lista acima do limite total de regras " +
+            "($AD_FILTER_MAX_TOTAL_RULES somando todas as listas) e " +
+            "não foi carregada. Remova outra lista e atualize esta."
+
+    /** Uma lista salva -> metadado conferido + parse (null = ignorada). */
+    private fun loadOneCachedList(
+        ctx: Context,
+        info: FilterListInfo,
+        fitsTotalCap: Boolean
+    ): Pair<FilterListInfo, ParsedFilterList?> {
+        val file = listFile(ctx, info.id)
+        return when {
+            // Arquivo ausente não mente tamanho nem regras:
+            // zera os dois até baixar de novo.
+            !file.isFile -> info.copy(
+                sizeBytes = 0L,
+                blockRuleCount = 0,
+                exceptionRuleCount = 0,
+                ignoredRuleCount = 0,
+                cosmeticRuleCount = 0,
+                lastError = "Arquivo da lista não encontrado " +
+                    "no armazenamento local. Atualize para baixar de novo."
+            ) to null
+            file.length() > AD_FILTER_MAX_BYTES -> info.copy(
+                sizeBytes = file.length(),
+                blockRuleCount = 0,
+                exceptionRuleCount = 0,
+                ignoredRuleCount = 0,
+                cosmeticRuleCount = 0,
+                lastError = "Arquivo da lista acima do limite " +
+                    "de tamanho e foi ignorado."
+            ) to null
+            !fitsTotalCap -> info.copy(
+                sizeBytes = file.length(),
+                blockRuleCount = 0,
+                exceptionRuleCount = 0,
+                lastError = totalRulesCapMessage()
+            ) to null
+            else -> {
+                val parsed = parseFilterList(file.readText(Charsets.UTF_8))
+                if (parsed.supportedRuleCount == 0) {
+                    info.copy(
+                        sizeBytes = file.length(),
+                        blockRuleCount = 0,
+                        exceptionRuleCount = 0,
+                        ignoredRuleCount = parsed.ignoredRuleCount,
+                        cosmeticRuleCount = parsed.cosmeticRuleCount,
+                        lastError = "A lista salva não tem " +
+                            "regras suportadas e foi ignorada."
+                    ) to null
+                } else {
+                    info.copy(
+                        sizeBytes = file.length(),
+                        blockRuleCount = parsed.blockRuleCount,
+                        exceptionRuleCount = parsed.exceptionRuleCount,
+                        ignoredRuleCount = parsed.ignoredRuleCount,
+                        cosmeticRuleCount = parsed.cosmeticRuleCount,
+                        lastError = null
+                    ) to parsed
                 }
             }
         }
@@ -496,6 +605,20 @@ object AdBlockFilterStore {
         // Busy já marcado por quem enfileirou (install/update/updateAll)
         // e desmarcado no finally da operação no escopo do store.
         try {
+            // Cleartext pela política única: lista HTTP só baixa com a
+            // confirmação explícita já dada na tela (allowHttp); sem
+            // ela, nem tenta — o manifesto libera a plataforma, quem
+            // trava é esta decisão.
+            if (!cleartextFetchAllowed(
+                    url, userConfirmedHttp = allowHttp
+                )
+            ) {
+                val error = IllegalStateException(
+                    "Link HTTP precisa de confirmação."
+                )
+                markError(id, error.message)
+                return Result.failure(error)
+            }
             val bytes = withContext(Dispatchers.IO) {
                 downloadFilterBytes(url, allowHttp)
             }.getOrElse { error ->
@@ -521,6 +644,10 @@ object AdBlockFilterStore {
                 markError(id, error.message)
                 return Result.failure(error)
             }
+            // Teto/sanidade só com a carga inicial terminada: antes
+            // dela parsedById está vazio e a contagem lia zero.
+            awaitListsLoaded()
+            currentCoroutineContext().ensureActive()
             // Piso de sanidade antes de tocar no cache: queda drástica
             // de regras ou conteúdo que não é lista mantém o arquivo bom.
             // A base da queda é o parse realmente em memória (cache
@@ -532,6 +659,28 @@ object AdBlockFilterStore {
                 existingSupportedRules = existingSupported,
                 newSupportedRules = parsed.supportedRuleCount,
                 meaningfulLines = meaningfulFilterLineCount(text)
+            )?.let { message ->
+                val error = IllegalStateException(message)
+                markError(id, error.message)
+                return Result.failure(error)
+            }
+            // Teto agregado de regras parseadas: recusar com números,
+            // mantendo o cache bom, em vez de instalar truncando
+            // escondido ou estourar memória com 20 listas grandes.
+            // Conta ativadas E desativadas (parse ocupa memória dos
+            // dois jeitos); por lista, maior entre parse e metadado.
+            val otherListsRules = filterCapOtherRules(
+                otherListIds = _state.value.lists
+                    .map { it.id }.filter { it != id },
+                parsedRuleCounts = synchronized(parsedLock) {
+                    parsedById.mapValues { it.value.supportedRuleCount }
+                },
+                metadataRuleCounts = _state.value.lists.associate {
+                    it.id to it.supportedRuleCount
+                }
+            )
+            filterTotalRulesError(
+                otherListsRules, parsed.supportedRuleCount
             )?.let { message ->
                 val error = IllegalStateException(message)
                 markError(id, error.message)
@@ -655,7 +804,8 @@ object AdBlockFilterStore {
             _state.update {
                 it.copy(
                     publishedListCount = snapshot.activeListCount,
-                    publishedRuleCount = snapshot.activeBlockRuleCount
+                    publishedRuleCount = snapshot.activeBlockRuleCount,
+                    publishedTruncatedRuleCount = snapshot.truncatedRuleCount
                 )
             }
         }

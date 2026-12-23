@@ -59,6 +59,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeError
+import com.deividpapps.fluxdl.data.AD_FILTER_MAX_TOTAL_RULES
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.BUILTIN_FILTER_DOMAINS
 import com.deividpapps.fluxdl.data.FilterListInfo
@@ -110,6 +111,10 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
     var pendingHttpUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingRemove by remember { mutableStateOf<FilterListInfo?>(null) }
 
+    val toggleMainDescription =
+        stringResource(R.string.adblocker_toggle_main)
+    val toggleBuiltinDescription =
+        stringResource(R.string.adblocker_toggle_builtin)
     val installedOkFmt = stringResource(R.string.adblocker_installed_ok)
     val updatedOkFmt = stringResource(R.string.adblocker_updated_ok)
     val removedOk = stringResource(R.string.adblocker_removed_ok)
@@ -184,7 +189,7 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
                     checked = state.enabled,
                     onCheckedChange = { AdBlockFilterStore.setEnabled(it) },
                     modifier = Modifier.semantics {
-                        contentDescription = "Bloqueador de anúncios"
+                        contentDescription = toggleMainDescription
                     }
                 )
             }
@@ -236,6 +241,30 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            // Janela inicial declarada: embutida já vale, listas
+            // instaladas entram ao fim do parse (sem travar a abertura).
+            if (state.loading && state.enabled) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    stringResource(R.string.adblocker_loading_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            // Teto agregado estourado: bloqueio parcial declarado com
+            // o número de regras que ficaram fora.
+            if (state.enabled && state.publishedTruncatedRuleCount > 0) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    stringResource(
+                        R.string.adblocker_truncated_note,
+                        state.publishedTruncatedRuleCount,
+                        AD_FILTER_MAX_TOTAL_RULES
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
         }
 
         state.loadError?.let { error ->
@@ -290,8 +319,7 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
                         AdBlockFilterStore.setBuiltinEnabled(it)
                     },
                     modifier = Modifier.semantics {
-                        contentDescription =
-                            "Proteção embutida do FluxDL"
+                        contentDescription = toggleBuiltinDescription
                     }
                 )
             }
@@ -540,6 +568,16 @@ fun AdBlockerSettings(onFeedback: (String) -> Unit) {
         SectionCard(title = stringResource(R.string.adblocker_support_title)) {
             Text(
                 stringResource(R.string.adblocker_support_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Limites reais declarados: WebSocket/cache/cosmética não são
+        // prometidos como bloqueados.
+        SectionCard(title = stringResource(R.string.adblocker_limits_title)) {
+            Text(
+                stringResource(R.string.adblocker_limits_desc),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
