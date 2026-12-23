@@ -186,19 +186,21 @@ internal object DashMuxer {
         fun advance(): Boolean {
             if (done) return false
             while (true) {
-                val sampleSize = extractor.sampleSize
-                if (sampleSize < 0) {
-                    done = true
-                    return false
-                }
-                if (sampleSize > buffer.capacity()) {
-                    if (sampleSize > MAX_SAMPLE_BYTES) {
+                // getSampleSize() exige API 28 (minSdk 24): le e, se
+                // encheu o buffer, dobra e rele a mesma amostra
+                // (extractor nao avanca ate advance()).
+                var read: Int
+                while (true) {
+                    buffer.clear()
+                    read = extractor.readSampleData(buffer, 0)
+                    if (read < buffer.capacity()) break
+                    if (buffer.capacity() >= MAX_SAMPLE_BYTES) {
                         throw UnsupportedTrackException()
                     }
-                    buffer = ByteBuffer.allocate(sampleSize.toInt())
+                    buffer = ByteBuffer.allocate(
+                        minOf(buffer.capacity() * 2, MAX_SAMPLE_BYTES)
+                    )
                 }
-                buffer.clear()
-                val read = extractor.readSampleData(buffer, 0)
                 if (read < 0) {
                     done = true
                     return false
@@ -359,6 +361,6 @@ internal object DashMuxer {
     // × 2 leitores era risco de OOM (Error fora do fallback).
     // Amostra maior cai p/ dois arquivos, e OutOfMemoryError no
     // mux também é capturado por quem chama.
-    private const val MAX_SAMPLE_BYTES = 16L * 1024 * 1024
+    private const val MAX_SAMPLE_BYTES = 16 * 1024 * 1024
     private const val MAX_VERIFY_SAMPLES = 5_000_000L
 }
