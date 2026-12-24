@@ -233,8 +233,9 @@ jobs:
           ./gradlew :app:recordRoborazziDebug --stacktrace 2>&1 | tee roborazzi.log
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          find . -path ./node_modules -prune -o -name "*.png" -path "*snapshot*" -print
-          git add -A app/src/test/snapshots src/test/snapshots 2>/dev/null || git add -A app/src/test src/test 2>/dev/null || true
+          find app/src src -name "*.png" -path "*snapshot*" -print 2>/dev/null || true
+          [ -d app/src/test/snapshots ] && git add -A app/src/test/snapshots
+          [ -d src/test/snapshots ] && git add -A src/test/snapshots
           git status --short
           if git diff --cached --quiet; then
             echo "Goldens sem mudanca."
