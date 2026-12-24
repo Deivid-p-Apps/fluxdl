@@ -125,7 +125,7 @@ class AutomationReceiver : BroadcastReceiver() {
             action != Intent.ACTION_POWER_DISCONNECTED &&
             action != Intent.ACTION_BATTERY_LOW &&
             action != Intent.ACTION_BATTERY_OKAY &&
-            action != Intent.ACTION_TIME_SET &&
+            action != Intent.ACTION_TIME_CHANGED &&
             action != Intent.ACTION_TIMEZONE_CHANGED
         ) {
             return

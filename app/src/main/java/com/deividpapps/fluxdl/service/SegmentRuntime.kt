@@ -26,6 +26,7 @@ import com.deividpapps.fluxdl.data.dashAssemblyNeededFreeBytes
 import com.deividpapps.fluxdl.data.dashDeliveryFor
 import com.deividpapps.fluxdl.data.dashDiskCheck
 import com.deividpapps.fluxdl.data.dashQualityLabel
+import com.deividpapps.fluxdl.data.isDashDownloadId
 import com.deividpapps.fluxdl.data.segmentNotificationKind
 import com.deividpapps.fluxdl.data.segmentRedirectDowngrade
 import com.deividpapps.fluxdl.data.formatBytes

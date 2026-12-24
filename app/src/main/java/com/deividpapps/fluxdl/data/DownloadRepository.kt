@@ -146,13 +146,14 @@ class EngineRepository(
         scheduledAtMs: Long,
         proxy: String?,
         safTreeUri: String,
-        startPaused: Boolean = false
+        startPaused: Boolean
     ): String {
         val safeName = sanitizeFileName(fileName)
         val created = targets.create(safeName, safTreeUri)
         val spec = spec(
             url, safeName, connections, priority, perItemSpeedBps,
-            expectedSha256, headers, scheduledAtMs, proxy, created.uri, created.path
+            expectedSha256, headers, scheduledAtMs, proxy, created.uri, created.path,
+            startPaused = startPaused
         )
         var failed = false
         return try {

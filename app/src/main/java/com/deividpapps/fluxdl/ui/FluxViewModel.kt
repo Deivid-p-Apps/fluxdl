@@ -537,7 +537,8 @@ class FluxViewModel(
                         history, histories, version,
                         derived,
                         st.filter, st.category, st.query, st.sort, pinnedIds,
-                        st.pinnedOnly
+                        st.pinnedOnly,
+                        automationBlocks = st.automationBlocks
                     )
                 }
                 .flowOn(Dispatchers.Default)

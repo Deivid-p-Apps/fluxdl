@@ -234,7 +234,10 @@ fun UpdateLinkDialog(
                                     if (active) {
                                         stringResource(
                                             R.string
-                                                .update_link_active_restart
+                                                .update_link_active_restart,
+                                            formatBytes(
+                                                item.downloadedBytes
+                                            )
                                         )
                                     } else {
                                         stringResource(

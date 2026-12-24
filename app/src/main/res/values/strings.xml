@@ -837,6 +837,7 @@
     <string name="update_link_risk_size_unknown">O servidor não confirmou o tamanho do arquivo novo, então não dá para provar que é o mesmo.</string>
     <string name="update_link_risk_no_ranges">O servidor do link novo não aceita retomar do meio, então o progresso atual não pode ser aproveitado.</string>
     <string name="update_link_restart_desc">Recomeçar do zero apaga o progresso deste download (%1$s) e baixa o arquivo inteiro pelo link novo. O arquivo parcial é substituído.</string>
+    <string name="update_link_active_restart">Este download está ativo agora. Recomeçar do zero para a transferência, apaga o progresso (%1$s) e baixa o arquivo inteiro pelo link novo. O arquivo parcial é substituído.</string>
     <string name="update_link_restart">Recomeçar do zero</string>
     <string name="update_link_back">Voltar</string>
     <string name="update_link_probe_failed">Não foi possível conferir o link novo: %1$s Nada foi alterado neste download.</string>
