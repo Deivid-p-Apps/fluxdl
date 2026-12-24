@@ -123,11 +123,9 @@ android {
                     "--add-opens=java.base/sun.security.action=ALL-UNNAMED",
                     "--add-opens=java.base/sun.util.calendar=ALL-UNNAMED"
                 )
-                // Screenshot tests rodam nas tarefas dedicadas do
-                // Roborazzi (record/verify), não no testDebugUnitTest
-                // comum: sem golden gravado eles não podem reprovar a
-                // suíte pura, e com golden quem reprova é o verify.
-                if (it.name == "testDebugUnitTest") it.exclude("**/*ScreenshotTest.class")
+                // Screenshot tests NÃO são excluídos: as tarefas do
+                // Roborazzi delegam ao testDebugUnitTest, excluir aqui
+                // desligava record/verify em silêncio (verde falso).
             }
         }
     }
