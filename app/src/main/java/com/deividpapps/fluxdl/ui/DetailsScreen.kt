@@ -127,7 +127,7 @@ internal data class DetailDialogState(
 )
 
 @Composable
-fun DetailsScreen(
+internal fun DetailsScreen(
     state: FluxUiState,
     vm: FluxViewModel,
     itemKey: String,

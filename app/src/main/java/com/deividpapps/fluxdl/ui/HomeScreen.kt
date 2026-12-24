@@ -145,7 +145,7 @@ internal class HomeDialogState {
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun HomeScreen(
+internal fun HomeScreen(
     state: FluxUiState,
     vm: FluxViewModel,
     onOpenDetails: (String) -> Unit,
