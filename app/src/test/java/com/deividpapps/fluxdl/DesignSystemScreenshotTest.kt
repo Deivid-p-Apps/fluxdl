@@ -14,6 +14,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -73,10 +74,13 @@ class DesignSystemScreenshotTest {
             LocalDensity provides Density(density.density, fontScale)
         ) {
             FluxTheme(AppSettings(themeMode = themeMode)) {
+                // Surface fornece LocalContentColor do tema: sem ele o
+                // título sem cor caía no preto padrão sobre fundo
+                // escuro (golden dark ilegível, crítico rodada 3).
+                Surface(color = MaterialTheme.colorScheme.background) {
                 Box(
                     Modifier
                         .width(widthDp.dp)
-                        .background(MaterialTheme.colorScheme.background)
                         .padding(16.dp)
                 ) {
                     Column {
@@ -121,6 +125,7 @@ class DesignSystemScreenshotTest {
                             NoticeKind.INFO
                         )
                     }
+                }
                 }
             }
         }
