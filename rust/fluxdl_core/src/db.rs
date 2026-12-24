@@ -669,7 +669,7 @@ impl Db {
         code: &str,
         clear_message: bool,
     ) -> Result<(), CoreError> {
-        let c = self.conn()?;
+        let c = self.conn();
         if clear_message {
             c.execute(
                 "UPDATE downloads SET error=?1, error_code=?2, message=NULL WHERE id=?3",
