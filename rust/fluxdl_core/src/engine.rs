@@ -2446,9 +2446,9 @@ error_code: None,
             let result = tokio::select! {
                 _ = ctl.wait_cancelled() => return Ok(()),
                 _ = ctl.wait_fatal_stop() => {
-                    return Err(
-                        "parada fatal de outro worker durante o probe".to_string(),
-                    )
+                    return Err(CoreError::io(
+                        "parada fatal de outro worker durante o probe",
+                    ))
                 }
                 probe = probe_remote_internal_with_jar(&probe_client, &row.url, &headers, &mut jar) => probe,
             };
@@ -2478,8 +2478,8 @@ error_code: None,
                         return Ok(());
                     }
                 }
-                Err(AttemptError::Fatal(message)) => return Err(message),
-                Err(AttemptError::Sentinel(message)) => return Err(message),
+                Err(AttemptError::Fatal(message)) => return Err(CoreError::http(message)),
+                Err(AttemptError::Sentinel(message)) => return Err(CoreError::http(message)),
                 Err(AttemptError::Retryable {
                     message,
                     retry_after,
@@ -3503,8 +3503,8 @@ error_code: None,
                         return Ok(());
                     }
                 }
-                Err(AttemptError::Sentinel(message)) => return Err(message),
-                Err(AttemptError::Fatal(message)) => return Err(message),
+                Err(AttemptError::Sentinel(message)) => return Err(CoreError::http(message)),
+                Err(AttemptError::Fatal(message)) => return Err(CoreError::http(message)),
                 Err(AttemptError::Retryable {
                     message,
                     retry_after,
@@ -3868,8 +3868,8 @@ error_code: None,
             } {
                 Ok(r) => r,
                 Err(e) => match classify_send_error(e) {
-                    AttemptError::Fatal(message) => return Err(message),
-                    AttemptError::Sentinel(message) => return Err(message),
+                    AttemptError::Fatal(message) => return Err(CoreError::http(message)),
+                    AttemptError::Sentinel(message) => return Err(CoreError::http(message)),
                     AttemptError::Retryable {
                         message,
                         retry_after,
