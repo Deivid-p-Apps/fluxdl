@@ -220,7 +220,7 @@ jobs:
       # emulador): verify contra os goldens versionados; gravar é o
       # job record-screenshots abaixo (write só nele, fora da main).
       - name: Screenshot tests (verify)
-        if: ${{ !inputs.record_screenshots }}
+        if: ${{ !(inputs.record_screenshots && github.ref_name != 'main') }}
         run: |
           set -o pipefail
           ./gradlew :app:verifyRoborazziDebug --stacktrace 2>&1 | tee roborazzi.log
@@ -471,7 +471,7 @@ jobs:
   # via dispatch manual e proibido na main. O job build (com os
   # secrets de assinatura) roda contents:read.
   record-screenshots:
-    if: ${{ inputs.record_screenshots && github.ref_name != 'main' }}
+    if: ${{ inputs.record_screenshots }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

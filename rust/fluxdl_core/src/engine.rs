@@ -195,12 +195,16 @@ impl AttemptError {
         }
     }
 
-    fn code(&self) -> &'static str {
+    fn kind(&self) -> crate::model::ErrorKind {
         match self {
-            AttemptError::Fatal(e) => e.code(),
-            AttemptError::Retryable { kind, .. } => kind.code(),
-            AttemptError::Sentinel(_) => "http",
+            AttemptError::Fatal(e) => e.kind,
+            AttemptError::Retryable { kind, .. } => *kind,
+            AttemptError::Sentinel(_) => crate::model::ErrorKind::Http,
         }
+    }
+
+    fn code(&self) -> &'static str {
+        self.kind().code()
     }
 
     fn message(&self) -> &str {
@@ -1610,17 +1614,28 @@ error_code: None,
         if self.deleting.lock_recover().contains(id) {
             return Err(CoreError::conflict("download sendo excluído"));
         }
+        // Relê DENTRO do lock (crítico rodada 2): double-retry — o
+        // segundo leu COMPLETED antes de esperar, mas o primeiro já
+        // reenfileirou e o worker pode estar vivo; zerar o ctl aqui
+        // atropelaria a execução nova. Só zera se ainda COMPLETED.
+        let row = match self.db.get(id)? {
+            Some(r) if r.status == st::COMPLETED => r,
+            Some(_) => {
+                drop(_lifecycle);
+                return self.resume_download(id, fd);
+            }
+            None => return Err(CoreError::not_found("download não encontrado")),
+        };
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
             self.pending_targets
                 .lock_recover()
                 .insert(id.to_string(), Arc::new(target));
         }
-        // Estado em memória zerado ANTES de gravar QUEUED (auditoria
-        // + crítico): depois do reset um tick concorrente podia
-        // claimar e o zero atropelava a execução nova. Em COMPLETED
-        // nenhum worker roda, então zerar aqui é seguro. Sem isto o
-        // snapshot exibia o total antigo e a grade antiga mesclava.
+        // Estado em memória zerado ANTES de gravar QUEUED: depois do
+        // reset um tick concorrente podia claimar e o zero
+        // atropelava a execução nova. Em COMPLETED nenhum worker
+        // roda, então zerar aqui é seguro.
         let ctl = self.ctl_for(id, 0);
         ctl.clear_cancel();
         ctl.downloaded.store(0, Ordering::Relaxed);
@@ -2129,7 +2144,7 @@ error_code: None,
             let mut jar: CookieJar = CookieJar::new();
             probe_remote_with_jar(&client, &url, &headers, &mut jar)
                 .await
-                .map_err(|e| CoreError::http(e.message().to_string()))
+                .map_err(|e| CoreError::new(e.kind(), e.message().to_string()))
         })
     }
 
@@ -5724,7 +5739,7 @@ pub async fn probe_remote(
     let mut jar: CookieJar = CookieJar::new();
     probe_remote_with_jar(client, url, headers, &mut jar)
         .await
-        .map_err(|e| CoreError::http(e.message().to_string()))
+        .map_err(|e| CoreError::new(e.kind(), e.message().to_string()))
 }
 
 fn sha256_of_target(
@@ -6277,6 +6292,24 @@ mod cookie_tests {
             classify_send_error(CoreError::invalid("muitos redirecionamentos")),
             AttemptError::Fatal(_)
         ));
+        // Kind preservado ponta a ponta (crítico): rede io não vira
+        // http, escrita fatal mantém io no código persistido.
+        assert_eq!(
+            classify_send_error(CoreError::io("rede: queda")).code(),
+            "io"
+        );
+        assert_eq!(
+            AttemptError::Fatal(CoreError::io("disco cheio")).code(),
+            "io"
+        );
+        assert_eq!(
+            AttemptError::retryable_kind(
+                "HTTP 500".to_string(),
+                crate::model::ErrorKind::Http
+            )
+            .code(),
+            "http"
+        );
     }
 
     #[tokio::test]

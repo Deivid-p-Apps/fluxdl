@@ -973,8 +973,8 @@ fun FluxAppRoute(
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                             shape = MaterialTheme.shapes.large,
                             icon = {
-                                // Rótulo sempre: colapsado, o texto some
-                                // e o TalkBack precisa do nome no ícone.
+                                // Rótulo só colapsado: expandido o texto
+                                // já nomeia (senão TalkBack anuncia 2x).
                                 Icon(
                                     Icons.Filled.Add,
                                     contentDescription = if (fabExpanded) null else stringResource(R.string.new_download)

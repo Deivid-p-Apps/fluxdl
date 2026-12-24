@@ -54,6 +54,8 @@ import org.robolectric.annotation.GraphicsMode
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+// Janela 400x1000dp: maior que o Frame (360dp) pra golden não
+// recortar banner/progresso na borda (janela padrão 320x470 cortava).
 @Config(sdk = [35], qualifiers = "pt-rBR-w400dp-h1000dp")
 class DesignSystemScreenshotTest {
 
