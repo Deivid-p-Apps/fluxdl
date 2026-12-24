@@ -3724,7 +3724,7 @@ error_code: None,
             while !input.is_empty() {
                 if pending.is_empty() && input.len() >= WRITE_COALESCE_BYTES {
                     if let Err(e) = target.write_at(input, input_offset as u64) {
-                        stream_result = Err(AttemptError::Fatal(e));
+                        stream_result = Err(AttemptError::Fatal(e.msg));
                         write_failed = true;
                         break;
                     }
@@ -3741,7 +3741,7 @@ error_code: None,
                 input_offset += n as i64;
                 if pending.len() == WRITE_COALESCE_BYTES {
                     if let Err(e) = target.write_at(&pending, pending_offset as u64) {
-                        stream_result = Err(AttemptError::Fatal(e));
+                        stream_result = Err(AttemptError::Fatal(e.msg));
                         pending.clear();
                         write_failed = true;
                         break;
@@ -3771,7 +3771,7 @@ error_code: None,
                 }
                 Err(e) => {
                     if stream_result.is_ok() {
-                        stream_result = Err(AttemptError::Fatal(e));
+                        stream_result = Err(AttemptError::Fatal(e.msg));
                     }
                 }
             }
