@@ -1428,10 +1428,7 @@ impl CoreEngine {
             if !sha.is_empty()
                 && !(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
             {
-                return Err(
-                    "SHA-256 inválido: informe os 64 caracteres hexadecimais"
-                        .to_string(),
-                );
+                return Err(CoreError::invalid("SHA-256 inválido: informe os 64 caracteres hexadecimais"));
             }
         }
         // BTreeMap: JSON ordenado/determinístico no DB e no snapshot.
@@ -1719,14 +1716,10 @@ error_code: None,
         // por cima do arquivo pronto (menu/diálogo já escondem; isto
         // fecha a corrida de concluir com o diálogo aberto).
         if row.status == st::COMPLETED {
-            return Err(
-                "download já concluído: o link não pode ser atualizado".to_string(),
-            );
+            return Err(CoreError::conflict("download já concluído: o link não pode ser atualizado"));
         }
         if !matches!(row.status.as_str(), st::PAUSED | st::FAILED | st::CANCELLED) {
-            return Err(
-                "pause o download antes de atualizar o link".to_string(),
-            );
+            return Err(CoreError::conflict("pause o download antes de atualizar o link"));
         }
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
@@ -1796,10 +1789,7 @@ error_code: None,
             return Err(CoreError::invalid("URL longa demais"));
         }
         if url_contains_redacted_marker(new_url) {
-            return Err(
-                "URL contém valor mascarado (***): cole o link completo"
-                    .to_string(),
-            );
+            return Err(CoreError::invalid("URL contém valor mascarado (***): cole o link completo"));
         }
         if !is_http_url(new_url) {
             return Err(CoreError::invalid("URL inválida: use http:// ou https://"));
@@ -1820,16 +1810,10 @@ error_code: None,
             }
             let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
             if row.status == st::COMPLETED {
-                return Err(
-                    "download já concluído: o link não pode ser atualizado"
-                        .to_string(),
-                );
+                return Err(CoreError::conflict("download já concluído: o link não pode ser atualizado"));
             }
             if !matches!(row.status.as_str(), st::PAUSED | st::FAILED | st::CANCELLED) {
-                return Err(
-                    "pause o download antes de recomeçar pelo link novo"
-                        .to_string(),
-                );
+                return Err(CoreError::conflict("pause o download antes de recomeçar pelo link novo"));
             }
             let stopping = self
                 .tasks
@@ -1841,10 +1825,7 @@ error_code: None,
         };
         if let Some(ctl) = stopping {
             if !ctl.wait_stopped(Duration::from_secs(10)) {
-                return Err(
-                    "o download ainda está parando; tente de novo em instantes"
-                        .to_string(),
-                );
+                return Err(CoreError::conflict("o download ainda está parando; tente de novo em instantes"));
             }
         }
         // Segunda seção crítica: reverifica tudo antes do reset —
@@ -1858,23 +1839,14 @@ error_code: None,
         }
         let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
         if row.status == st::COMPLETED {
-            return Err(
-                "download já concluído: o link não pode ser atualizado"
-                    .to_string(),
-            );
+            return Err(CoreError::conflict("download já concluído: o link não pode ser atualizado"));
         }
         if row.status != stopped_status {
-            return Err(
-                "o download mudou de estado; tente de novo em instantes"
-                    .to_string(),
-            );
+            return Err(CoreError::conflict("o download mudou de estado; tente de novo em instantes"));
         }
         if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
             if ctl.running.load(Ordering::Relaxed) {
-                return Err(
-                    "o download ainda está parando; tente de novo em instantes"
-                        .to_string(),
-                );
+                return Err(CoreError::conflict("o download ainda está parando; tente de novo em instantes"));
             }
         }
         if let Some(fd) = fd {
@@ -1972,10 +1944,7 @@ error_code: None,
                         Instant::now() + Duration::from_secs(15);
                     while self.deleting.lock_recover().contains(id) {
                         if Instant::now() >= deadline {
-                            return Err(
-                                "download ainda parando; tente excluir de novo em instantes"
-                                    .to_string(),
-                            );
+                            return Err(CoreError::conflict("download ainda parando; tente excluir de novo em instantes"));
                         }
                         std::thread::sleep(Duration::from_millis(25));
                     }
@@ -2037,9 +2006,7 @@ error_code: None,
             if ctl.running.load(Ordering::Relaxed)
                 && !ctl.wait_stopped(Duration::from_secs(10))
             {
-                return Err(
-                    "download ainda parando; tente excluir de novo em instantes".to_string()
-                );
+                return Err(CoreError::conflict("download ainda parando; tente excluir de novo em instantes"));
             }
         }
         self.tasks.lock_recover().remove(id);
