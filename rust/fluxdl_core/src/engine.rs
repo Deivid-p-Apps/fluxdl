@@ -3993,7 +3993,7 @@ error_code: None,
                         }
                         Err(e) => {
                             if !self
-                                .retry_after_failure(id, ctl, &mut retry, &e, None, false, 0)
+                                .retry_after_failure(id, ctl, &mut retry, &e.msg, None, false, 0)
                                 .await?
                             {
                                 return Ok(());
@@ -4110,12 +4110,11 @@ error_code: None,
                                 if known_total.is_none() {
                                     let free = target.free_space();
                                     if free >= 0 && free < 10_000_000 {
-                                        return Err(
+                                        return Err(CoreError::io(
                                             "espaço livre insuficiente: download \
                                              sem tamanho conhecido interrompido \
-                                             antes de encher o aparelho"
-                                                .to_string(),
-                                        );
+                                             antes de encher o aparelho",
+                                        ));
                                     }
                                 }
                                 self.persist_single_progress(id, target, offset, false);
