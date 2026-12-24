@@ -488,7 +488,7 @@ async fn hash_mismatch_fails() {
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "FAILED");
     let err = snap.error.unwrap_or_default();
-    assert!(err.msg.contains("SHA-256"), "erro inesperado: {err}");
+    assert!(err.contains("SHA-256"), "erro inesperado: {err}");
 }
 
 // ---------------------------------------------------------------------------
