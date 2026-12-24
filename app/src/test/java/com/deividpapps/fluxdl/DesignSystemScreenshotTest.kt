@@ -129,7 +129,7 @@ class DesignSystemScreenshotTest {
         // (TalkBack lê o mesmo que a screenshot mostra).
         composeRule.onNodeWithText("Downloads").assertIsDisplayed()
         composeRule.onNodeWithText("Pausar").assertIsDisplayed()
-        composeRule.onRoot().captureRoboImage("src/test/snapshots/images/$name.png")
+        composeRule.onRoot().captureRoboImage(java.io.File("src/test/snapshots/images/$name.png"))
     }
 
     @Test fun designSystem_dark() = capture("design_system_dark", "DARK")
