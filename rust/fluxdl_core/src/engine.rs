@@ -1460,7 +1460,9 @@ impl CoreEngine {
         };
         let id = self.new_id();
         let now = now_ms();
-        let status = if spec.scheduled_at_ms > now {
+        let status = if spec.start_paused {
+            st::PAUSED
+        } else if spec.scheduled_at_ms > now {
             st::SCHEDULED
         } else {
             st::QUEUED
@@ -1645,7 +1647,19 @@ impl CoreEngine {
         Ok(())
     }
 
-    pub fn update_url(&self, id: &str, new_url: &str, fd: Option<i32>) -> Result<(), String> {
+    /// Troca o link mantendo o progresso. Só a partir de estado
+    /// PARADO (PAUSED/FAILED/CANCELLED): rodando/na fila recusa
+    /// pedindo pausa — trocar URL por cima de worker vivo ou de
+    /// item claimável misturaria versões (TOCTOU do fluxo guiado).
+    /// `start_paused` é o gate de automação: fora da regra o item
+    /// volta PAUSED esperando, sem tick baixar fora da janela.
+    pub fn update_url(
+        &self,
+        id: &str,
+        new_url: &str,
+        fd: Option<i32>,
+        start_paused: bool,
+    ) -> Result<(), String> {
         if new_url.len() > MAX_URL_LEN {
             return Err("URL longa demais".to_string());
         }
@@ -1672,6 +1686,11 @@ impl CoreEngine {
                 "download já concluído: o link não pode ser atualizado".to_string(),
             );
         }
+        if !matches!(row.status.as_str(), st::PAUSED | st::FAILED | st::CANCELLED) {
+            return Err(
+                "pause o download antes de atualizar o link".to_string(),
+            );
+        }
         if let Some(fd) = fd {
             let target = Target::take_fd(fd)?;
             self.pending_targets.lock_recover().insert(id.to_string(), Arc::new(target));
@@ -1682,26 +1701,21 @@ impl CoreEngine {
         // ETag/tamanho é a retomada.
         let moved = self.db.conditional_requeue(
             id,
-            &[
-                st::QUEUED,
-                st::SCHEDULED,
-                st::DOWNLOADING,
-                st::VERIFYING,
-                st::PAUSED,
-                st::FAILED,
-                st::CANCELLED,
-            ],
-            st::QUEUED,
+            &[st::PAUSED, st::FAILED, st::CANCELLED],
+            if start_paused { st::PAUSED } else { st::QUEUED },
             Some(new_url),
         )?;
         if !moved {
-            // Concluiu entre o get e a transição, ou sumiu (delete).
+            // Mudou de estado entre o get e a transição, ou sumiu.
             return Err(match self.db.get(id)? {
                 Some(r) if r.status == st::COMPLETED => {
                     "download já concluído: o link não pode ser atualizado"
                         .to_string()
                 }
-                _ => "download não encontrado".to_string(),
+                Some(_) => {
+                    "pause o download antes de atualizar o link".to_string()
+                }
+                None => "download não encontrado".to_string(),
             });
         }
         if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
@@ -1714,6 +1728,93 @@ impl CoreEngine {
         }
         drop(_lifecycle);
         self.db.log(id, "URL atualizada sem perder o progresso");
+        self.emit_force(id);
+        self.spawn_tick();
+        Ok(())
+    }
+
+    /// Atualiza o link RECOMEÇANDO do zero: usado pelo fluxo guiado
+    /// quando o probe não prova que o link novo é o mesmo arquivo
+    /// (tamanho/validador divergente ou ausente). Só com o download
+    /// parado — com worker vivo, recusa pedindo pausa, para nenhum
+    /// byte da versão velha ser persistido por cima do reset.
+    pub fn update_url_restart(
+        &self,
+        id: &str,
+        new_url: &str,
+        fd: Option<i32>,
+        start_paused: bool,
+    ) -> Result<(), String> {
+        if new_url.len() > MAX_URL_LEN {
+            return Err("URL longa demais".to_string());
+        }
+        if url_contains_redacted_marker(new_url) {
+            return Err(
+                "URL contém valor mascarado (***): cole o link completo"
+                    .to_string(),
+            );
+        }
+        if !is_http_url(new_url) {
+            return Err("URL inválida: use http:// ou https://".to_string());
+        }
+        let _lifecycle = self.lifecycle_lock.lock_recover();
+        if self.deleting.lock_recover().contains(id) {
+            return Err("download sendo excluído".to_string());
+        }
+        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        if row.status == st::COMPLETED {
+            return Err(
+                "download já concluído: o link não pode ser atualizado"
+                    .to_string(),
+            );
+        }
+        if row.status == st::DOWNLOADING || row.status == st::VERIFYING {
+            return Err(
+                "pause o download antes de recomeçar pelo link novo"
+                    .to_string(),
+            );
+        }
+        if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
+            if ctl.running.load(Ordering::Relaxed) {
+                return Err(
+                    "o download ainda está parando; tente de novo em instantes"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(fd) = fd {
+            let target = Target::take_fd(fd)?;
+            self.pending_targets
+                .lock_recover()
+                .insert(id.to_string(), Arc::new(target));
+        }
+        let moved = self.db.reset_for_new_url(
+            id,
+            new_url,
+            &[st::PAUSED, st::FAILED, st::CANCELLED],
+            if start_paused { st::PAUSED } else { st::QUEUED },
+        )?;
+        if !moved {
+            return Err(match self.db.get(id)? {
+                Some(r) if r.status == st::COMPLETED => {
+                    "download já concluído: o link não pode ser atualizado"
+                        .to_string()
+                }
+                Some(_) => {
+                    "pause o download antes de recomeçar pelo link novo"
+                        .to_string()
+                }
+                None => "download não encontrado".to_string(),
+            });
+        }
+        let ctl = self.ctl_for(id, 0);
+        ctl.clear_cancel();
+        ctl.downloaded.store(0, Ordering::Relaxed);
+        drop(_lifecycle);
+        self.db.log(
+            id,
+            "URL atualizada recomeçando do zero (sem prova de mesmo arquivo)",
+        );
         self.emit_force(id);
         self.spawn_tick();
         Ok(())
@@ -4306,16 +4407,43 @@ fn partition(total: i64, connections: i32) -> Vec<ChunkInfo> {
 }
 
 fn validator_changed(row: &DownloadRow, probe: &ProbeResult) -> bool {
-    let etag_changed = match (&row.etag, &probe.etag) {
-        (Some(a), Some(b)) => a != b,
+    // ETag fraco NÃO prova byte a byte (RFC 9110: só equivalência
+    // semântica): igualdade com fraqueza envolvida não é prova de
+    // mesmo arquivo. Tag opaca diferente prova outra versão;
+    // ETag forte igual dos dois lados prova a mesma; sem prova
+    // forte, quem decide é Last-Modified/tamanho — e sem nenhum
+    // validador utilizável com progresso, mudou (recomeça limpo
+    // em vez de misturar versões de mesmo tamanho).
+    let opaque_differs = etag_diverges(
+        row.etag.as_deref(),
+        probe.etag.as_deref(),
+    );
+    if opaque_differs {
+        return true;
+    }
+    let strong_proof = match (&row.etag, &probe.etag) {
+        (Some(a), Some(b)) => {
+            is_strong_etag(a) && is_strong_etag(b) && a.trim() == b.trim()
+        }
         _ => false,
     };
-    let modified_changed = match (&row.last_modified, &probe.last_modified) {
+    let size_changed = row.total_bytes > 0
+        && probe.total_bytes > 0
+        && row.total_bytes != probe.total_bytes;
+    if size_changed {
+        return true;
+    }
+    if strong_proof {
+        return false;
+    }
+    match (&row.last_modified, &probe.last_modified) {
         (Some(a), Some(b)) => a != b,
-        _ => false,
-    };
-    let size_changed = row.total_bytes > 0 && probe.total_bytes > 0 && row.total_bytes != probe.total_bytes;
-    etag_changed || modified_changed || size_changed
+        // Sem prova forte nem Last-Modified dos dois lados: só é
+        // "mudou" se havia validador fraco envolvido (igualdade
+        // fraca não prova); sem ETag nenhum, comportamento antigo
+        // (tamanho igual mantém, If-Range/206 ainda vigiam).
+        _ => row.etag.is_some() && probe.etag.is_some(),
+    }
 }
 
 /// Done provado de um segmento dado o tamanho real do arquivo (A5):
@@ -4419,13 +4547,16 @@ fn if_range_value(etag: Option<&str>, last_modified: Option<&str>) -> Option<Str
     None
 }
 
-/// Os dois ETags provam a mesma versão (mesma tag opaca, qualquer força).
+/// Os dois ETags provam a mesma versão byte a byte: só ETag FORTE
+/// igual dos dois lados. Fraco com a mesma tag opaca não prova
+/// (equivalência semântica não é identidade de bytes).
 fn etag_same_opaque(expected: Option<&str>, response: Option<&str>) -> bool {
-    match (
-        expected.and_then(etag_opaque),
-        response.and_then(etag_opaque),
-    ) {
-        (Some(a), Some(b)) => a == b,
+    match (expected, response) {
+        (Some(a), Some(b)) => {
+            is_strong_etag(a)
+                && is_strong_etag(b)
+                && etag_opaque(a) == etag_opaque(b)
+        }
         _ => false,
     }
 }
@@ -6255,13 +6386,80 @@ mod cookie_tests {
     fn etag_divergence_uses_opaque_tag() {
         assert!(etag_diverges(Some("\"v1\""), Some("\"v2\"")));
         assert!(etag_diverges(Some("W/\"v1\""), Some("\"v2\"")));
-        // Mesma tag opaca com força diferente = mesma versão.
+        // Mesma tag opaca com força diferente não diverge, mas
+        // fraco NÃO prova mesma versão byte a byte.
         assert!(!etag_diverges(Some("\"v1\""), Some("W/\"v1\"")));
-        assert!(etag_same_opaque(Some("\"v1\""), Some("W/\"v1\"")));
+        assert!(!etag_same_opaque(Some("\"v1\""), Some("W/\"v1\"")));
+        assert!(!etag_same_opaque(Some("W/\"v1\""), Some("W/\"v1\"")));
+        assert!(etag_same_opaque(Some("\"v1\""), Some("\"v1\"")));
         // Ausência não prova divergência nem igualdade.
         assert!(!etag_diverges(Some("\"v1\""), None));
         assert!(!etag_diverges(None, Some("\"v2\"")));
         assert!(!etag_same_opaque(Some("\"v1\""), None));
+    }
+
+    #[test]
+    fn validator_changed_weak_etag_never_proves_same_file() {
+        let row = |etag: Option<&str>, lm: Option<&str>| DownloadRow {
+            id: "dl".to_string(),
+            url: "http://exemplo/a.bin".to_string(),
+            file_name: "a.bin".to_string(),
+            output_uri: None,
+            output_path: None,
+            status: st::PAUSED.to_string(),
+            total_bytes: 1000,
+            downloaded_bytes: 500,
+            supports_ranges: true,
+            etag: etag.map(|e| e.to_string()),
+            last_modified: lm.map(|e| e.to_string()),
+            connections: 1,
+            priority: 0,
+            per_item_speed_bps: 0,
+            expected_sha256: None,
+            actual_sha256: None,
+            headers_json: "{}".to_string(),
+            jar_json: "{}".to_string(),
+            proxy: None,
+            error: None,
+            message: None,
+            scheduled_at_ms: 0,
+            created_at_ms: 0,
+            segments_total: 0,
+        };
+        let probe = |etag: Option<&str>, lm: Option<&str>| ProbeResult {
+            total_bytes: 1000,
+            supports_ranges: true,
+            etag: etag.map(|e| e.to_string()),
+            last_modified: lm.map(|e| e.to_string()),
+            final_url: "http://exemplo/a.bin".to_string(),
+            content_type: None,
+            content_disposition: None,
+            cookies_json: "{}".to_string(),
+        };
+        let lm = Some("Wed, 21 Oct 2015 07:28:00 GMT");
+        // Forte igual prova; fraco igual sem Last-Modified não.
+        assert!(!validator_changed(
+            &row(Some("\"v1\""), None),
+            &probe(Some("\"v1\""), None)
+        ));
+        assert!(validator_changed(
+            &row(Some("W/\"v1\""), None),
+            &probe(Some("W/\"v1\""), None)
+        ));
+        assert!(validator_changed(
+            &row(Some("\"v1\""), None),
+            &probe(Some("W/\"v1\""), None)
+        ));
+        // Fraco igual com Last-Modified igual: prova pelo LM.
+        assert!(!validator_changed(
+            &row(Some("W/\"v1\""), lm),
+            &probe(Some("W/\"v1\""), lm)
+        ));
+        // Tag opaca diferente sempre mudou.
+        assert!(validator_changed(
+            &row(Some("W/\"v1\""), lm),
+            &probe(Some("W/\"v2\""), lm)
+        ));
     }
 
     #[test]

@@ -98,6 +98,7 @@ class DownloadJobService : JobService() {
                     if (list.none { isPendingStatus(it.status) } &&
                             !TorrentRuntime.hasActive.value &&
                             !SegmentRuntime.hasActive.value) {
+                        // Só espera de automação não segura o job.
                         finish(run, wantsReschedule = false)
                         return@launch
                     }
@@ -173,7 +174,8 @@ class DownloadJobService : JobService() {
                 "${it.id}:${it.status}:${it.fileName}:${it.downloadedBytes}:" +
                     "${it.totalBytes}:${it.speedBps}:${it.etaSeconds}"
             } + "#" + (TorrentRuntime.notificationSummary() ?: "") +
-                "#" + (SegmentRuntime.notificationSummary() ?: "")
+                "#" + (SegmentRuntime.notificationSummary() ?: "") +
+                "#wait=" + DownloadRuntime.waitingAutomationCount()
         }
         if (signature == run.lastNotificationSignature) return true
         val notification = try {
@@ -184,7 +186,8 @@ class DownloadJobService : JobService() {
                 SegmentRuntime.notificationSummary(),
                 SegmentRuntime.notificationActionId(),
                 SegmentRuntime.notificationQueuedCount(),
-                SegmentRuntime.notificationKind()
+                SegmentRuntime.notificationKind(),
+                DownloadRuntime.waitingAutomationCount()
             )
         } catch (e: Exception) {
             Log.w(TAG, "build da notificação falhou; usando mínima", e)

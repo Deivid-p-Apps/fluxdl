@@ -40,7 +40,21 @@ data class AppSettings(
     /** Hashes (SHA-256) de links do clipboard que o usuário ignorou,
      *  em ordem LRU (mais antigo primeiro): nunca oferecer de novo.
      *  Hash, não o link — nada de token em disco. */
-    val ignoredClipboardHashes: List<String> = emptyList()
+    val ignoredClipboardHashes: List<String> = emptyList(),
+    /** Automação: janela de horário recorrente para todos (DEFAULT). */
+    val automationEnabled: Boolean = false,
+    /** Minuto do dia em que a janela abre/fecha (0..1439). */
+    val automationStartMinute: Int = 0,
+    val automationEndMinute: Int = 6 * 60,
+    /** Pausar com bateria baixa (limiar) e retomar ao carregar. */
+    val batteryGuardEnabled: Boolean = false,
+    val batteryThresholdPercent: Int = 20,
+    /** Modo por download codificado (ver AutomationPolicy). */
+    val automationModes: String = "",
+    /** Chaves seguradas pela automação (esperando janela/Wi-Fi/
+     *  bateria): persistido para a espera sobreviver à morte do
+     *  processo sem retomar o que o usuário pausou à mão. */
+    val automationHeldKeys: Set<String> = emptySet()
 )
 
 /** Preferências simples em SharedPreferences (sem dependência extra). */
@@ -75,7 +89,16 @@ class SettingsStore(context: Context) {
         clipboardCapture = prefs.getBoolean("clipboardCapture", true),
         ignoredClipboardHashes = (prefs.getString(
             "ignoredClipboardHashesCsv", ""
-        ) ?: "").split(',').filter { it.isNotBlank() }
+        ) ?: "").split(',').filter { it.isNotBlank() },
+        automationEnabled = prefs.getBoolean("automationEnabled", false),
+        automationStartMinute = prefs.getInt("automationStartMinute", 0),
+        automationEndMinute = prefs.getInt("automationEndMinute", 6 * 60),
+        batteryGuardEnabled = prefs.getBoolean("batteryGuardEnabled", false),
+        batteryThresholdPercent = prefs.getInt("batteryThresholdPercent", 20),
+        automationModes = prefs.getString("automationModes", "") ?: "",
+        automationHeldKeys = prefs.getStringSet(
+            "automationHeldKeys", emptySet()
+        )?.toSet() ?: emptySet()
     ))
 
 
@@ -117,6 +140,20 @@ class SettingsStore(context: Context) {
                         "ignoredClipboardHashesCsv",
                         next.ignoredClipboardHashes.joinToString(",")
                     )
+                    "automationEnabled" ->
+                        edit.putBoolean(key, next.automationEnabled)
+                    "automationStartMinute" ->
+                        edit.putInt(key, next.automationStartMinute)
+                    "automationEndMinute" ->
+                        edit.putInt(key, next.automationEndMinute)
+                    "batteryGuardEnabled" ->
+                        edit.putBoolean(key, next.batteryGuardEnabled)
+                    "batteryThresholdPercent" ->
+                        edit.putInt(key, next.batteryThresholdPercent)
+                    "automationModes" ->
+                        edit.putString(key, next.automationModes)
+                    "automationHeldKeys" ->
+                        edit.putStringSet(key, next.automationHeldKeys)
                 }
             }
             edit.apply()
@@ -149,6 +186,27 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.ignoredClipboardHashes != next.ignoredClipboardHashes) {
         keys += "ignoredClipboardHashes"
     }
+    if (before.automationEnabled != next.automationEnabled) {
+        keys += "automationEnabled"
+    }
+    if (before.automationStartMinute != next.automationStartMinute) {
+        keys += "automationStartMinute"
+    }
+    if (before.automationEndMinute != next.automationEndMinute) {
+        keys += "automationEndMinute"
+    }
+    if (before.batteryGuardEnabled != next.batteryGuardEnabled) {
+        keys += "batteryGuardEnabled"
+    }
+    if (before.batteryThresholdPercent != next.batteryThresholdPercent) {
+        keys += "batteryThresholdPercent"
+    }
+    if (before.automationModes != next.automationModes) {
+        keys += "automationModes"
+    }
+    if (before.automationHeldKeys != next.automationHeldKeys) {
+        keys += "automationHeldKeys"
+    }
     return keys
 }
 
@@ -177,5 +235,29 @@ fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
     // evita prefs inchando para sempre sem despejar o recém-ignorado.
     ignoredClipboardHashes = s.ignoredClipboardHashes
         .filter { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
-        .distinct().takeLast(200)
+        .distinct().takeLast(200),
+    automationStartMinute = ((s.automationStartMinute % 1440) + 1440) % 1440,
+    automationEndMinute = ((s.automationEndMinute % 1440) + 1440) % 1440,
+    batteryThresholdPercent = s.batteryThresholdPercent.coerceIn(5, 80),
+    // Modo/espera relidos saneados: chave inválida ou modo
+    // desconhecido de prefs/backup adulterado não entra.
+    automationModes = encodeAutomationModes(
+        decodeAutomationModes(s.automationModes)
+    ),
+    automationHeldKeys = sanitizeAutomationKeys(s.automationHeldKeys)
 )
+
+/** Regras globais de automação a partir das configurações. */
+fun AppSettings.automationRules(): AutomationRules = AutomationRules(
+    windowEnabled = automationEnabled,
+    windowStartMinute = automationStartMinute,
+    windowEndMinute = automationEndMinute,
+    batteryGuardEnabled = batteryGuardEnabled,
+    batteryThresholdPercent = batteryThresholdPercent,
+    wifiOnly = wifiOnly
+)
+
+/** Modo de automação de um item (DEFAULT quando não gravado). */
+fun AppSettings.automationModeFor(key: String): ItemAutomationMode =
+    decodeAutomationModes(automationModes)[key]
+        ?: ItemAutomationMode.DEFAULT

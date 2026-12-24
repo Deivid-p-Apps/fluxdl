@@ -138,9 +138,30 @@ impl Engine {
         self.core.resume_download(&id, fd).map_err(map_err)
     }
 
-    pub fn update_url(&self, id: String, new_url: String, fd: i32) -> Result<(), EngineError> {
+    pub fn update_url(
+        &self,
+        id: String,
+        new_url: String,
+        fd: i32,
+        start_paused: bool,
+    ) -> Result<(), EngineError> {
         let fd = if fd >= 0 { Some(fd) } else { None };
-        self.core.update_url(&id, &new_url, fd).map_err(map_err)
+        self.core
+            .update_url(&id, &new_url, fd, start_paused)
+            .map_err(map_err)
+    }
+
+    pub fn update_url_restart(
+        &self,
+        id: String,
+        new_url: String,
+        fd: i32,
+        start_paused: bool,
+    ) -> Result<(), EngineError> {
+        let fd = if fd >= 0 { Some(fd) } else { None };
+        self.core
+            .update_url_restart(&id, &new_url, fd, start_paused)
+            .map_err(map_err)
     }
 
     /// Bloqueia até o worker parar (ack, teto de 10 s no motor) antes de

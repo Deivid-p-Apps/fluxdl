@@ -56,7 +56,8 @@ class DownloadForegroundService : Service() {
             SegmentRuntime.notificationSummary(),
             SegmentRuntime.notificationActionId(),
             SegmentRuntime.notificationQueuedCount(),
-            SegmentRuntime.notificationKind()
+            SegmentRuntime.notificationKind(),
+            DownloadRuntime.waitingAutomationCount()
         )
         if (!startForegroundCompat(initial)) {
             Log.w(TAG, "startForeground falhou nas duas tentativas; parando serviço")
@@ -98,6 +99,7 @@ class DownloadForegroundService : Service() {
                                     .isTorrentActive(it.status)
                             } &&
                             hls.none { isPendingStatus(it.status) }) {
+                            // Só espera de automação não segura o FGS.
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         } else {
@@ -109,7 +111,8 @@ class DownloadForegroundService : Service() {
                                 SegmentRuntime.notificationSummary(),
                                 SegmentRuntime.notificationActionId(),
                                 SegmentRuntime.notificationQueuedCount(),
-                                SegmentRuntime.notificationKind()
+                                SegmentRuntime.notificationKind(),
+                                DownloadRuntime.waitingAutomationCount()
                             )
                         }
                     }

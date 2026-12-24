@@ -31,7 +31,8 @@ interface DownloadRepository {
         headers: Map<String, String>,
         scheduledAtMs: Long,
         proxy: String?,
-        safTreeUri: String
+        safTreeUri: String,
+        startPaused: Boolean = false
     ): String
 
     fun pause(id: String)
@@ -49,7 +50,13 @@ interface DownloadRepository {
         knownOutputUri: String? = null,
         knownOutputPath: String? = null
     )
-    fun updateUrl(id: String, newUrl: String)
+    fun updateUrl(id: String, newUrl: String, startPaused: Boolean = false)
+    /** Troca o link recomeçando do zero (sem prova de mesmo arquivo). */
+    fun updateUrlRestart(
+        id: String,
+        newUrl: String,
+        startPaused: Boolean = false
+    )
     fun chunkMap(id: String): List<ChunkInfo>
     fun setLimits(maxConcurrent: Int, globalSpeedBps: Long, proxy: String?)
 }
@@ -94,7 +101,8 @@ class EngineRepository(
         scheduledAtMs: Long,
         proxy: String?,
         outputUri: String?,
-        outputPath: String?
+        outputPath: String?,
+        startPaused: Boolean = false
     ): DownloadSpec = DownloadSpec(
         url = url,
         fileName = fileName,
@@ -106,7 +114,8 @@ class EngineRepository(
         perItemSpeedBps = perItemSpeedBps,
         expectedSha256 = expectedSha256?.ifBlank { null },
         proxy = proxy?.ifBlank { null },
-        scheduledAtMs = scheduledAtMs
+        scheduledAtMs = scheduledAtMs,
+        startPaused = startPaused
     )
 
     override fun probe(
@@ -136,7 +145,8 @@ class EngineRepository(
         headers: Map<String, String>,
         scheduledAtMs: Long,
         proxy: String?,
-        safTreeUri: String
+        safTreeUri: String,
+        startPaused: Boolean = false
     ): String {
         val safeName = sanitizeFileName(fileName)
         val created = targets.create(safeName, safTreeUri)
@@ -237,11 +247,25 @@ class EngineRepository(
         }
     }
 
-    override fun updateUrl(id: String, newUrl: String) {
+    override fun updateUrl(id: String, newUrl: String, startPaused: Boolean) {
         val snap = engine.getDownload(id)
         val fd = requiredFd(snap)
         try {
-            engine.updateUrl(id, newUrl, fd)
+            engine.updateUrl(id, newUrl, fd, startPaused)
+        } finally {
+            closeQuietly(fd)
+        }
+    }
+
+    override fun updateUrlRestart(
+        id: String,
+        newUrl: String,
+        startPaused: Boolean
+    ) {
+        val snap = engine.getDownload(id)
+        val fd = requiredFd(snap)
+        try {
+            engine.updateUrlRestart(id, newUrl, fd, startPaused)
         } finally {
             closeQuietly(fd)
         }

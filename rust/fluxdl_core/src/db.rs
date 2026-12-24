@@ -520,6 +520,60 @@ impl Db {
         Ok(changed == 1)
     }
 
+    /// Recomeço do zero pelo link novo (link expirado sem prova de
+    /// mesmo arquivo): URL nova + progresso/chunks/validadores/jar
+    /// limpos numa transação só, e só a partir de estado parado —
+    /// nunca por cima de worker rodando (o motor também recusa com
+    /// task viva). Sem isto, manter pedaços de outra versão com o
+    /// mesmo tamanho misturaria arquivos em silêncio. True se mudou.
+    pub fn reset_for_new_url(
+        &self,
+        id: &str,
+        new_url: &str,
+        from: &[&str],
+        to_status: &str,
+    ) -> Result<bool, String> {
+        if from.is_empty() {
+            return Ok(false);
+        }
+        let placeholders: Vec<String> =
+            (0..from.len()).map(|i| format!("?{}", i + 4)).collect();
+        let sql = format!(
+            "UPDATE downloads SET status=?3, url=?1, \
+             total_bytes=-1, downloaded_bytes=0, supports_ranges=0, \
+             etag=NULL, last_modified=NULL, actual_sha256=NULL, \
+             error=NULL, message=NULL, jar_json='{{}}', \
+             scheduled_at_ms=0, segments_total=0 \
+             WHERE id=?2 AND status IN ({})",
+            placeholders.join(",")
+        );
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(new_url.to_string()),
+            Box::new(id.to_string()),
+            Box::new(to_status.to_string()),
+        ];
+        for status in from {
+            values.push(Box::new(status.to_string()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            values.iter().map(|b| b.as_ref()).collect();
+        let mut c = self.conn();
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let changed = tx
+            .execute(&sql, rusqlite::params_from_iter(refs))
+            .map_err(|e| format!("SQLite reset url: {e}"))?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM chunks WHERE download_id=?1",
+            rusqlite::params![id],
+        )
+        .map_err(|e| format!("SQLite reset chunks: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     /// Atualização pontual de colunas escalares (a lista é fixa e interna).
     pub fn set_fields(
         &self,

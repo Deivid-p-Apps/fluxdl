@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
@@ -98,11 +99,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
-import com.deividpapps.fluxdl.data.containsRedactedMarker
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
 import com.deividpapps.fluxdl.data.torrentPeersKnown
-import com.deividpapps.fluxdl.data.isHttpUrl
+import com.deividpapps.fluxdl.data.AppSettings
+import com.deividpapps.fluxdl.data.isExpiredLinkError
 import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.DownloadFilter
 import com.deividpapps.fluxdl.data.ItemKind
@@ -268,6 +269,13 @@ fun HomeScreen(
     val cardDelete = remember { { item: UnifiedItem -> deleteTarget.value = item } }
     val cardUpdateLink = remember {
         { item: UiDownload -> updateLinkTarget.value = item }
+    }
+    val automationTarget = remember { mutableStateOf<String?>(null) }
+    val cardAutomation = remember {
+        { key: String -> automationTarget.value = key }
+    }
+    val cardDownloadNow = remember(vm) {
+        { key: String -> vm.downloadNow(key) }
     }
     var deleteSelection by remember { mutableStateOf(false) }
 
@@ -642,6 +650,9 @@ fun HomeScreen(
                         onCancelHttp = cardCancelHttp,
                         onDelete = cardDelete,
                         onUpdateLink = cardUpdateLink,
+                        onAutomation = cardAutomation,
+                        onDownloadNow = cardDownloadNow,
+                        settings = state.settings,
                         onTogglePin = cardPin,
                         onOpenFile = cardOpenFile,
                         onDetails = cardDetails
@@ -653,17 +664,26 @@ fun HomeScreen(
 
     // Status fresco, não o do toque: se concluiu com o diálogo
     // aberto, ele some em vez de rebaixar o arquivo pronto.
-    updateLinkTarget.value?.takeIf { target ->
-        state.downloads.firstOrNull { it.id == target.id }
-            ?.status != "COMPLETED"
-    }?.let { target ->
-        UpdateLinkDialog(
-            initialUrl = target.url,
-            onDismiss = { updateLinkTarget.value = null },
-            onConfirm = { newUrl ->
-                vm.updateUrl(target.id, newUrl)
-                updateLinkTarget.value = null
-            }
+    updateLinkTarget.value?.let { target ->
+        // Item fresco: progresso/ETag do toque podem ter mudado.
+        val fresh = state.downloads.firstOrNull { it.id == target.id }
+        if (fresh != null && fresh.status != "COMPLETED") {
+            UpdateLinkDialog(
+                item = fresh,
+                vm = vm,
+                onDismiss = { updateLinkTarget.value = null }
+            )
+        }
+    }
+    automationTarget.value?.let { key ->
+        AutomationModeDialog(
+            itemKey = key,
+            settings = state.settings,
+            onSelect = { mode ->
+                vm.setAutomationMode(key, mode)
+                automationTarget.value = null
+            },
+            onDismiss = { automationTarget.value = null }
         )
     }
 
@@ -873,6 +893,9 @@ private fun UnifiedRowCard(
     onCancelHttp: (String) -> Unit,
     onDelete: (UnifiedItem) -> Unit,
     onUpdateLink: (UiDownload) -> Unit,
+    onAutomation: (String) -> Unit,
+    onDownloadNow: (String) -> Unit,
+    settings: AppSettings,
     onTogglePin: (String) -> Unit,
     onOpenFile: (UiDownload) -> Unit,
     onDetails: (String) -> Unit,
@@ -891,7 +914,10 @@ private fun UnifiedRowCard(
             ItemKind.HTTP -> R.string.download_kind
         }
     )
-    val statusLabel = stringResource(statusResId(item.status))
+    val statusLabel = stringResource(
+        item.automationBlock?.let { automationBlockLabelRes(it) }
+            ?: statusResId(item.status)
+    )
     val detailsLabel = stringResource(R.string.details)
     val selectLabel = stringResource(R.string.select_item)
     Card(
@@ -976,7 +1002,21 @@ private fun UnifiedRowCard(
                     )
                 }
                 // Ação primária óbvia por estado, em botão tonal de 48dp.
-                when (primaryActionFor(item)) {
+                // Esperando automação: baixar agora (decisão explícita
+                // que vira "a qualquer hora" para este item).
+                if (item.automationBlock != null) {
+                    FilledTonalIconButton(
+                        onClick = { onDownloadNow(item.key) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(
+                                R.string.automation_download_now_desc
+                            )
+                        )
+                    }
+                } else when (primaryActionFor(item)) {
                     PrimaryAction.PAUSE -> FilledTonalIconButton(
                         onClick = { onPrimary(item, http) },
                         modifier = Modifier.size(48.dp)
@@ -1065,6 +1105,25 @@ private fun UnifiedRowCard(
                             },
                             onClick = { menu = false; onTogglePin(item.key) }
                         )
+                        if (!item.isCompleted) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        stringResource(
+                                            R.string
+                                                .automation_per_download
+                                        )
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Schedule, null)
+                                },
+                                onClick = {
+                                    menu = false
+                                    onAutomation(item.key)
+                                }
+                            )
+                        }
                         // Só HTTP: atualizar link. Concluído não mostra
                         // (reenfileirava por cima do arquivo pronto) e
                         // HLS não tem atualizar link (qualidade e
@@ -1123,7 +1182,7 @@ private fun UnifiedRowCard(
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusChip(item.status)
+                StatusChip(item.status, item.automationBlock)
                 if (item.kind == ItemKind.TORRENT) {
                     Spacer(Modifier.width(6.dp))
                     TorrentKindChip()
@@ -1191,6 +1250,33 @@ private fun UnifiedRowCard(
                     kind = if (item.isFailed) NoticeKind.ERROR else NoticeKind.INFO
                 )
             }
+            item.automationBlock?.let { block ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = automationBlockDescription(block, settings),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            // Link expirado (403/410/assinatura): ação guiada direto
+            // no card, sem caçar no menu. Só HTTP.
+            if (http != null && item.kind == ItemKind.HTTP &&
+                isExpiredLinkError(item.status, item.error)
+            ) {
+                Spacer(Modifier.height(4.dp))
+                TextButton(
+                    onClick = { onUpdateLink(http) },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Link,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.link_expired_action))
+                }
+            }
         }
     }
 }
@@ -1251,48 +1337,4 @@ private fun progressText(item: UnifiedItem): String {
         // Chip já anuncia o status; aqui vai o tamanho baixado, sem repetir.
         else -> formatBytes(item.doneBytes)
     }
-}
-
-@Composable
-fun UpdateLinkDialog(initialUrl: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
-    var text by remember(initialUrl) { mutableStateOf(initialUrl) }
-    val trimmed = text.trim()
-    // O snapshot exibe a URL com segredos mascarados (***), inclusive
-    // como último segmento do caminho: salvar essa versão destruiria
-    // o token real. Botão desabilitado SEM explicação deixava o
-    // usuário preso — o motivo aparece sob o campo.
-    val masked = containsRedactedMarker(trimmed)
-    val valid = isHttpUrl(trimmed) && !masked
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.update_link)) },
-        text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                label = { Text(stringResource(R.string.new_link)) },
-                isError = trimmed.isNotEmpty() && !valid,
-                supportingText = when {
-                    masked -> {
-                        { Text(stringResource(R.string.masked_link)) }
-                    }
-                    trimmed.isNotEmpty() && !isHttpUrl(trimmed) -> {
-                        { Text(stringResource(R.string.invalid_url)) }
-                    }
-                    else -> null
-                },
-                singleLine = false,
-                modifier = Modifier.fillMaxWidth()
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(trimmed) },
-                enabled = valid
-            ) { Text(stringResource(R.string.save)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        }
-    )
 }

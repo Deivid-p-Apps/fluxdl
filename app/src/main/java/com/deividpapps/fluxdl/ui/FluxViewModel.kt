@@ -62,6 +62,11 @@ import com.deividpapps.fluxdl.data.toUnifiedDash
 import com.deividpapps.fluxdl.data.isDashDownloadId
 import com.deividpapps.fluxdl.data.dashItemKey
 import com.deividpapps.fluxdl.data.DashQuality
+import com.deividpapps.fluxdl.data.AutomationBlock
+import com.deividpapps.fluxdl.data.ItemAutomationMode
+import com.deividpapps.fluxdl.data.LinkRefreshVerdict
+import com.deividpapps.fluxdl.data.decideLinkRefresh
+import com.deividpapps.fluxdl.service.AutomationRuntime
 import com.deividpapps.fluxdl.service.EngineState
 import com.deividpapps.fluxdl.service.SegmentRuntime
 import com.deividpapps.fluxdl.service.TorrentRuntime
@@ -122,7 +127,16 @@ data class FluxUiState(
     val totalSpeedBps: Long = 0L,
     /** Chaves de dedupe dos downloads existentes (captura/importação),
      *  calculadas em Default, nunca na composição a cada tick. */
-    val existingDedupeKeys: Set<String> = emptySet()
+    val existingDedupeKeys: Set<String> = emptySet(),
+    /** Motivo da espera por automação, por chave da lista única. */
+    val automationBlocks: Map<String, AutomationBlock> = emptyMap()
+)
+
+/** Resultado da conferência do link novo (fluxo guiado). */
+data class LinkRefreshCheck(
+    val verdict: LinkRefreshVerdict,
+    val probeTotalBytes: Long,
+    val errorText: String?
 )
 
 /** Derivados da lista única (função pura, testada). */
@@ -159,13 +173,21 @@ fun deriveDownloads(
     torrentItems: List<UnifiedItem> = emptyList(),
     torrentInfoHashes: List<String> = emptyList(),
     pinnedOnly: Boolean = false,
-    segmentDownloads: List<UiDownload> = emptyList()
+    segmentDownloads: List<UiDownload> = emptyList(),
+    automationBlocks: Map<String, AutomationBlock> = emptyMap()
 ): DerivedDownloads {
-    val unified = downloads.map { it.toUnified() } +
+    val unified = (downloads.map { it.toUnified() } +
         segmentDownloads.map {
             if (isDashDownloadId(it.id)) it.toUnifiedDash()
             else it.toUnifiedHls()
-        } + torrentItems
+        } + torrentItems).map { item ->
+        val block = automationBlocks[item.key]
+        if (block != null && item.status == "PAUSED") {
+            item.copy(automationBlock = block)
+        } else {
+            item
+        }
+    }
     return DerivedDownloads(
         filtered = applyUnifiedFilters(
             unified, filter, category, query, sort, pinnedIds, pinnedOnly
@@ -220,7 +242,8 @@ private data class MappedSnapshots(
     val query: String,
     val sort: SortMode,
     val pinnedIds: Set<String>,
-    val pinnedOnly: Boolean
+    val pinnedOnly: Boolean,
+    val automationBlocks: Map<String, AutomationBlock>
 )
 
 class FluxViewModel(
@@ -403,6 +426,14 @@ class FluxViewModel(
             }
         }
         viewModelScope.launch {
+            AutomationRuntime.blocks.collect { blocks ->
+                if (_state.value.automationBlocks != blocks) {
+                    _state.update { it.copy(automationBlocks = blocks) }
+                    scheduleDerivedRecompute()
+                }
+            }
+        }
+        viewModelScope.launch {
             engineState.collect { es ->
                 _state.update {
                     it.copy(
@@ -496,7 +527,8 @@ class FluxViewModel(
                         torrentItems = torrentItemsOf(st.torrents),
                         torrentInfoHashes = st.torrents.map { it.infoHash },
                         pinnedOnly = st.pinnedOnly,
-                        segmentDownloads = st.segmentDownloads
+                        segmentDownloads = st.segmentDownloads,
+                        automationBlocks = st.automationBlocks
                     )
                     val (history, histories, version) =
                         advanceHistoriesFromHttp(ui, derived.totalSpeedBps)
@@ -575,7 +607,8 @@ class FluxViewModel(
                         now.pinnedOnly != mapped.pinnedOnly ||
                         now.torrents !== mapped.torrents ||
                         now.segmentDownloads !== mapped.segmentDownloads ||
-                        now.settings.pinnedIds != mapped.pinnedIds
+                        now.settings.pinnedIds != mapped.pinnedIds ||
+                        now.automationBlocks != mapped.automationBlocks
                     ) {
                         scheduleDerivedRecompute()
                     }
@@ -603,7 +636,8 @@ class FluxViewModel(
                 torrentItems = torrentItemsOf(captured.torrents),
                 torrentInfoHashes = captured.torrents.map { it.infoHash },
                 pinnedOnly = captured.pinnedOnly,
-                segmentDownloads = captured.segmentDownloads
+                segmentDownloads = captured.segmentDownloads,
+                automationBlocks = captured.automationBlocks
             )
             // deriveDownloads é CPU sem suspensão: sem isto, job
             // cancelado no meio ainda aplicaria o resultado.
@@ -617,7 +651,8 @@ class FluxViewModel(
                     st.query == captured.query &&
                     st.sort == captured.sort &&
                     st.pinnedOnly == captured.pinnedOnly &&
-                    st.settings.pinnedIds == captured.settings.pinnedIds
+                    st.settings.pinnedIds == captured.settings.pinnedIds &&
+                    st.automationBlocks == captured.automationBlocks
                 ) {
                     st.copy(
                         filteredItems = derived.filtered,
@@ -757,6 +792,9 @@ class FluxViewModel(
                 repo.resume(key.removePrefix("http:"))
             else -> throw IllegalStateException("chave inválida")
         }
+        // Retomada manual fora da regra é re-segurada já (modo não
+        // muda; "baixar agora" é o caminho que ignora janela).
+        appContext?.let { AutomationRuntime.evaluateSoon(it, force = true) }
     }
 
     fun clearMessage() {
@@ -809,10 +847,12 @@ class FluxViewModel(
 
     fun resume(id: String) = io(UserAction.RESUME) {
         if (isSegmentDownloadId(id)) SegmentRuntime.resume(id) else repo.resume(id)
+        appContext?.let { AutomationRuntime.evaluateSoon(it, force = true) }
     }
 
     fun retry(id: String) = io(UserAction.RETRY) {
         if (isSegmentDownloadId(id)) SegmentRuntime.retry(id) else repo.retry(id)
+        appContext?.let { AutomationRuntime.evaluateSoon(it, force = true) }
     }
 
     fun cancel(id: String) = io(UserAction.CANCEL) {
@@ -898,6 +938,7 @@ class FluxViewModel(
         torrentIo(UserAction.RESUME) { ctx ->
             if (enablingSeed) TorrentRuntime.applySettingsNow()
             TorrentRuntime.resume(ctx, id)
+            AutomationRuntime.evaluateSoon(ctx, force = true)
         }
     }
 
@@ -979,18 +1020,160 @@ class FluxViewModel(
         exitSelection()
     }
 
-    fun updateUrl(id: String, newUrl: String) =
-        io(UserAction.UPDATE_URL) {
-            if (isSegmentDownloadId(id)) {
-                // A UI nem oferece; defesa em profundidade com motivo.
-                val kind = if (isDashDownloadId(id)) "DASH" else "HLS"
-                throw IllegalStateException(
-                    "Atualizar o link não vale para vídeo $kind. " +
-                        "Exclua este item e baixe de novo pela página."
+    /**
+     * Fluxo guiado de link expirado, passo 1: sonda o link novo
+     * (probe do motor, com cookies do navegador) e decide se o
+     * progresso pode ser mantido com segurança. Nada é alterado
+     * neste passo. Só HTTP: HLS/DASH/torrent nem chegam aqui.
+     */
+    fun checkLinkRefresh(
+        item: UiDownload,
+        newUrl: String,
+        onResult: (LinkRefreshCheck) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val check = try {
+                val outcome = repo.probeOutcome(
+                    newUrl, emptyMap(),
+                    _state.value.settings.proxy.ifBlank { null }
+                )
+                val probe = outcome.probe
+                if (probe == null) {
+                    LinkRefreshCheck(
+                        verdict = decideLinkRefresh(
+                            item.downloadedBytes, item.totalBytes,
+                            item.etag, item.lastModified,
+                            probeOk = false, probeTotalBytes = -1,
+                            probeSupportsRanges = false,
+                            probeEtag = null, probeLastModified = null
+                        ),
+                        probeTotalBytes = -1,
+                        errorText = humanizeError(
+                            IllegalStateException(
+                                outcome.error ?: "sem resposta"
+                            ),
+                            UserAction.PROBE
+                        )
+                    )
+                } else {
+                    LinkRefreshCheck(
+                        verdict = decideLinkRefresh(
+                            item.downloadedBytes, item.totalBytes,
+                            item.etag, item.lastModified,
+                            probeOk = true,
+                            // Tamanho de dica (HEAD) não é prova:
+                            // sem confirmação, total desconhecido.
+                            probeTotalBytes = if (outcome.confirmed) {
+                                probe.totalBytes
+                            } else {
+                                -1
+                            },
+                            probeSupportsRanges =
+                                probe.supportsRanges || !outcome.confirmed,
+                            probeEtag = probe.etag,
+                            probeLastModified = probe.lastModified
+                        ),
+                        probeTotalBytes = probe.totalBytes,
+                        errorText = null
+                    )
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                LinkRefreshCheck(
+                    verdict = decideLinkRefresh(
+                        item.downloadedBytes, item.totalBytes,
+                        item.etag, item.lastModified,
+                        probeOk = false, probeTotalBytes = -1,
+                        probeSupportsRanges = false,
+                        probeEtag = null, probeLastModified = null
+                    ),
+                    probeTotalBytes = -1,
+                    errorText = humanizeError(t, UserAction.PROBE)
                 )
             }
-            repo.updateUrl(id, newUrl)
+            withContext(Dispatchers.Main) { onResult(check) }
         }
+    }
+
+    /**
+     * Passo 2: aplica a troca. [restartFromZero] só vem do botão
+     * explícito do aviso de risco; manter progresso usa o
+     * update_url do motor (que revalida ETag/tamanho na retomada,
+     * ETag fraco sem prova recomeça limpo lá dentro).
+     * TOCTOU: estado revalidado na hora de aplicar — só FAILED/
+     * PAUSED parado, nos dois caminhos; o motor também recusa
+     * rodando/na fila. Fora da regra de automação, volta PAUSED
+     * esperando (gate), sem tick baixar fora da janela/Wi-Fi.
+     */
+    fun applyLinkRefresh(
+        id: String,
+        newUrl: String,
+        restartFromZero: Boolean,
+        onDone: (Boolean) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = try {
+                if (isSegmentDownloadId(id)) {
+                    val kind = if (isDashDownloadId(id)) "DASH" else "HLS"
+                    throw IllegalStateException(
+                        "Atualizar o link não vale para vídeo $kind. " +
+                            "Exclua este item e baixe de novo pela página."
+                    )
+                }
+                val current = _state.value.downloads
+                    .firstOrNull { it.id == id }
+                if (current != null &&
+                    current.status != "FAILED" &&
+                    current.status != "PAUSED"
+                ) {
+                    throw IllegalStateException(
+                        "Pause o download antes de atualizar o link."
+                    )
+                }
+                val ctx = appContext
+                val gateBlock = ctx?.let {
+                    AutomationRuntime.gateBlockFor(
+                        it, httpItemKey(id), isTorrent = false
+                    )
+                }
+                if (restartFromZero) {
+                    repo.updateUrlRestart(
+                        id, newUrl, startPaused = gateBlock != null
+                    )
+                } else {
+                    repo.updateUrl(
+                        id, newUrl, startPaused = gateBlock != null
+                    )
+                }
+                if (ctx != null && gateBlock != null) {
+                    AutomationRuntime.markHeld(
+                        ctx, httpItemKey(id), gateBlock
+                    )
+                }
+                true
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(
+                        message = if (
+                            t.message?.startsWith("Atualizar o link") ==
+                            true ||
+                            t.message?.startsWith("Pause o download") ==
+                            true
+                        ) {
+                            SegmentRuntime.humanHlsError(t)
+                        } else {
+                            humanizeError(t, UserAction.UPDATE_URL)
+                        }
+                    )
+                }
+                false
+            }
+            withContext(Dispatchers.Main) { onDone(ok) }
+        }
+    }
 
     fun loadChunkMap(id: String) {
         // HLS/DASH não têm mapa de chunks do motor: o detalhe mostra
@@ -1401,6 +1584,14 @@ class FluxViewModel(
                     throw t
                 } catch (_: Throwable) {
                 }
+                if (settingsApplied) {
+                    // Modo/espera antigos são deste aparelho e não
+                    // vieram no backup: limpar e reavaliar já com
+                    // as regras restauradas.
+                    appContext?.let {
+                        AutomationRuntime.onBackupRestored(it)
+                    }
+                }
                 var togglesApplied = false
                 try {
                     AdBlockFilterStore.setEnabled(backup.adBlockEnabled)
@@ -1530,6 +1721,30 @@ class FluxViewModel(
                 repo.setLimits(s.maxConcurrent, s.globalSpeedBps, s.proxy.ifBlank { null })
             }
         }
+        // Regra de automação mudou: segurar/retomar já, sem esperar
+        // o próximo snapshot ou a borda da janela.
+        if (before.automationEnabled != s.automationEnabled ||
+            before.automationStartMinute != s.automationStartMinute ||
+            before.automationEndMinute != s.automationEndMinute ||
+            before.batteryGuardEnabled != s.batteryGuardEnabled ||
+            before.batteryThresholdPercent !=
+            s.batteryThresholdPercent ||
+            before.wifiOnly != s.wifiOnly
+        ) {
+            appContext?.let {
+                AutomationRuntime.evaluateSoon(it, force = true)
+            }
+        }
+    }
+
+    /** Modo de automação por download (detalhe/menu do card). */
+    fun setAutomationMode(key: String, mode: ItemAutomationMode) {
+        appContext?.let { AutomationRuntime.setMode(it, key, mode) }
+    }
+
+    /** "Baixar agora" de item esperando janela/bateria. */
+    fun downloadNow(key: String) {
+        appContext?.let { AutomationRuntime.resumeNow(it, key) }
     }
 
     /**
@@ -1657,22 +1872,36 @@ class FluxViewModel(
     ): Result<String> {
         return try {
             val s = store.current
-            Result.success(
-                withContext(Dispatchers.IO) {
-                    repo.add(
-                        url = url,
-                        fileName = fileName,
-                        connections = connections,
-                        priority = priority,
-                        perItemSpeedBps = perItemSpeedBps,
-                        expectedSha256 = expectedSha256,
-                        headers = headers,
-                        scheduledAtMs = scheduledAtMs,
-                        proxy = proxy ?: s.proxy.ifBlank { null },
-                        safTreeUri = s.safTreeUri
-                    )
-                }
-            )
+            val ctx = appContext
+            // Gate de automação: fora da regra nasce PAUSED
+            // esperando (agendamento futuro já nasce parado).
+            val gateBlock = if (
+                ctx != null &&
+                scheduledAtMs <= System.currentTimeMillis()
+            ) {
+                AutomationRuntime.gateBlockForNew(ctx, isTorrent = false)
+            } else {
+                null
+            }
+            val id = withContext(Dispatchers.IO) {
+                repo.add(
+                    url = url,
+                    fileName = fileName,
+                    connections = connections,
+                    priority = priority,
+                    perItemSpeedBps = perItemSpeedBps,
+                    expectedSha256 = expectedSha256,
+                    headers = headers,
+                    scheduledAtMs = scheduledAtMs,
+                    proxy = proxy ?: s.proxy.ifBlank { null },
+                    safTreeUri = s.safTreeUri,
+                    startPaused = gateBlock != null
+                )
+            }
+            if (ctx != null && gateBlock != null) {
+                AutomationRuntime.markHeld(ctx, httpItemKey(id), gateBlock)
+            }
+            Result.success(id)
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
@@ -1756,7 +1985,9 @@ class FluxViewModel(
                         success++
                         continue
                     }
-                    repo.add(
+                    val gateBlock = AutomationRuntime
+                        .gateBlockForNew(context, isTorrent = false)
+                    val newId = repo.add(
                         url = url,
                         fileName = com.deividpapps.fluxdl.data.sanitizeFileName(
                             com.deividpapps.fluxdl.data.fileNameFromUrl(url)
@@ -1768,8 +1999,14 @@ class FluxViewModel(
                         headers = emptyMap(),
                         scheduledAtMs = 0L,
                         proxy = s.proxy.ifBlank { null },
-                        safTreeUri = s.safTreeUri
+                        safTreeUri = s.safTreeUri,
+                        startPaused = gateBlock != null
                     )
+                    if (gateBlock != null) {
+                        AutomationRuntime.markHeld(
+                            context, httpItemKey(newId), gateBlock
+                        )
+                    }
                     success++
                 } catch (t: CancellationException) {
                     throw t

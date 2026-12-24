@@ -2,10 +2,7 @@ package com.deividpapps.fluxdl.service
 
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 import com.deividpapps.fluxdl.core.DownloadListener
 import com.deividpapps.fluxdl.core.DownloadSnapshot
@@ -14,7 +11,9 @@ import com.deividpapps.fluxdl.data.DownloadRepository
 import com.deividpapps.fluxdl.data.EngineRepository
 import com.deividpapps.fluxdl.data.OutputTargets
 import com.deividpapps.fluxdl.data.SettingsStore
-import com.deividpapps.fluxdl.data.wifiResumeRetryDelayMs
+import com.deividpapps.fluxdl.data.httpItemKey
+import com.deividpapps.fluxdl.data.shouldAutoResume
+import com.deividpapps.fluxdl.data.shouldForceEvaluateOnSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,21 +77,6 @@ object DownloadRuntime {
     // pause/cancel durante o delete) nunca ressuscita o fantasma.
     // Id é UUID único, nunca reusado; teto evita crescer sem limite.
     private val removedIds = linkedSetOf<String>()
-    private val wifiPausedIds = mutableSetOf<String>()
-
-    // Retry da retomada por Wi-Fi (rodada 4): falhas seguidas e
-    // instante da próxima tentativa por id (relógio MONOTÔNICO,
-    // SystemClock.elapsedRealtime — rodada 5: currentTimeMillis é
-    // relógio de parede e um ajuste para trás atrasava a retomada
-    // pelo tamanho do ajuste), sempre sob o lock de
-    // wifiPausedIds. Falha permanente (grant SAF revogado) retentava
-    // a cada 10 s para sempre segurando esse lock (atrasando
-    // pausa/cancel manual) e logando; agora backoff com teto e
-    // desistência após 20 tentativas (wifiResumeRetryDelayMs) —
-    // o item fica PAUSED p/ retomada manual.
-    private val wifiResumeFailures = mutableMapOf<String, Int>()
-    private val wifiResumeNextTryElapsedMs = mutableMapOf<String, Long>()
-
     // Terminais já tratados (markComplete/markFailed): snapshot
     // COMPLETED/FAILED repetido não refaz IPC no MediaStore.
     // terminalInFlightIds (mesmo lock) evita loops de retry
@@ -212,10 +196,53 @@ object DownloadRuntime {
                 publishLocked()
             }
             applySettingsLimits()
-            // O motor já recolocou na fila o que estava DOWNLOADING.
-            // Refornecemos os fds dos itens de mídia/SAF aguardando destino.
+            // Gate de automação ANTES de retomar qualquer coisa: o
+            // motor recolocou DOWNLOADING na fila e o agendador dele
+            // claimaria QUEUED bloqueado/segurado. Pausar já (antes
+            // do primeiro tick, 400 ms) e marcar espera; quem retoma
+            // quando liberar é a avaliação.
+            // SCHEDULED entra no gate: vencido claimaria no
+            // primeiro tick e baixaria fora da regra até a
+            // avaliação; pausar+segurar aqui fecha o boot (retomar
+            // depois restaura SCHEDULED se ainda é futuro).
+            val gateBlocks = AutomationRuntime.gateBlocksFor(
+                appContext,
+                initial.filter {
+                    it.status == "QUEUED" || it.status == "SCHEDULED"
+                }.map { httpItemKey(it.id) to false }
+            )
+            val heldKeys = settingsStore?.current
+                ?.automationHeldKeys ?: emptySet()
             for (snap in initial) {
-                if (snap.status == "QUEUED") {
+                if (snap.status != "QUEUED" &&
+                    snap.status != "SCHEDULED"
+                ) {
+                    continue
+                }
+                val key = httpItemKey(snap.id)
+                val block = gateBlocks[key]
+                if (block != null || key in heldKeys) {
+                    runCatching { created.pauseDownload(snap.id) }
+                        .onFailure { err ->
+                            Log.w(
+                                "FluxDL",
+                                "gate de automação no init falhou " +
+                                    "para ${snap.id}",
+                                err
+                            )
+                        }
+                    if (block != null) {
+                        AutomationRuntime.markHeld(appContext, key, block)
+                    }
+                }
+            }
+            // Refornecemos os fds dos itens de mídia/SAF aguardando
+            // destino — só quem pode baixar agora.
+            for (snap in initial) {
+                if (snap.status == "QUEUED" &&
+                    httpItemKey(snap.id) !in gateBlocks &&
+                    httpItemKey(snap.id) !in heldKeys
+                ) {
                     val fd = targets?.openFd(snap.outputUri) ?: -1
                     try {
                         runCatching {
@@ -232,7 +259,7 @@ object DownloadRuntime {
                     }
                 }
             }
-            startWifiWatcher(appContext)
+            AutomationRuntime.start(appContext)
             _engineState.value = EngineState.READY
             Log.i("FluxDL", "Motor Rust iniciado com ${initial.size} download(s)")
         } catch (t: Throwable) {
@@ -272,11 +299,9 @@ object DownloadRuntime {
             snapshots = _snapshots,
             onDeleted = { id -> removeSnapshot(id) },
             onManualPauseOrCancel = { id ->
-                synchronized(wifiPausedIds) {
-                    wifiPausedIds.remove(id)
-                    wifiResumeFailures.remove(id)
-                    wifiResumeNextTryElapsedMs.remove(id)
-                }
+                // Pausa/cancelamento manual vence a automação: o
+                // item sai da espera e não retoma sozinho.
+                AutomationRuntime.clearHeld(appContext, httpItemKey(id))
             }
         )
     }
@@ -307,11 +332,26 @@ object DownloadRuntime {
     }
 
     private fun onSnapshotInternal(context: Context, snapshot: DownloadSnapshot) {
-        synchronized(byId) {
+        val previousStatus = synchronized(byId) {
             if (snapshot.id in removedIds) return
+            val previous = byId[snapshot.id]?.status
             byId[snapshot.id] = snapshot
             publishLocked()
+            previous
         }
+        // Widget/automação com freio próprio: snapshot de progresso
+        // não vira repostagem nem avaliação a cada 250 ms. Exceção:
+        // agendamento único vencido claimado (SCHEDULED →
+        // DOWNLOADING/QUEUED) avalia já, sem o freio de 5 s —
+        // fora da regra ele baixaria até a avaliação pausar
+        // (resíduo de instantes declarado no README/Configurações).
+        FluxWidgetUpdater.updateSoon(context)
+        AutomationRuntime.evaluateSoon(
+            context,
+            force = shouldForceEvaluateOnSnapshot(
+                previousStatus, snapshot.status
+            )
+        )
         // MediaStore/IPC fora da thread de callback do Rust: bloquear ela
         // atrasava os próximos snapshots de progresso. Mas snapshot de
         // progresso comum (~250 ms/download) não lança coroutine só para
@@ -439,10 +479,8 @@ object DownloadRuntime {
             if (existed) publishLocked()
             existed
         }
-        synchronized(wifiPausedIds) {
-            wifiPausedIds.remove(id)
-            wifiResumeFailures.remove(id)
-            wifiResumeNextTryElapsedMs.remove(id)
+        appContext?.let {
+            AutomationRuntime.clearItem(it, httpItemKey(id))
         }
         if (removed) {
             // Último pendente excluído: background pode parar já.
@@ -469,10 +507,20 @@ object DownloadRuntime {
         val settings = settingsStore?.current ?: return
         if (!settings.autoResume) return
         val repo = repository(context)
+        val held = settings.automationHeldKeys
+        val blocks = AutomationRuntime.gateBlocksFor(
+            context,
+            _snapshots.value.map { httpItemKey(it.id) to false }
+        )
         for (snap in _snapshots.value) {
-            val should = snap.status == "QUEUED" ||
-                (includePaused && snap.status == "PAUSED") ||
-                (includePaused && snap.status == "FAILED")
+            val key = httpItemKey(snap.id)
+            val should = shouldAutoResume(
+                status = snap.status,
+                held = key in held,
+                block = blocks[key],
+                includePaused = includePaused,
+                autoResume = settings.autoResume
+            )
             if (should) {
                 runCatching { repo.resume(snap.id) }.onFailure { e ->
                     Log.w("FluxDL", "resumeIncomplete falhou para ${snap.id}", e)
@@ -502,6 +550,11 @@ object DownloadRuntime {
         // Torrent/HLS ativos também mantêm o processo vivo (frentes
         // separadas, mesmo mecanismo de background — sem duplicar
         // FGS/job).
+        // Item só esperando janela/Wi-Fi/bateria NÃO segura job/FGS:
+        // esperar não é transferir (dataSync tem teto). Alarme da
+        // janela, receiver do carregador e NetworkCallback cobrem
+        // a retomada; a notificação de espera aparece enquanto há
+        // trabalho de verdade rodando.
         val anyPending = _snapshots.value.any { isPendingStatus(it.status) } ||
             TorrentRuntime.hasActive.value ||
             SegmentRuntime.hasActive.value
@@ -541,6 +594,10 @@ object DownloadRuntime {
         }
     }
 
+    /** Itens esperando janela/Wi-Fi/bateria (notificação/job). */
+    fun waitingAutomationCount(): Int =
+        settingsStore?.current?.automationHeldKeys?.size ?: 0
+
     fun stopBackground(context: Context) {
         val appContext = context.applicationContext
         DownloadJobService.cancel(appContext)
@@ -553,148 +610,4 @@ object DownloadRuntime {
         }
     }
 
-    // ---------- Somente Wi-Fi ----------
-
-    // Só é chamado pelo dono da reivindicação de init: flag simples basta.
-    private var wifiWatcherStarted = false
-
-    private fun startWifiWatcher(context: Context) {
-        if (wifiWatcherStarted) return
-        wifiWatcherStarted = true
-        scope.launch {
-            while (true) {
-                delay(10_000)
-                evaluateWifi(context)
-            }
-        }
-    }
-
-    private fun evaluateWifi(context: Context) {
-        val settings = settingsStore?.current ?: return
-        val e = engine ?: return
-        // Sem "somente Wi-Fi" e ninguém pausado por ele: nada a fazer
-        // (nem IPC de rede a cada 10 s para sempre).
-        val hasWifiPaused = synchronized(wifiPausedIds) {
-            wifiPausedIds.isNotEmpty()
-        }
-        if (!settings.wifiOnly && !hasWifiPaused) return
-        val onWifi = isOnWifi(context)
-        if (settings.wifiOnly && !onWifi) {
-            synchronized(wifiPausedIds) {
-                for (snap in _snapshots.value) {
-                    if (snap.status == "DOWNLOADING") {
-                        val paused = runCatching {
-                            e.pauseDownload(snap.id)
-                        }.onFailure { err ->
-                            Log.w("FluxDL", "pausa por Wi-Fi falhou para ${snap.id}", err)
-                        }.isSuccess
-                        if (paused) {
-                            wifiPausedIds.add(snap.id)
-                            // Episódio novo zera o orçamento SEMPRE,
-                            // mesmo com o id já no conjunto (rodada
-                            // 5): id presente + status DOWNLOADING
-                            // significa que ele saiu do PAUSED por
-                            // fora (retomada manual) e está sendo
-                            // re-pausado — herdar falhas/nextTry do
-                            // episódio anterior fazia desistir cedo.
-                            // Snapshot atrasado repetindo a pausa do
-                            // mesmo episódio só zera contadores que
-                            // ainda não começaram (tentativas só
-                            // acontecem com Wi-Fi de volta, quando o
-                            // status já é PAUSED e este ramo não roda).
-                            wifiResumeFailures.remove(snap.id)
-                            wifiResumeNextTryElapsedMs.remove(snap.id)
-                        }
-                    }
-                }
-            }
-        } else if (onWifi || !settings.wifiOnly) {
-            // Wi-Fi voltou (ou o usuário desligou "somente Wi-Fi"):
-            // retoma SÓ quem continua PAUSED. Checagem + resume sob o
-            // MESMO lock que pausa/cancelamento manual usa para tirar
-            // o id da lista (onManualPauseOrCancel roda antes da ação
-            // no motor): sem isso havia janela snapshot->resume em
-            // que um cancel manual no meio era ressuscitado pelo
-            // resume (o motor aceita CANCELLED p/ o toque manual).
-            // Com o lock, ou o manual tirou o id antes (não retoma),
-            // ou ele espera e a ação dele é a última palavra. O motor
-            // ainda recusa resume de COMPLETED (defesa em
-            // profundidade p/ snapshot atrasado). Segurar o lock
-            // durante o resume só atrasa pausa/cancel em IO, nunca a
-            // main; o callback de snapshot não pega este lock.
-            val repo = repository(context)
-            synchronized(wifiPausedIds) {
-                // Id só sai da lista após resume com sucesso (ou se
-                // não está mais PAUSED: ação manual/exclusão já
-                // decidiu). Limpar tudo antes (como era) fazia uma
-                // falha transitória — fd SAF indisponível no
-                // requiredFd — nunca ser retentada: o download
-                // ficava pausado com Wi-Fi de volta. Mantido na
-                // lista, retenta com backoff (10 s dobrando até
-                // 5 min, teto de 20 tentativas — rodada 4): falha
-                // permanente não retenta a cada 10 s para sempre
-                // segurando este lock e logando. Ao desistir, o id
-                // sai da lista e o item fica PAUSED p/ retomada
-                // manual; pausa/cancel manual e exclusão tiram o id
-                // pelos caminhos próprios.
-                // Monotônico: ajuste do relógio de parede não
-                // atrasa nem antecipa a próxima tentativa.
-                val nowMs = SystemClock.elapsedRealtime()
-                for (id in wifiPausedIds.toList()) {
-                    val status = _snapshots.value
-                        .firstOrNull { it.id == id }?.status
-                    if (status != "PAUSED") {
-                        wifiPausedIds.remove(id)
-                        wifiResumeFailures.remove(id)
-                        wifiResumeNextTryElapsedMs.remove(id)
-                        continue
-                    }
-                    if (nowMs < (wifiResumeNextTryElapsedMs[id] ?: 0L)) continue
-                    val resumeResult = runCatching { repo.resume(id) }
-                    if (resumeResult.isSuccess) {
-                        wifiPausedIds.remove(id)
-                        wifiResumeFailures.remove(id)
-                        wifiResumeNextTryElapsedMs.remove(id)
-                    } else {
-                        val failures = (wifiResumeFailures[id] ?: 0) + 1
-                        val delayMs = wifiResumeRetryDelayMs(failures)
-                        if (delayMs == null) {
-                            Log.w(
-                                "FluxDL",
-                                "retomada por Wi-Fi desistiu para $id " +
-                                    "após $failures falhas; fica pausado"
-                            )
-                            wifiPausedIds.remove(id)
-                            wifiResumeFailures.remove(id)
-                            wifiResumeNextTryElapsedMs.remove(id)
-                        } else {
-                            // Log só na 1ª falha e ao desistir: as
-                            // intermediárias são o mesmo erro.
-                            if (failures == 1) {
-                                Log.w(
-                                    "FluxDL",
-                                    "retomada por Wi-Fi falhou para $id; " +
-                                        "retentando com backoff",
-                                    resumeResult.exceptionOrNull()
-                                )
-                            }
-                            wifiResumeFailures[id] = failures
-                            wifiResumeNextTryElapsedMs[id] = nowMs + delayMs
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun isOnWifi(context: Context): Boolean {
-        return try {
-            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        } catch (_: Exception) {
-            false
-        }
-    }
 }

@@ -68,7 +68,13 @@ data class UnifiedItem(
      * nomeia os dois arquivos que sairiam — sem este campo a
      * Home apagava o áudio sem dizer o nome dele.
      */
-    val secondaryFileName: String? = null
+    val secondaryFileName: String? = null,
+    /**
+     * Segurado pela automação esperando janela/Wi-Fi/bateria
+     * (status PAUSED por dentro, espera honesta por fora: o card
+     * mostra o motivo, nunca "pausado" genérico nem erro).
+     */
+    val automationBlock: AutomationBlock? = null
 ) {
     val percent: Float
         get() = when {

@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.AutomationBlock
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.progressFraction
@@ -118,7 +119,10 @@ fun statusIcon(status: String): ImageVector = when (status) {
 
 /** Chip de status theme-aware, com ícone e transição de cor entre estados. */
 @Composable
-fun StatusChip(status: String) {
+fun StatusChip(
+    status: String,
+    automationBlock: AutomationBlock? = null
+) {
     val scheme = MaterialTheme.colorScheme
     val (bgTarget, fgTarget) = when (status) {
         "DOWNLOADING", "VERIFYING", "LIVE", "INITIALIZING", "SEEDING" ->
@@ -126,6 +130,8 @@ fun StatusChip(status: String) {
         "COMPLETED", "FINISHED" -> scheme.secondaryContainer to scheme.onSecondaryContainer
         "FAILED", "ERROR" -> scheme.errorContainer to scheme.onErrorContainer
         "PAUSED" -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        // Esperando automação usa o mesmo papel do pausado; o
+        // rótulo/ícone é que dizem o motivo (cor nunca é o único sinal).
         else -> scheme.surfaceVariant to scheme.onSurfaceVariant
     }
     // Fundo animado lido só na fase de desenho (drawBehind): mudar de
@@ -148,14 +154,24 @@ fun StatusChip(status: String) {
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Icon(
-                imageVector = statusIcon(status),
+                imageVector = if (automationBlock != null) {
+                    Icons.Filled.Schedule
+                } else {
+                    statusIcon(status)
+                },
                 contentDescription = null,
                 tint = fg,
                 modifier = Modifier.size(14.dp)
             )
             Spacer(Modifier.width(4.dp))
             Text(
-                text = stringResource(statusResId(status)),
+                text = stringResource(
+                    if (automationBlock != null) {
+                        automationBlockLabelRes(automationBlock)
+                    } else {
+                        statusResId(status)
+                    }
+                ),
                 color = fg,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,

@@ -154,6 +154,65 @@ pausa antes do próximo pedaço; o pedido já em voo pode terminar).
   histórico e guias ficam fora de propósito), com prévia informada
   antes de aplicar.
 
+### Automação, widget e link expirado
+
+- **Agendamento recorrente** (Configurações → Automação): janela
+  diária de horário (pode cruzar a meia-noite, ex.: 00h–06h) no
+  horário local do aparelho, integrada ao somente-Wi-Fi e à pausa
+  por bateria baixa com limiar configurável (retoma ao carregar).
+  Cada download pode seguir as regras, baixar só na janela ou
+  baixar a qualquer hora (o somente-Wi-Fi continua valendo). Fora
+  das condições o item fica visível como "aguardando
+  janela/Wi-Fi/bateria" na mesma lista — nunca some nem falha — e
+  pausa manual nunca é desfeita pela automação, "baixar agora"
+  ignora janela/bateria mas nunca o somente-Wi-Fi, e download
+  novo/link atualizado fora da regra nasce esperando sem baixar
+  fora dela. Torrent segue janela/bateria, mas não o
+  somente-Wi-Fi. Limite honesto: o Android/fabricante pode atrasar
+  a retomada (economia de bateria); sem permissão de alarme exato,
+  a volta acontece na borda da janela, ao ligar o carregador ou ao
+  abrir o FluxDL (espera só de Wi-Fi, com o processo morto, retoma
+  ao abrir o app; torrent ativo na morte do processo pode trocar
+  dados por instantes ao restaurar a sessão, até a avaliação
+  pausar; agendamento único que vence fora da regra é segurado
+  antes do vencimento quando a avaliação o vê, mas se vencer no
+  instante em que a regra liga ou o processo volta, pode baixar
+  por instantes até a avaliação imediata pausar). Esperar não
+  segura serviço em primeiro plano. Modos por download, esperas e
+  registros internos de cancelamento têm teto de 512 itens cada:
+  acima disso, modos são cortados em ordem alfabética da chave,
+  esperas são cortadas sem critério de idade e registros de
+  cancelamento descartam os mais antigos (com registro no log) —
+  na prática, só com centenas de downloads esperando ao mesmo
+  tempo. Se a carga dos vídeos em partes (HLS/DASH) falhar de
+  forma transitória ao abrir, a lista de segmentos não é tratada
+  como definitiva nessa sessão: esperas órfãs de HLS/DASH não são
+  podadas até fechar e reabrir o FluxDL (espera válida não some
+  por isso; é o lado seguro).
+- **Widget da tela inicial**: resumo agregado (ativos, fila,
+  esperando automação, pausados e velocidade total), sem nome de
+  arquivo nem link, com Pausar tudo/Retomar tudo (retomar não fura
+  a automação nem o somente-Wi-Fi) e toque para abrir o app.
+  Atualiza por mudança de estado, sem polling (snapshot de
+  progresso tem freio curto antes de computar o resumo); após a
+  morte do processo mostra o último resumo real e sobe os motores
+  persistidos — o resumo persistido só é sobrescrito quando os
+  três motores (HTTP, segmentos e torrent) listam sem erro; se
+  algum falhar ao subir, o último resumo real fica guardado em
+  vez de ser trocado por um parcial.
+- **Link expirado** (HTTP): erro 403/410/assinatura vencida ganha
+  "Atualizar link" guiado no card/detalhe. O link novo é conferido
+  antes: o progresso só é mantido com prova de mesmo arquivo
+  (mesmo tamanho e ETag forte igual ou Last-Modified igual; ETag
+  fraco não prova byte a byte); sem prova, o
+  FluxDL avisa o risco e oferece recomeçar do zero — nunca mistura
+  versões em silêncio. Custo declarado: servidor que só oferece
+  ETag fraco e nenhum Last-Modified que confira (ou nenhum
+  validador) não permite manter o progresso com segurança — o
+  caminho é recomeçar do zero pelo link novo, perdendo o já
+  baixado, ou cancelar e manter o download como está.
+  Torrent/HLS/DASH não têm atualizar link.
+
 ## Instalação
 
 > **Estado honesto:** ainda **não há release pública** nem publicação

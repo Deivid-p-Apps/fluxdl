@@ -58,6 +58,16 @@ object TorrentRuntime {
     private val activity =
         mutableMapOf<String, TorrentActivityState>()
 
+    private val _listedOk = MutableStateFlow(false)
+
+    /**
+     * Última listagem da sessão deu certo (ou não há torrent
+     * persistido: vazio autoritativo). Falha de listagem/restauração
+     * volta a false: snapshot vazio por erro não prova ausência —
+     * poda de espera e widget não confiam nele.
+     */
+    val listedOk: StateFlow<Boolean> = _listedOk.asStateFlow()
+
     private val _hasActive = MutableStateFlow(false)
     /** Torrent baixando/semeando: FGS/job não podem encerrar. */
     val hasActive: StateFlow<Boolean> = _hasActive.asStateFlow()
@@ -132,8 +142,11 @@ object TorrentRuntime {
                     }
                     _snapshots.value = list
                     _loadError.value = null
+                    _listedOk.value = true
                     val active = list.any { isTorrentActive(it.status) }
                     _hasActive.value = active
+                    FluxWidgetUpdater.updateSoon(context)
+                    AutomationRuntime.evaluateSoon(context)
                     if (active) DownloadRuntime.ensureBackground(context)
                 }
                 .onFailure {
@@ -145,6 +158,7 @@ object TorrentRuntime {
                     // pelo snapshot do combine).
                     _hasActive.value = false
                     _snapshots.value = emptyList()
+                    _listedOk.value = false
                 }
         }
     }
@@ -173,21 +187,42 @@ object TorrentRuntime {
      * Retomada após boot/morte do processo: só sobe a sessão se já
      * existe persistência (quem nunca usou torrent não paga nada).
      */
-    fun startIfPersisted(context: Context): kotlinx.coroutines.Job {
+    fun startIfPersisted(
+        context: Context,
+        gateAfterRestore: Boolean = true
+    ): kotlinx.coroutines.Job {
         val app = context.applicationContext
         return scope.launch {
             // Checagem de persistência em IO, nunca na main thread
             // (Application.onCreate chama isto a cada abertura).
-            if (!hasPersistedTorrents(app)) return@launch
+            if (!hasPersistedTorrents(app)) {
+                // Sem persistido e sem sessão: vazio autoritativo.
+                if (synchronized(lock) { engine } == null) {
+                    _listedOk.value = true
+                }
+                return@launch
+            }
             _loading.value = true
             runCatching { engine(app) }
                 .onFailure {
                     Log.w("FluxDL", "torrent restore falhou", it)
                     _loadError.value =
                         com.deividpapps.fluxdl.data.torrentErrorText(it)
+                    _listedOk.value = false
                 }
             refreshNow(app)
             _loading.value = false
+            // Gate pós-restore: a sessão librqbit retoma torrent que
+            // estava vivo na morte do processo; avaliar já pausa o
+            // bloqueado/segurado antes de qualquer ensureBackground.
+            // (Quem já chama de dentro da avaliação passa false: ela
+            // mesma pausa logo em seguida, sem recursão no mutex.)
+            if (gateAfterRestore) {
+                runCatching { AutomationRuntime.evaluate(app) }
+                    .onFailure {
+                        Log.w("FluxDL", "gate torrent pós-restore falhou", it)
+                    }
+            }
             if (_hasActive.value) {
                 DownloadRuntime.ensureBackground(app, force = true)
             }
@@ -227,6 +262,7 @@ object TorrentRuntime {
                     !hasPersistedTorrents(app)
                 ) {
                     _snapshots.value = emptyList()
+                    _listedOk.value = true
                     return@launch
                 }
                 _loading.value = true
@@ -235,6 +271,7 @@ object TorrentRuntime {
                         Log.w("FluxDL", "torrent engine falhou", it)
                         _loadError.value =
                             com.deividpapps.fluxdl.data.torrentErrorText(it)
+                        _listedOk.value = false
                     }
                 refreshNow(app)
                 _loading.value = false
@@ -259,17 +296,51 @@ object TorrentRuntime {
         onlyFiles: List<Int>,
         startPaused: Boolean
     ): TorrentSnapshot = withContext(Dispatchers.IO) {
-        val snap = engine(context).add(source, torrentBytes, onlyFiles, startPaused)
-        refreshNow(context.applicationContext)
+        val app = context.applicationContext
+        // Gate de automação na adição: fora da janela/bateria nasce
+        // pausado esperando (torrent não segue somente Wi-Fi).
+        val gateBlock = AutomationRuntime.gateBlockForNew(app, true)
+        val snap = engine(context).add(
+            source, torrentBytes, onlyFiles,
+            startPaused || gateBlock != null
+        )
+        refreshNow(app)
+        if (gateBlock != null && !startPaused) {
+            val key = com.deividpapps.fluxdl.data.torrentItemKey(snap.id)
+            // Re-add de item ANYTIME: bloqueio real é null e a
+            // avaliação retoma; só marca espera se bloqueado de fato.
+            val realBlock = AutomationRuntime.gateBlockFor(app, key, true)
+            if (realBlock != null) {
+                AutomationRuntime.markHeld(app, key, realBlock)
+            } else {
+                AutomationRuntime.evaluateSoon(app, force = true)
+            }
+        }
         snap
     }
 
-    suspend fun pause(context: Context, id: Long) = io(context) { it.pause(id) }
+    suspend fun pause(
+        context: Context,
+        id: Long,
+        manual: Boolean = true
+    ) {
+        // Pausa da automação não limpa a espera que ela cria.
+        if (manual) {
+            AutomationRuntime.clearHeld(
+                context, com.deividpapps.fluxdl.data.torrentItemKey(id)
+            )
+        }
+        io(context) { it.pause(id) }
+    }
 
     suspend fun resume(context: Context, id: Long) = io(context) { it.resume(id) }
 
-    suspend fun delete(context: Context, id: Long, deleteFiles: Boolean) =
+    suspend fun delete(context: Context, id: Long, deleteFiles: Boolean) {
+        AutomationRuntime.clearItem(
+            context, com.deividpapps.fluxdl.data.torrentItemKey(id)
+        )
         io(context) { it.delete(id, deleteFiles) }
+    }
 
     suspend fun updateOnlyFiles(context: Context, id: Long, onlyFiles: List<Int>) =
         io(context) { it.updateOnlyFiles(id, onlyFiles) }

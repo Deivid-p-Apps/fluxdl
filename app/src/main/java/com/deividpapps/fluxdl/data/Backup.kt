@@ -41,7 +41,14 @@ data class BackupSettings(
     val torrentSeed: Boolean = true,
     val torrentDownloadBps: Long = 0L,
     val torrentUploadBps: Long = 0L,
-    val clipboardCapture: Boolean = true
+    val clipboardCapture: Boolean = true,
+    // Automação global viaja; modo por download e itens segurados
+    // são deste aparelho/downloads e ficam fora (como fixados).
+    val automationEnabled: Boolean = false,
+    val automationStartMinute: Int = 0,
+    val automationEndMinute: Int = 6 * 60,
+    val batteryGuardEnabled: Boolean = false,
+    val batteryThresholdPercent: Int = 20
 )
 
 /** Lista de filtros por endereço: conteúdo é baixado na restauração
@@ -96,7 +103,12 @@ fun backupSettingsFrom(settings: AppSettings): BackupSettings = BackupSettings(
     torrentSeed = settings.torrentSeed,
     torrentDownloadBps = settings.torrentDownloadBps,
     torrentUploadBps = settings.torrentUploadBps,
-    clipboardCapture = settings.clipboardCapture
+    clipboardCapture = settings.clipboardCapture,
+    automationEnabled = settings.automationEnabled,
+    automationStartMinute = settings.automationStartMinute,
+    automationEndMinute = settings.automationEndMinute,
+    batteryGuardEnabled = settings.batteryGuardEnabled,
+    batteryThresholdPercent = settings.batteryThresholdPercent
 )
 
 /** Monta o backup do estado atual, já saneado e sem segredo. */
@@ -226,6 +238,11 @@ fun applyBackupSettings(
             torrentDownloadBps = s.torrentDownloadBps,
             torrentUploadBps = s.torrentUploadBps,
             clipboardCapture = s.clipboardCapture,
+            automationEnabled = s.automationEnabled,
+            automationStartMinute = s.automationStartMinute,
+            automationEndMinute = s.automationEndMinute,
+            batteryGuardEnabled = s.batteryGuardEnabled,
+            batteryThresholdPercent = s.batteryThresholdPercent,
             browserFavorites = encodeBrowserFavorites(backup.favorites)
         )
     )
@@ -349,7 +366,17 @@ private fun backupSettingValues(
         BackupSettingValue.Number(settings.torrentDownloadBps),
     "torrentUploadBps" to
         BackupSettingValue.Number(settings.torrentUploadBps),
-    "clipboardCapture" to BackupSettingValue.Bool(settings.clipboardCapture)
+    "clipboardCapture" to BackupSettingValue.Bool(settings.clipboardCapture),
+    "automationEnabled" to
+        BackupSettingValue.Bool(settings.automationEnabled),
+    "automationStartMinute" to
+        BackupSettingValue.Number(settings.automationStartMinute.toLong()),
+    "automationEndMinute" to
+        BackupSettingValue.Number(settings.automationEndMinute.toLong()),
+    "batteryGuardEnabled" to
+        BackupSettingValue.Bool(settings.batteryGuardEnabled),
+    "batteryThresholdPercent" to
+        BackupSettingValue.Number(settings.batteryThresholdPercent.toLong())
 )
 
 /** Chave canônica de lista instalada pra casar com a do backup
@@ -511,7 +538,12 @@ fun encodeBackup(rawBackup: FluxBackup): String {
         "\"torrentSeed\": ${s.torrentSeed}",
         "\"torrentDownloadBps\": ${s.torrentDownloadBps}",
         "\"torrentUploadBps\": ${s.torrentUploadBps}",
-        "\"clipboardCapture\": ${s.clipboardCapture}"
+        "\"clipboardCapture\": ${s.clipboardCapture}",
+        "\"automationEnabled\": ${s.automationEnabled}",
+        "\"automationStartMinute\": ${s.automationStartMinute}",
+        "\"automationEndMinute\": ${s.automationEndMinute}",
+        "\"batteryGuardEnabled\": ${s.batteryGuardEnabled}",
+        "\"batteryThresholdPercent\": ${s.batteryThresholdPercent}"
     )
     out.append(settingsFields.joinToString(",\n") { "    $it" })
     out.append("\n  },\n")
@@ -792,6 +824,21 @@ private fun decodeBackupSettings(obj: Map<*, *>): BackupSettings? {
         ) ?: return null,
         clipboardCapture = boolean(
             "clipboardCapture", defaults.clipboardCapture
+        ) ?: return null,
+        automationEnabled = boolean(
+            "automationEnabled", defaults.automationEnabled
+        ) ?: return null,
+        automationStartMinute = int(
+            "automationStartMinute", defaults.automationStartMinute
+        ) ?: return null,
+        automationEndMinute = int(
+            "automationEndMinute", defaults.automationEndMinute
+        ) ?: return null,
+        batteryGuardEnabled = boolean(
+            "batteryGuardEnabled", defaults.batteryGuardEnabled
+        ) ?: return null,
+        batteryThresholdPercent = int(
+            "batteryThresholdPercent", defaults.batteryThresholdPercent
         ) ?: return null
     )
 }

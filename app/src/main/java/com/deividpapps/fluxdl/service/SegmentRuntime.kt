@@ -203,6 +203,20 @@ object SegmentRuntime {
     /** Vídeo em partes pendente: FGS/job de background não podem encerrar. */
     val hasActive: StateFlow<Boolean> = _hasActive.asStateFlow()
 
+    private val _loadAuthoritative = MutableStateFlow(false)
+
+    /**
+     * Carga persistida concluída SEM falha transitória: só então a
+     * lista é autoritativa (poda de espera órfã e resumo do widget
+     * podem confiar na ausência). Carga parcial/falha de leitura
+     * mantém false — ausência aqui não é ausência de verdade. Não
+     * há nova tentativa nesta sessão (carga é uma vez por
+     * processo): false por falha transitória só volta a true ao
+     * fechar e reabrir o app, declarado no README.
+     */
+    val loadAuthoritative: StateFlow<Boolean> =
+        _loadAuthoritative.asStateFlow()
+
     /** Resultado da inspeção da playlist para a folha de qualidade. */
     data class InspectResult(
         val sourceUrl: String,
@@ -435,11 +449,19 @@ object SegmentRuntime {
         )
         job.cookieProvider = cookieProviderOrDefault(cookieProvider)
         job.dir.mkdirs()
+        // Gate de automação na adição: fora da regra nasce PAUSED
+        // esperando, sem worker baixar fora da janela/Wi-Fi.
+        val gateBlock = AutomationRuntime.gateBlockForNew(app, false)
+        if (gateBlock != null) job.status = "PAUSED"
         persist(job)
         synchronized(lock) { jobs[id] = job }
         publish()
-        startWorker(app, job)
-        DownloadRuntime.ensureBackground(app, force = true)
+        if (gateBlock != null) {
+            AutomationRuntime.markHeld(app, "hls:$id", gateBlock)
+        } else {
+            startWorker(app, job)
+            DownloadRuntime.ensureBackground(app, force = true)
+        }
         id
     }
 
@@ -562,11 +584,19 @@ object SegmentRuntime {
         )
         job.cookieProvider = cookieProviderOrDefault(cookieProvider)
         job.dir.mkdirs()
+        // Gate de automação na adição: fora da regra nasce PAUSED
+        // esperando, sem worker baixar fora da janela/Wi-Fi.
+        val gateBlock = AutomationRuntime.gateBlockForNew(app, false)
+        if (gateBlock != null) job.status = "PAUSED"
         persist(job)
         synchronized(lock) { jobs[id] = job }
         publish()
-        startWorker(app, job)
-        DownloadRuntime.ensureBackground(app, force = true)
+        if (gateBlock != null) {
+            AutomationRuntime.markHeld(app, "dash:$id", gateBlock)
+        } else {
+            startWorker(app, job)
+            DownloadRuntime.ensureBackground(app, force = true)
+        }
         id
     }
 
@@ -642,8 +672,16 @@ object SegmentRuntime {
         persist(job)
     }
 
-    fun pause(id: String) {
-        if (deferUntilLoaded(id) { pause(it) }) return
+    fun pause(id: String, manual: Boolean = true) {
+        // Pausa da automação (manual=false) não limpa a espera que
+        // ela mesma está criando; pausa do usuário limpa.
+        if (manual) {
+            appContext?.let { app ->
+                val prefix = if (isDashDownloadId(id)) "dash" else "hls"
+                AutomationRuntime.clearHeld(app, "$prefix:$id")
+            }
+        }
+        if (deferUntilLoaded(id) { pause(it, manual) }) return
         val job = synchronized(lock) { jobs[id] } ?: return
         synchronized(job.lock) {
             if (job.status !in setOf("QUEUED", "DOWNLOADING", "VERIFYING")) {
@@ -709,6 +747,10 @@ object SegmentRuntime {
     fun retry(id: String) = resume(id)
 
     fun cancel(id: String) {
+        appContext?.let { app ->
+            val prefix = if (isDashDownloadId(id)) "dash" else "hls"
+            AutomationRuntime.clearHeld(app, "$prefix:$id")
+        }
         if (deferUntilLoaded(id) { cancel(it) }) return
         val job = synchronized(lock) { jobs[id] } ?: return
         synchronized(job.lock) {
@@ -728,6 +770,10 @@ object SegmentRuntime {
      * (o item já saiu da lista), igual ao motor HTTP.
      */
     fun delete(id: String, deleteFile: Boolean) {
+        appContext?.let { app ->
+            val prefix = if (isDashDownloadId(id)) "dash" else "hls"
+            AutomationRuntime.clearItem(app, "$prefix:$id")
+        }
         // Pré-carga (notificação pós-morte): defere como pause/
         // resume em vez de no-op — senão o item excluído ressurgia
         // quando a carga terminava. A marca impede a auto-retomada
@@ -871,6 +917,7 @@ object SegmentRuntime {
                         "carga de vídeos em partes falhou (${e.javaClass.simpleName})"
                     )
                     synchronized(lock) { loaded = true }
+                    _loadAuthoritative.value = false
                 }
                 if (_hasActive.value) {
                     DownloadRuntime.ensureBackground(app, force = true)
@@ -885,8 +932,15 @@ object SegmentRuntime {
         synchronized(lock) {
             if (loaded) return
         }
+        var transientFailure = false
         val dirs = listOf(hlsRoot(app), dashRoot(app)).flatMap { root ->
-            root.listFiles()?.filter { it.isDirectory } ?: emptyList()
+            val listed = root.listFiles()
+            if (listed == null && root.exists()) {
+                // Pasta existe mas não listou: carga parcial, a
+                // ausência de um job não prova que ele sumiu.
+                transientFailure = true
+            }
+            listed?.filter { it.isDirectory } ?: emptyList()
         }
         val autoResume =
             DownloadRuntime.settingsStore?.current?.autoResume ?: true
@@ -909,6 +963,7 @@ object SegmentRuntime {
                 )
                 null
             } catch (e: Exception) {
+                transientFailure = true
                 // Leitura pode ser transitória (IO): mantém e tenta
                 // no próximo boot, sem apagar download recuperável.
                 Log.w(
@@ -941,7 +996,32 @@ object SegmentRuntime {
             }
             val shouldRun = !pendingDelete && job.status in
                 setOf("QUEUED", "DOWNLOADING", "VERIFYING")
-            if (shouldRun && proxyConfigured() &&
+            // Gate de automação na carga: bloqueado/segurado não
+            // inicia worker no boot/abertura; fica PAUSED esperando
+            // a avaliação liberar.
+            val gateKey = (if (isDashDownloadId(job.id)) {
+                "dash:"
+            } else {
+                "hls:"
+            }) + job.id
+            val gateBlock = if (shouldRun) {
+                AutomationRuntime.gateBlockFor(app, gateKey, false)
+            } else {
+                null
+            }
+            // VERIFYING é montagem local (sem rede): o gate não
+            // pausa no meio, mesmo bloqueado/segurado.
+            if (com.deividpapps.fluxdl.data.segmentGateShouldPause(
+                    job.status, gateBlock,
+                    AutomationRuntime.isHeld(gateKey)
+                )
+            ) {
+                job.status = "PAUSED"
+                persist(job)
+                if (gateBlock != null) {
+                    AutomationRuntime.markHeld(app, gateKey, gateBlock)
+                }
+            } else if (shouldRun && proxyConfigured() &&
                 job.segmentsDone < job.segments.size
             ) {
                 job.status = "PAUSED"
@@ -966,6 +1046,7 @@ object SegmentRuntime {
         // Só agora a carga terminou: join/ações deferidas enxergam
         // todos os jobs persistidos.
         synchronized(lock) { loaded = true }
+        _loadAuthoritative.value = !transientFailure
         publish()
     }
 
@@ -1847,6 +1928,10 @@ object SegmentRuntime {
         }
         _downloads.value = list
         _hasActive.value = list.any { isPendingStatus(it.status) }
+        appContext?.let { app ->
+            FluxWidgetUpdater.updateSoon(app)
+            AutomationRuntime.evaluateSoon(app)
+        }
     }
 
     private fun startWorker(app: Context, job: SegmentJob) {

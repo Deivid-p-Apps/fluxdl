@@ -2,6 +2,7 @@ package com.deividpapps.fluxdl
 
 import android.app.Application
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
+import com.deividpapps.fluxdl.service.AutomationRuntime
 import com.deividpapps.fluxdl.service.DownloadRuntime
 import com.deividpapps.fluxdl.service.SegmentRuntime
 import com.deividpapps.fluxdl.service.TorrentRuntime
@@ -20,5 +21,8 @@ class FluxApplication : Application() {
         TorrentRuntime.startIfPersisted(this)
         // HLS: segmentos já baixados sobrevivem à morte do processo.
         SegmentRuntime.startIfPersisted(this)
+        // Automação (janela/Wi-Fi/bateria) + widget: avaliação fora
+        // da main; sem regra ligada ela é só uma leitura barata.
+        AutomationRuntime.start(this)
     }
 }

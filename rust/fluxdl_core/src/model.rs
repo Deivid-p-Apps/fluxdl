@@ -23,6 +23,9 @@ pub struct DownloadSpec {
     pub proxy: Option<String>,
     /// Epoch ms em que pode começar (0 = agora).
     pub scheduled_at_ms: i64,
+    /// Nasce PAUSED (gate de automação: fora da janela/Wi-Fi o
+    /// download é criado esperando, sem o tick baixar fora da regra).
+    pub start_paused: bool,
 }
 
 /// Estado público de um download. É a fotografia enviada à interface

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SettingsBackupRestore
 import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material.icons.filled.Shield
@@ -50,7 +51,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Slider
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -84,6 +88,7 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AdBlockFilterStore
 import com.deividpapps.fluxdl.data.decodeBrowserHistory
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.formatMinuteOfDay
 import com.deividpapps.fluxdl.data.isDashDownloadId
 import com.deividpapps.fluxdl.data.isValidProxy
 import com.deividpapps.fluxdl.data.maskProxyForDisplay
@@ -95,6 +100,7 @@ import kotlinx.coroutines.withContext
 enum class SettingsCategory(val titleRes: Int, val icon: ImageVector) {
     APPEARANCE(R.string.appearance, Icons.Filled.Palette),
     DOWNLOADS(R.string.downloads_section, Icons.Filled.Download),
+    AUTOMATION(R.string.settings_automation, Icons.Filled.Schedule),
     TORRENT(R.string.torrent, Icons.Filled.Hub),
     BROWSER(R.string.settings_browser, Icons.Filled.Language),
     AD_BLOCKER(R.string.settings_adblocker, Icons.Filled.Shield),
@@ -119,6 +125,7 @@ fun SettingsScreen(
             null -> SettingsCategoryList(state, onOpenCategory)
             SettingsCategory.APPEARANCE -> AppearanceSettings(state, vm)
             SettingsCategory.DOWNLOADS -> DownloadsSettings(state, vm)
+            SettingsCategory.AUTOMATION -> AutomationSettings(state, vm)
             SettingsCategory.TORRENT -> TorrentSettings(state, vm)
             SettingsCategory.BROWSER -> BrowserSettings(state, vm, onFeedback)
             SettingsCategory.AD_BLOCKER -> AdBlockerSettings(onFeedback)
@@ -182,6 +189,20 @@ private fun SettingsCategoryList(
                 R.string.settings_simultaneous, settings.maxConcurrent
             )
             ),
+        SettingsCategory.AUTOMATION to when {
+            settings.automationEnabled -> stringResource(
+                R.string.settings_automation_summary_window,
+                formatMinuteOfDay(settings.automationStartMinute),
+                formatMinuteOfDay(settings.automationEndMinute)
+            )
+            settings.batteryGuardEnabled -> stringResource(
+                R.string.settings_automation_summary_battery,
+                settings.batteryThresholdPercent
+            )
+            else -> stringResource(
+                R.string.settings_automation_summary_off
+            )
+        },
         SettingsCategory.TORRENT to stringResource(
             if (settings.torrentSeed) {
                 R.string.torrent_seed_summary_on
@@ -232,7 +253,8 @@ private fun SettingsCategoryList(
                     SettingsCategory.APPEARANCE, SettingsCategory.BROWSER,
                     SettingsCategory.AD_BLOCKER ->
                         scheme.tertiaryContainer to scheme.onTertiaryContainer
-                    SettingsCategory.DOWNLOADS, SettingsCategory.NOTIFICATIONS ->
+                    SettingsCategory.DOWNLOADS, SettingsCategory.AUTOMATION,
+                    SettingsCategory.NOTIFICATIONS ->
                         scheme.primaryContainer to scheme.onPrimaryContainer
                     else -> scheme.secondaryContainer to scheme.onSecondaryContainer
                 }
@@ -583,6 +605,183 @@ private fun DownloadsSettings(state: FluxUiState, vm: FluxViewModel) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Automação: janela recorrente + bateria (o somente Wi-Fi mora em
+ * Downloads e vale junto). Limites de OEM/economia declarados na
+ * própria tela, sem promessa de pontualidade.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AutomationSettings(state: FluxUiState, vm: FluxViewModel) {
+    val settings = state.settings
+    var pickingStart by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    SettingsPage {
+        SectionCard(title = stringResource(R.string.settings_automation)) {
+            SettingsRow(
+                title = stringResource(R.string.automation_window),
+                subtitle = stringResource(
+                    R.string.automation_window_desc
+                ),
+                trailing = {
+                    Switch(
+                        checked = settings.automationEnabled,
+                        onCheckedChange = { v ->
+                            vm.updateSettings {
+                                it.copy(automationEnabled = v)
+                            }
+                        }
+                    )
+                }
+            )
+            RowDivider()
+            SettingsRow(
+                title = stringResource(R.string.automation_window_start),
+                subtitle = formatMinuteOfDay(
+                    settings.automationStartMinute
+                ),
+                showChevron = true,
+                onClick = { pickingStart = true }
+            )
+            RowDivider()
+            SettingsRow(
+                title = stringResource(R.string.automation_window_end),
+                subtitle = formatMinuteOfDay(
+                    settings.automationEndMinute
+                ),
+                showChevron = true,
+                onClick = { pickingStart = false }
+            )
+            val overnight = settings.automationStartMinute >
+                settings.automationEndMinute
+            val allDay = settings.automationStartMinute ==
+                settings.automationEndMinute
+            if (overnight || allDay) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    stringResource(
+                        if (allDay) {
+                            R.string.automation_window_all_day
+                        } else {
+                            R.string.automation_window_overnight
+                        }
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        SectionCard(title = stringResource(R.string.automation_battery)) {
+            SettingsRow(
+                title = stringResource(R.string.automation_battery),
+                subtitle = stringResource(
+                    R.string.automation_battery_desc
+                ),
+                trailing = {
+                    Switch(
+                        checked = settings.batteryGuardEnabled,
+                        onCheckedChange = { v ->
+                            vm.updateSettings {
+                                it.copy(batteryGuardEnabled = v)
+                            }
+                        }
+                    )
+                }
+            )
+            Spacer(Modifier.height(8.dp))
+            var thresholdLocal by rememberSaveable {
+                mutableFloatStateOf(
+                    settings.batteryThresholdPercent.toFloat()
+                )
+            }
+            SliderLabel(
+                label = stringResource(
+                    R.string.automation_battery_threshold,
+                    thresholdLocal.toInt()
+                ),
+                value = stringResource(
+                    R.string.percent_value, thresholdLocal.toInt()
+                )
+            )
+            PersistedSlider(
+                value = thresholdLocal,
+                persisted = settings.batteryThresholdPercent,
+                valueRange = 5f..80f,
+                steps = 14,
+                onValueChange = { thresholdLocal = it },
+                onCommit = { v ->
+                    vm.updateSettings {
+                        it.copy(
+                            batteryThresholdPercent = v.coerceIn(5, 80)
+                        )
+                    }
+                }
+            )
+        }
+        NoticeBanner(
+            stringResource(R.string.automation_wifi_note),
+            NoticeKind.INFO
+        )
+        NoticeBanner(
+            stringResource(R.string.automation_limits),
+            NoticeKind.INFO
+        )
+    }
+    pickingStart?.let { isStart ->
+        val initial = if (isStart) {
+            settings.automationStartMinute
+        } else {
+            settings.automationEndMinute
+        }
+        val pickerState = rememberTimePickerState(
+            initialHour = initial / 60,
+            initialMinute = initial % 60,
+            is24Hour = true
+        )
+        AlertDialog(
+            onDismissRequest = { pickingStart = null },
+            title = {
+                Text(
+                    stringResource(
+                        if (isStart) {
+                            R.string.automation_window_start
+                        } else {
+                            R.string.automation_window_end
+                        }
+                    )
+                )
+            },
+            text = { TimePicker(state = pickerState) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val minute = pickerState.hour * 60 +
+                            pickerState.minute
+                        vm.updateSettings {
+                            if (isStart) {
+                                it.copy(automationStartMinute = minute)
+                            } else {
+                                it.copy(automationEndMinute = minute)
+                            }
+                        }
+                        pickingStart = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.save))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pickingStart = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
     }
 }
 

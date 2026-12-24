@@ -180,6 +180,7 @@ fn spec_speed(
         expected_sha256: expected_sha,
         proxy: None,
         scheduled_at_ms: 0,
+        start_paused: false,
     }
 }
 
@@ -281,6 +282,101 @@ async fn pause_and_resume() {
     let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
     assert!(paused.downloaded_bytes > 0, "deveria ter progresso parcial");
     assert!(paused.downloaded_bytes < paused.total_bytes.max(1), "não deveria estar completo");
+    engine.resume_download(&id, None).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_url_restart_never_mixes_versions() {
+    // Link expirado sem prova de mesmo arquivo: mesmo tamanho,
+    // conteúdo diferente e SEM ETag. Manter o progresso misturaria
+    // as versões; update_url_restart limpa progresso/chunks e o
+    // arquivo final é só a versão nova.
+    let data_v1 = pattern(3_000_000, 0);
+    let data_v2 = pattern(3_000_000, 100);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data_v1.clone(),
+        etag: String::new(),
+        no_range: false,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }));
+    let url = start_server(state.clone()).await;
+    let dir = test_dir("url-restart");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let id = engine
+        .add_download(
+            spec_speed(url.clone(), &out, 2, None, 1_000_000),
+            None,
+        )
+        .unwrap();
+    let _ = wait_for(
+        &engine,
+        &id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 0,
+        15,
+    )
+    .await;
+    // Rodando: restart recusa (pausar antes), sem tocar no progresso.
+    assert!(engine.update_url_restart(&id, &url, None, false).is_err());
+    engine.pause_download(&id).unwrap();
+    let paused = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    assert!(paused.downloaded_bytes > 0);
+    {
+        let mut st = state.lock().unwrap();
+        st.data = data_v2.clone();
+    }
+    engine.update_url_restart(&id, &url, None, false).unwrap();
+    let done = wait_for(&engine, &id, is_terminal, 30).await;
+    assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
+    assert_file_eq(&out, &data_v2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_paused_gate_and_update_url_requires_stopped() {
+    // Gate de automação: nasce PAUSED e o tick não baixa nada;
+    // update_url rodando recusa; parado com start_paused volta
+    // PAUSED esperando a avaliação liberar.
+    let data = pattern(2_000_000, 0);
+    let state = Arc::new(Mutex::new(ServerState {
+        data: data.clone(),
+        etag: "\"v1\"".to_string(),
+        no_range: false,
+        remaining_drops: 0,
+        drop_after: 50_000,
+    }));
+    let url = start_server(state.clone()).await;
+    let dir = test_dir("start-paused-gate");
+    let out = dir.join("file.bin");
+    let db = dir.join("fluxdl.db");
+    let engine = CoreEngine::new(db.to_str().unwrap(), None).unwrap();
+    let mut gated = spec_speed(url.clone(), &out, 2, None, 1_000_000);
+    gated.start_paused = true;
+    let id = engine.add_download(gated, None).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let snap = engine.get_download(&id).unwrap();
+    assert_eq!(snap.status, "PAUSED");
+    assert_eq!(snap.downloaded_bytes, 0);
+    // Libera: baixa; rodando, update_url recusa (TOCTOU).
+    engine.resume_download(&id, None).unwrap();
+    let _ = wait_for(
+        &engine,
+        &id,
+        |s| s.status == "DOWNLOADING" && s.downloaded_bytes > 0,
+        15,
+    )
+    .await;
+    assert!(engine.update_url(&id, &url, None, false).is_err());
+    engine.pause_download(&id).unwrap();
+    let _ = wait_for(&engine, &id, |s| s.status == "PAUSED", 15).await;
+    engine.update_url(&id, &url, None, true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let snap = engine.get_download(&id).unwrap();
+    assert_eq!(snap.status, "PAUSED");
     engine.resume_download(&id, None).unwrap();
     let done = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);
@@ -1168,7 +1264,7 @@ async fn snapshot_and_log_have_no_secrets() {
     );
     assert!(!snap.log_text.contains("segredo123"), "log: {}", snap.log_text);
     // Salvar a URL mascarada de volta é recusado (não destrói o token).
-    assert!(engine.update_url(&id, &snap.url, None).is_err());
+    assert!(engine.update_url(&id, &snap.url, None, false).is_err());
 }
 
 fn start_std_cookie_server(data: Vec<u8>) -> String {
@@ -2336,7 +2432,7 @@ async fn delete_pause_cancel_idempotent_resume_missing_errors() {
     engine.cancel_download("nunca-existiu").unwrap();
     // Resume/update_url de item sumido: erro real.
     assert!(engine.resume_download(&id, None).is_err());
-    assert!(engine.update_url(&id, &url, None).is_err());
+    assert!(engine.update_url(&id, &url, None, false).is_err());
     engine.shutdown();
 }
 
@@ -2434,7 +2530,7 @@ async fn delete_vs_resume_hammer_never_resurrects_or_writes_after() {
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = engine.resume_download(&id, None);
-                    let _ = engine.update_url(&id, &url, None);
+                    let _ = engine.update_url(&id, &url, None, false);
                     std::thread::sleep(Duration::from_millis(5));
                 }
             })
@@ -4548,7 +4644,7 @@ async fn completed_resume_and_update_url_never_redownload() {
 
     engine.resume_download(&id, None).unwrap();
     assert!(
-        engine.update_url(&id, &url, None).is_err(),
+        engine.update_url(&id, &url, None, false).is_err(),
         "update_url em COMPLETED tinha que recusar"
     );
     // Dá tempo de um tick indevido claimar, se a guarda falhar.

@@ -57,7 +57,8 @@ object DownloadNotifications {
         segmentSummary: String? = null,
         segmentActionId: String? = null,
         segmentQueuedCount: Int = 0,
-        segmentKind: String? = null
+        segmentKind: String? = null,
+        waitingAutomationCount: Int = 0
     ): Notification {
         val actives = list.filter { it.status == "DOWNLOADING" || it.status == "VERIFYING" }
         val current = actives.maxByOrNull { it.speedBps } ?: actives.firstOrNull()
@@ -152,6 +153,20 @@ object DownloadNotifications {
                 builder.setContentText("$queued ${context.getString(R.string.queued)}")
                 builder.setProgress(0, 0, true)
             }
+            waitingAutomationCount > 0 -> {
+                // Esperando janela/Wi-Fi/bateria: estado honesto,
+                // não "pausado" genérico nem progresso fingido.
+                builder.setContentTitle(
+                    context.getString(R.string.notif_waiting_automation)
+                )
+                builder.setContentText(
+                    context.getString(
+                        R.string.notif_waiting_count,
+                        waitingAutomationCount
+                    )
+                )
+                builder.setProgress(0, 0, false)
+            }
             paused.isNotEmpty() -> {
                 builder.setContentTitle(context.getString(R.string.notif_paused))
                 builder.setContentText("${paused.size} ${context.getString(R.string.status_paused)}")
@@ -203,7 +218,8 @@ object DownloadNotifications {
         segmentSummary: String? = null,
         segmentActionId: String? = null,
         segmentQueuedCount: Int = 0,
-        segmentKind: String? = null
+        segmentKind: String? = null,
+        waitingAutomationCount: Int = 0
     ) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         try {
@@ -212,7 +228,8 @@ object DownloadNotifications {
                 build(
                     context, list, showProgress, torrentSummary,
                     segmentSummary, segmentActionId,
-                    segmentQueuedCount, segmentKind
+                    segmentQueuedCount, segmentKind,
+                    waitingAutomationCount
                 )
             )
         } catch (e: Exception) {

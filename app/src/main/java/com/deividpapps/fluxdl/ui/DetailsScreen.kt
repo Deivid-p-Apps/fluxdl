@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -85,6 +86,7 @@ import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatLogText
 import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.isExpiredLinkError
 import com.deividpapps.fluxdl.data.formatPercent
 import com.deividpapps.fluxdl.data.formatDuration
 import com.deividpapps.fluxdl.data.formatSpeed
@@ -195,7 +197,15 @@ private fun HttpDetails(
     }
 
     var showUpdate by remember { mutableStateOf(false) }
+    var showAutomation by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
+    val itemKey = when {
+        isDash -> dashItemKey(item.id)
+        isHls -> hlsItemKey(item.id)
+        else -> httpItemKey(item.id)
+    }
+    val automationBlock = state.automationBlocks[itemKey]
+        ?.takeIf { item.status == "PAUSED" }
     var deleteFile by remember { mutableStateOf(false) }
 
     UnifiedDetailLayout(
@@ -203,7 +213,7 @@ private fun HttpDetails(
             isDash -> item.toUnifiedDash()
             isHls -> item.toUnifiedHls()
             else -> item.toUnified()
-        },
+        }.copy(automationBlock = automationBlock),
         segments = item.segmentsTotal,
         errorText = item.error?.let { humanizeEngineText(it) },
         infoText = item.message?.let { humanizeEngineText(it) },
@@ -224,6 +234,20 @@ private fun HttpDetails(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )
+            automationBlock?.let { block ->
+                Spacer(Modifier.height(10.dp))
+                NoticeBanner(
+                    automationBlockDescription(block, state.settings),
+                    NoticeKind.INFO
+                )
+            }
+            if (!isSegment && isExpiredLinkError(item.status, item.error)) {
+                Spacer(Modifier.height(10.dp))
+                NoticeBanner(
+                    stringResource(R.string.link_expired_action),
+                    NoticeKind.ERROR
+                )
+            }
         },
         sections = {
             SectionCard(title = stringResource(R.string.connection_map)) {
@@ -404,6 +428,16 @@ private fun HttpDetails(
         actions = {
             // Ações com hierarquia: uma primária, secundárias tonais, excluir
             // em cor de erro (nada de sopa de botões com o mesmo peso).
+            if (automationBlock != null) {
+                Button(
+                    onClick = { vm.downloadNow(itemKey) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.automation_download_now))
+                }
+            }
             when (item.status) {
                 "DOWNLOADING", "VERIFYING", "QUEUED", "SCHEDULED" -> {
                     Button(onClick = { vm.pause(item.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
@@ -462,6 +496,20 @@ private fun HttpDetails(
                     Text(stringResource(R.string.retry), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (item.status != "COMPLETED") {
+                FilledTonalButton(
+                    onClick = { showAutomation = true },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Schedule,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.automation_per_download))
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (item.status != "COMPLETED" && item.status != "CANCELLED") {
                     OutlinedButton(onClick = { vm.cancel(item.id) }, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
@@ -496,15 +544,23 @@ private fun HttpDetails(
         // arquivo pronto (o botão já desabilita em COMPLETED).
         if (showUpdate && !isSegment && item.status != "COMPLETED") {
             UpdateLinkDialog(
-                initialUrl = item.url,
-                onDismiss = { showUpdate = false },
-                onConfirm = { newUrl ->
-                    vm.updateUrl(item.id, newUrl)
-                    showUpdate = false
-                }
+                item = item,
+                vm = vm,
+                onDismiss = { showUpdate = false }
             )
         }
 
+        if (showAutomation) {
+            AutomationModeDialog(
+                itemKey = itemKey,
+                settings = state.settings,
+                onSelect = { mode ->
+                    vm.setAutomationMode(itemKey, mode)
+                    showAutomation = false
+                },
+                onDismiss = { showAutomation = false }
+            )
+        }
         if (showDelete) {
             AlertDialog(
                 onDismissRequest = { showDelete = false },
@@ -565,6 +621,10 @@ private fun TorrentDetails(
 ) {
     val torrentKey = "${torrent.id}:${torrent.infoHash.lowercase()}"
     var showDelete by remember(torrentKey) { mutableStateOf(false) }
+    var showAutomation by remember(torrentKey) { mutableStateOf(false) }
+    val automationBlock = state.automationBlocks[
+        torrentItemKey(torrent.id)
+    ]?.takeIf { torrent.status == "PAUSED" }
     var deleteFiles by remember(torrentKey) { mutableStateOf(false) }
     val seedEnabledMsg = stringResource(R.string.torrent_seed_enabled_feedback)
     val deletedMsg = stringResource(R.string.torrent_deleted)
@@ -602,7 +662,7 @@ private fun TorrentDetails(
     val remaining = derived.second
 
     UnifiedDetailLayout(
-        item = unified,
+        item = unified.copy(automationBlock = automationBlock),
         segments = 0,
         errorText = torrent.error?.let { humanizeTorrentErrorText(it) },
         sections = {
@@ -981,6 +1041,24 @@ private fun TorrentDetails(
             TorrentIpWarning()
         },
         actions = {
+            if (automationBlock != null) {
+                NoticeBanner(
+                    automationBlockDescription(
+                        automationBlock, state.settings
+                    ),
+                    NoticeKind.INFO
+                )
+                Button(
+                    onClick = {
+                        vm.downloadNow(torrentItemKey(torrent.id))
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.automation_download_now))
+                }
+            }
             // Mesma hierarquia de ações do detalhe HTTP.
             when (torrent.status) {
                 "LIVE", "INITIALIZING", "SEEDING" -> {
@@ -1028,6 +1106,20 @@ private fun TorrentDetails(
                     }
                 }
             }
+            if (torrent.status != "FINISHED") {
+                FilledTonalButton(
+                    onClick = { showAutomation = true },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.Schedule,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.automation_per_download))
+                }
+            }
             OutlinedButton(
                 onClick = { showDelete = true },
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -1045,6 +1137,17 @@ private fun TorrentDetails(
             }
         },
         dialogs = {
+        if (showAutomation) {
+            AutomationModeDialog(
+                itemKey = torrentItemKey(torrent.id),
+                settings = state.settings,
+                onSelect = { mode ->
+                    vm.setAutomationMode(torrentItemKey(torrent.id), mode)
+                    showAutomation = false
+                },
+                onDismiss = { showAutomation = false }
+            )
+        }
         if (showDelete) {
             AlertDialog(
                 onDismissRequest = { showDelete = false },
@@ -1137,7 +1240,7 @@ private fun UnifiedDetailLayout(
                         )
                         Spacer(Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusChip(item.status)
+                            StatusChip(item.status, item.automationBlock)
                             if (item.kind == ItemKind.TORRENT) {
                                 Spacer(Modifier.width(6.dp))
                                 TorrentKindChip()

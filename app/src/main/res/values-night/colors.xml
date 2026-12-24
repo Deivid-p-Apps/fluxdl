@@ -2,4 +2,12 @@
 <resources>
     <!-- Fundo da janela/splash no escuro = background do tema (#151515). -->
     <color name="splash_bg">#151515</color>
+    <!-- Widget (escuro): tokens do Theme.kt, accent padrão VERDE. -->
+    <color name="widget_surface">#1E1E1E</color>
+    <color name="widget_on_surface">#F2F2F2</color>
+    <color name="widget_on_surface_variant">#BDBDBD</color>
+    <color name="widget_outline">#333333</color>
+    <color name="widget_primary_container">#345441</color>
+    <color name="widget_on_primary_container">#D1EBDC</color>
+    <color name="widget_accent">#66BB8A</color>
 </resources>

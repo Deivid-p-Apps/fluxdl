@@ -40,6 +40,7 @@ import com.deividpapps.fluxdl.data.BackupPreview
 import com.deividpapps.fluxdl.data.BackupSettingChange
 import com.deividpapps.fluxdl.data.BackupSettingValue
 import com.deividpapps.fluxdl.data.backupPreviewFavoriteSummary
+import com.deividpapps.fluxdl.data.formatMinuteOfDay
 import com.deividpapps.fluxdl.data.formatSpeed
 import com.deividpapps.fluxdl.data.hostFromUrl
 import java.text.SimpleDateFormat
@@ -287,6 +288,12 @@ private fun backupSettingValueText(
         key.endsWith("Bps") && value.value == 0L ->
             stringResource(R.string.unlimited)
         key.endsWith("Bps") -> formatSpeed(value.value)
+        key == "automationStartMinute" ||
+            key == "automationEndMinute" ->
+            formatMinuteOfDay(value.value.toInt())
+        key == "batteryThresholdPercent" -> stringResource(
+            R.string.percent_value, value.value.toInt()
+        )
         else -> value.value.toString()
     }
     is BackupSettingValue.Text -> stringResource(
@@ -318,6 +325,13 @@ private fun backupSettingLabel(key: String): String = stringResource(
         "torrentSeed" -> R.string.backup_setting_torrent_seed
         "torrentDownloadBps" -> R.string.backup_setting_torrent_download
         "torrentUploadBps" -> R.string.backup_setting_torrent_upload
+        "automationEnabled" -> R.string.backup_setting_automation
+        "automationStartMinute" ->
+            R.string.backup_setting_automation_start
+        "automationEndMinute" -> R.string.backup_setting_automation_end
+        "batteryGuardEnabled" -> R.string.backup_setting_battery_guard
+        "batteryThresholdPercent" ->
+            R.string.backup_setting_battery_threshold
         else -> R.string.backup_setting_clipboard
     }
 )

@@ -4,4 +4,12 @@
     <color name="splash_bg">#F6F6F6</color>
     <color name="ic_launcher_background">#140A0A</color>
     <color name="accent_default">#66BB8A</color>
+    <!-- Widget (claro): tokens do Theme.kt, accent padrão VERDE. -->
+    <color name="widget_surface">#FFFFFF</color>
+    <color name="widget_on_surface">#171717</color>
+    <color name="widget_on_surface_variant">#555555</color>
+    <color name="widget_outline">#D8D8D8</color>
+    <color name="widget_primary_container">#CBE8D7</color>
+    <color name="widget_on_primary_container">#2E543E</color>
+    <color name="widget_accent">#166534</color>
 </resources>
