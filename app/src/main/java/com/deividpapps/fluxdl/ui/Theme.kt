@@ -2,7 +2,8 @@ package com.deividpapps.fluxdl.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -197,15 +198,25 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surfaceContainerHighest = Color(0xFFE6E6E6)
         )
     }
-    MaterialTheme(
+    // M3 Expressive adotado só onde não mexe no visual aprovado:
+    // motionScheme expressivo (springs) nos componentes que já animam
+    // (chips, sheets, FAB) e os raios novos largeIncreased/
+    // extraLargeIncreased/extraExtraLarge alinhados à escala atual.
+    // Cores, tipografia e raios existentes são os mesmos de antes —
+    // nada de paleta expressiva baseline nem forma decorativa nova.
+    MaterialExpressiveTheme(
         colorScheme = scheme,
+        motionScheme = MotionScheme.expressive(),
         typography = fluxTypography(),
         shapes = Shapes(
             extraSmall = RoundedCornerShape(8.dp),
             small = RoundedCornerShape(12.dp),
             medium = RoundedCornerShape(16.dp),
             large = RoundedCornerShape(20.dp),
-            extraLarge = RoundedCornerShape(28.dp)
+            extraLarge = RoundedCornerShape(28.dp),
+            largeIncreased = RoundedCornerShape(24.dp),
+            extraLargeIncreased = RoundedCornerShape(32.dp),
+            extraExtraLarge = RoundedCornerShape(40.dp)
         ),
         content = content
     )

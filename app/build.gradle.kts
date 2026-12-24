@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("io.github.takahirom.roborazzi")
 }
 
 // Assinatura de release SÓ por variáveis de ambiente (no CI, vindas dos
@@ -102,6 +103,35 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests {
+            // Robolectric/Roborazzi precisam dos recursos Android reais
+            // (strings/tema) para renderizar igual ao aparelho.
+            isIncludeAndroidResources = true
+            all {
+                // Flags exigidas pelo Robolectric em JDK 17+.
+                it.jvmArgs(
+                    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                    "--add-opens=java.base/java.util=ALL-UNNAMED",
+                    "--add-opens=java.base/java.io=ALL-UNNAMED",
+                    "--add-opens=java.base/java.net=ALL-UNNAMED",
+                    "--add-opens=java.base/java.security=ALL-UNNAMED",
+                    "--add-opens=java.desktop/java.awt.font=ALL-UNNAMED",
+                    "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
+                    "--add-opens=java.desktop/sun.java2d=ALL-UNNAMED",
+                    "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
+                    "--add-opens=java.base/sun.security.action=ALL-UNNAMED",
+                    "--add-opens=java.base/sun.util.calendar=ALL-UNNAMED"
+                )
+                // Screenshot tests rodam nas tarefas dedicadas do
+                // Roborazzi (record/verify), não no testDebugUnitTest
+                // comum: sem golden gravado eles não podem reprovar a
+                // suíte pura, e com golden quem reprova é o verify.
+                if (it.name == "testDebugUnitTest") it.exclude("**/*ScreenshotTest.class")
+            }
+        }
+    }
+
     packaging {
         resources.excludes.addAll(
             listOf(
@@ -139,4 +169,10 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     testImplementation("junit:junit:4.13.2")
+
+    // Screenshot tests (só teste; nada disso entra no APK).
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.82.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

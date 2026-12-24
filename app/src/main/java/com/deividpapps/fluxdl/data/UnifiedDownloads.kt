@@ -321,7 +321,9 @@ fun UiDownload.toUnified(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
-    errorCode = errorCode,
+    // Código só acompanha erro de verdade: parear código velho com
+    // message informativa fazia o card mostrar frase enlatada errada.
+    errorCode = if (error != null) errorCode else null,
     secondaryFileName = secondaryFileName
 )
 
@@ -345,7 +347,9 @@ fun UiDownload.toUnifiedHls(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
-    errorCode = errorCode,
+    // Código só acompanha erro de verdade: parear código velho com
+    // message informativa fazia o card mostrar frase enlatada errada.
+    errorCode = if (error != null) errorCode else null,
     secondaryFileName = secondaryFileName
 )
 
@@ -369,6 +373,8 @@ fun UiDownload.toUnifiedDash(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
-    errorCode = errorCode,
+    // Código só acompanha erro de verdade: parear código velho com
+    // message informativa fazia o card mostrar frase enlatada errada.
+    errorCode = if (error != null) errorCode else null,
     secondaryFileName = secondaryFileName
 )

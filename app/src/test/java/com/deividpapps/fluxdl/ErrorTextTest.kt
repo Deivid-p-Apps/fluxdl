@@ -52,6 +52,22 @@ class ErrorTextTest {
     }
 
     @Test
+    fun conflictWithSpecificMessageKeepsSpecificGuidance() {
+        // Auditoria: frase genérica de conflict mentia pra concluído.
+        val text = humanizeCodedError(
+            "conflict",
+            "download já concluído: o link não pode ser atualizado"
+        )
+        assertFalse(text.contains("ocupado ou sendo excluído"))
+        assertClean(text)
+        // Sem detalhe útil, a genérica continua valendo.
+        assertTrue(
+            humanizeCodedError("conflict", "download sendo excluído")
+                .contains("ocupado ou sendo excluído")
+        )
+    }
+
+    @Test
     fun msgPrefixNeverLeaks() {
         val text = humanizeError(
             FakeEngineError("download não encontrado"), UserAction.RESUME

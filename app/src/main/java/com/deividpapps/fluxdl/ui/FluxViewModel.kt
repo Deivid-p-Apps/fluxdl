@@ -17,6 +17,7 @@ import com.deividpapps.fluxdl.data.BrowserHistoryEntry
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.batchSummary
+import com.deividpapps.fluxdl.data.humanizeCodedError
 import com.deividpapps.fluxdl.data.humanizeError
 import com.deividpapps.fluxdl.data.addBrowserHistoryEntry
 import com.deividpapps.fluxdl.data.UnifiedItem
@@ -1075,10 +1076,9 @@ class FluxViewModel(
                             probeEtag = null, probeLastModified = null
                         ),
                         probeTotalBytes = -1,
-                        errorText = humanizeError(
-                            IllegalStateException(
-                                outcome.error ?: "sem resposta"
-                            ),
+                        errorText = humanizeCodedError(
+                            outcome.errorCode,
+                            outcome.error ?: "sem resposta",
                             UserAction.PROBE
                         )
                     )

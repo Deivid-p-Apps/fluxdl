@@ -63,8 +63,18 @@ nome (`VERDE`/`AZUL`/`ROXO`/`AMBAR`).
 ## Forma, tipografia, espaço
 
 - Raios (`Shapes`): extraSmall 8dp, small 12dp, medium 16dp,
-  large 20dp (cards, FAB, snackbar), extraLarge 28dp (busca).
-  Chip de status/tipo é pill (50%).
+  large 20dp (cards, FAB, snackbar), extraLarge 28dp (busca),
+  largeIncreased 24dp, extraLargeIncreased 32dp,
+  extraExtraLarge 40dp (M3 Expressive). Chip de status/tipo é
+  pill (50%).
+- M3 Expressive: só `MotionScheme.expressive()` (springs) via
+  `MaterialExpressiveTheme`, com cores/tipografia/raios próprios
+  acima. Sem paleta baseline expressiva, sem forma decorativa
+  (MaterialShapes) e sem componente novo neste ciclo — visual
+  aprovado preservado, movimento mais vivo onde já animava.
+- Screenshot tests do design system: Roborazzi em
+  `DesignSystemScreenshotTest` (claro/escuro/320dp/fonte grande),
+  goldens em `app/src/test/snapshots/images/`, verify no CI.
 - Tipografia (fonte do sistema): headlineMedium 28/36 SemiBold,
   headlineSmall 24/32 SemiBold, titleLarge 22/28 SemiBold,
   titleMedium 16/24 SemiBold, titleSmall 14/20 SemiBold,

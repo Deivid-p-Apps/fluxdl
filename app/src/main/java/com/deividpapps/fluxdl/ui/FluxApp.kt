@@ -64,6 +64,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -955,17 +956,29 @@ fun FluxAppRoute(
                     if (screen is Screen.Home &&
                         (state.downloads.isNotEmpty() || state.torrents.isNotEmpty())
                     ) {
+                        // derivedStateOf: colapso não invalida a
+                        // composição a cada pixel de scroll.
+                        val fabExpanded by remember {
+                            derivedStateOf {
+                                homeListState.firstVisibleItemIndex == 0 &&
+                                    homeListState.firstVisibleItemScrollOffset < 24
+                            }
+                        }
                         ExtendedFloatingActionButton(
                             // Colapsa ao rolar a lista (só o ícone),
                             // expande no topo — padrão M3.
-                            expanded = homeListState.firstVisibleItemIndex == 0 &&
-                                homeListState.firstVisibleItemScrollOffset < 24,
+                            expanded = fabExpanded,
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                             shape = MaterialTheme.shapes.large,
                             icon = {
-                                Icon(Icons.Filled.Add, contentDescription = null)
+                                // Rótulo sempre: colapsado, o texto some
+                                // e o TalkBack precisa do nome no ícone.
+                                Icon(
+                                    Icons.Filled.Add,
+                                    contentDescription = stringResource(R.string.new_download)
+                                )
                             },
                             text = { Text(stringResource(R.string.new_download)) }
                         )

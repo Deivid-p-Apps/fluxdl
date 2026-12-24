@@ -150,9 +150,13 @@ const RETRY_WAIT_MESSAGE_PREFIX: &str = "aguardando para tentar de novo";
 /// (Retry-After quando o servidor mandou), sentinela é fluxo de
 /// controle dos ciclos anteriores (VERSION_CHANGED/RANGE_IGNORED).
 enum AttemptError {
-    Fatal(String),
+    /// Fatal carrega o CoreError inteiro: a categoria da origem
+    /// (io/http/invalid) sobrevive até o error_code persistido —
+    /// erro de escrita/disco não grava mais "http" (auditoria).
+    Fatal(CoreError),
     Retryable {
         message: String,
+        kind: crate::model::ErrorKind,
         retry_after: Option<Duration>,
         /// 429/503: o servidor está limitando/sobrecarregado — a
         /// espera calculada vira cooldown compartilhado do download
@@ -165,8 +169,13 @@ enum AttemptError {
 
 impl AttemptError {
     fn retryable(message: String) -> Self {
+        Self::retryable_kind(message, crate::model::ErrorKind::Http)
+    }
+
+    fn retryable_kind(message: String, kind: crate::model::ErrorKind) -> Self {
         AttemptError::Retryable {
             message,
+            kind,
             retry_after: None,
             shared_cooldown: false,
         }
@@ -175,10 +184,11 @@ impl AttemptError {
     fn http(status: reqwest::StatusCode, headers: &HeaderMap) -> Self {
         let code = status.as_u16();
         if is_fatal_http_code(code) {
-            AttemptError::Fatal(format!("HTTP {code}"))
+            AttemptError::Fatal(CoreError::http(format!("HTTP {code}")))
         } else {
             AttemptError::Retryable {
                 message: format!("HTTP {code}"),
+                kind: crate::model::ErrorKind::Http,
                 retry_after: retry_after_from_headers(headers),
                 shared_cooldown: matches!(code, 429 | 503),
             }
@@ -187,8 +197,8 @@ impl AttemptError {
 
     fn message(&self) -> &str {
         match self {
-            AttemptError::Fatal(m)
-            | AttemptError::Retryable { message: m, .. }
+            AttemptError::Fatal(e) => &e.msg,
+            AttemptError::Retryable { message: m, .. }
             | AttemptError::Sentinel(m) => m,
         }
     }
@@ -1604,6 +1614,13 @@ error_code: None,
             return Ok(());
         }
         let _ = self.db.set_error_code(id, None);
+        // Estado em memória zerado junto do banco (auditoria): sem
+        // isto o snapshot QUEUED exibia o total antigo como baixado
+        // e a grade antiga mesclava no chunk_map do recomeço.
+        let ctl = self.ctl_for(id, 0);
+        ctl.clear_cancel();
+        ctl.downloaded.store(0, Ordering::Relaxed);
+        *ctl.chunks.lock_recover() = None;
         self.db.log(id, "retry em concluído confirmado: baixando de novo");
         drop(_lifecycle);
         self.emit_force(id);
@@ -2113,20 +2130,21 @@ error_code: None,
         spec: &DownloadSpec,
         provider: Option<&dyn CookieProvider>,
     ) -> ProbeOutcome {
-        let err_outcome = |msg: String| ProbeOutcome {
+        // Código real da origem (auditoria: era "invalid" pra tudo).
+        let err_outcome = |msg: String, code: &str| ProbeOutcome {
             probe: None,
             error: Some(msg),
-            error_code: Some("invalid".to_string()),
+            error_code: Some(code.to_string()),
             final_url: String::new(),
             cookies_json: "{}".to_string(),
             confirmed: false,
             unconfirmed_reason: None,
         };
         if spec.url.len() > MAX_URL_LEN {
-            return err_outcome("URL longa demais".to_string());
+            return err_outcome("URL longa demais".to_string(), "invalid");
         }
         if !is_http_url(&spec.url) {
-            return err_outcome("URL inválida: use http:// ou https://".to_string());
+            return err_outcome("URL inválida: use http:// ou https://".to_string(), "invalid");
         }
         let proxy = spec
             .proxy
@@ -2134,13 +2152,13 @@ error_code: None,
             .or_else(|| self.limits.lock_recover().proxy.clone());
         let client = match self.shared_client(proxy.as_deref()) {
             Ok(c) => c,
-            Err(e) => return err_outcome(e.msg),
+            Err(e) => return err_outcome(e.msg.clone(), e.code()),
         };
         let headers = spec.headers.clone();
         let url = spec.url.clone();
         let handle = match self.runtime_handle() {
             Some(h) => h,
-            None => return err_outcome("motor encerrado".to_string()),
+            None => return err_outcome("motor encerrado".to_string(), "conflict"),
         };
         handle.block_on(async move {
             let mut jar: CookieJar = CookieJar::new();
@@ -2279,25 +2297,14 @@ error_code: None,
                         .flatten()
                         .and_then(|row| row.message)
                         .is_some_and(|m| m.starts_with(RETRY_WAIT_MESSAGE_PREFIX));
-                    let _ = self.db.set_fields(
+                    // Erro + código num UPDATE só: morte do processo
+                    // no meio não deixa mensagem nova com código velho.
+                    let _ = self.db.set_error_with_code(
                         &id,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(Some(msg.clone())),
-                        if stale_retry_message {
-                            Some(None)
-                        } else {
-                            None
-                        },
-                        None,
-                        None,
-                        None,
+                        &msg,
+                        err.code(),
+                        stale_retry_message,
                     );
-                    let _ = self.db.set_error_code(&id, Some(err.code()));
                     self.db.log(&id, &format!("erro: {msg}"));
                     self.emit_force(&id);
                 }
@@ -2376,6 +2383,9 @@ error_code: None,
             None,
             None,
         )?;
+        // Código do erro anterior sai junto da mensagem: código velho
+        // contaminava a message informativa no card (auditoria).
+        let _ = self.db.set_error_code(id, None);
         self.emit_force(id);
 
         // Jar persistido (retomada) + sondagem com coleta de Set-Cookie.
@@ -2442,12 +2452,13 @@ error_code: None,
                         return Ok(());
                     }
                 }
-                Err(AttemptError::Fatal(message)) => return Err(CoreError::http(message)),
+                Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Sentinel(message)) => return Err(CoreError::http(message)),
                 Err(AttemptError::Retryable {
                     message,
                     retry_after,
                     shared_cooldown,
+                    ..
                 }) => {
                     if !self
                         .retry_after_failure(
@@ -2940,6 +2951,7 @@ error_code: None,
             Some(total),
             None, None, None, Some(None), Some(None), None, None, None,
         )?;
+        let _ = self.db.set_error_code(id, None);
         self.db.log(id, "concluído");
         self.emit_force(id);
         Ok(())
@@ -3468,11 +3480,12 @@ error_code: None,
                     }
                 }
                 Err(AttemptError::Sentinel(message)) => return Err(CoreError::http(message)),
-                Err(AttemptError::Fatal(message)) => return Err(CoreError::http(message)),
+                Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable {
                     message,
                     retry_after,
                     shared_cooldown,
+                    ..
                 }) => {
                     *permit = None; // backoff/Retry-After sem socket
                     if !self
@@ -3602,7 +3615,7 @@ error_code: None,
                 if writable > 0 {
                 target
                     .write_at(&bytes[..writable], offset as u64)
-                    .map_err(|e| AttemptError::Fatal(e.msg))?;
+                    .map_err(|e| AttemptError::Fatal(e))?;
                     let counted = account_chunk_bytes(ctl, chunk, offset, writable as i64);
                     since_flush += counted;
                     if since_flush >= FLUSH_CHECK_BYTES {
@@ -3688,7 +3701,7 @@ error_code: None,
             while !input.is_empty() {
                 if pending.is_empty() && input.len() >= WRITE_COALESCE_BYTES {
                     if let Err(e) = target.write_at(input, input_offset as u64) {
-                        stream_result = Err(AttemptError::Fatal(e.msg));
+                        stream_result = Err(AttemptError::Fatal(e));
                         write_failed = true;
                         break;
                     }
@@ -3705,7 +3718,7 @@ error_code: None,
                 input_offset += n as i64;
                 if pending.len() == WRITE_COALESCE_BYTES {
                     if let Err(e) = target.write_at(&pending, pending_offset as u64) {
-                        stream_result = Err(AttemptError::Fatal(e.msg));
+                        stream_result = Err(AttemptError::Fatal(e));
                         pending.clear();
                         write_failed = true;
                         break;
@@ -3735,7 +3748,7 @@ error_code: None,
                 }
                 Err(e) => {
                     if stream_result.is_ok() {
-                        stream_result = Err(AttemptError::Fatal(e.msg));
+                        stream_result = Err(AttemptError::Fatal(e));
                     }
                 }
             }
@@ -3832,12 +3845,13 @@ error_code: None,
             } {
                 Ok(r) => r,
                 Err(e) => match classify_send_error(e) {
-                    AttemptError::Fatal(message) => return Err(CoreError::http(message)),
+                    AttemptError::Fatal(err) => return Err(err),
                     AttemptError::Sentinel(message) => return Err(CoreError::http(message)),
                     AttemptError::Retryable {
                         message,
                         retry_after,
                         shared_cooldown,
+                        ..
                     } => {
                         if !self
                             .retry_after_failure(
@@ -4241,6 +4255,7 @@ error_code: None,
                     message,
                     retry_after,
                     shared_cooldown,
+                    ..
                 } => {
                     // Single não segura permit do orçamento de
                     // segmentos (ele é só dos workers segmentados;
@@ -4344,9 +4359,9 @@ fn parse_retry_after(value: &str, now_secs: i64) -> Option<Duration> {
 fn classify_send_error(err: CoreError) -> AttemptError {
     // Categoria tipada decide: inválido não adianta repetir.
     if err.kind == crate::model::ErrorKind::Invalid {
-        AttemptError::Fatal(err.msg)
+        AttemptError::Fatal(err)
     } else {
-        AttemptError::retryable(err.msg)
+        AttemptError::retryable_kind(err.msg, err.kind)
     }
 }
 
@@ -5461,7 +5476,7 @@ async fn probe_remote_core(
 ) -> (Result<ProbeInternal, AttemptError>, String) {
     let header_map = match build_headers(headers) {
         Ok(h) => h,
-        Err(e) => return (Err(AttemptError::Fatal(e.msg)), url.to_string()),
+        Err(e) => return (Err(AttemptError::Fatal(e)), url.to_string()),
     };
     let deadline = Instant::now() + PROBE_BUDGET;
     let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
@@ -6205,6 +6220,7 @@ mod cookie_tests {
                 message,
                 retry_after,
                 shared_cooldown,
+                ..
             } => {
                 assert_eq!(message, "HTTP 429");
                 assert_eq!(retry_after, Some(Duration::from_secs(7)));
@@ -6233,7 +6249,7 @@ mod cookie_tests {
             _ => panic!("500 deveria ser transitório"),
         }
         match AttemptError::http(reqwest::StatusCode::NOT_FOUND, &headers) {
-            AttemptError::Fatal(message) => assert_eq!(message, "HTTP 404"),
+            AttemptError::Fatal(err) => assert_eq!(err.msg, "HTTP 404"),
             _ => panic!("404 deveria ser permanente"),
         }
         // Envio: rede transitória, URL/redirect permanente.

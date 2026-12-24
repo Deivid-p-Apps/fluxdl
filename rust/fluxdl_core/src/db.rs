@@ -118,8 +118,19 @@ fn migrate(conn: &Connection) -> Result<(), CoreError> {
             .map_err(|e| CoreError::database(format!("SQLite user_version=1: {e}")))?;
     }
     if version < 2 {
-        // Código tipado do erro persistido junto da mensagem.
-        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN error_code TEXT", []);
+        // Código tipado do erro persistido junto da mensagem. Só
+        // "coluna duplicada" é tolerado (crash entre ALTER e PRAGMA):
+        // outra falha NÃO sobe a versão — error_code é obrigatório em
+        // toda query e subir sem a coluna tijolava a lista pra sempre.
+        match conn.execute("ALTER TABLE downloads ADD COLUMN error_code TEXT", []) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => {
+                return Err(CoreError::database(format!(
+                    "SQLite migração v2 (error_code): {e}"
+                )));
+            }
+        }
         conn.execute_batch("PRAGMA user_version=2;")
             .map_err(|e| CoreError::database(format!("SQLite user_version=2: {e}")))?;
     }
@@ -649,6 +660,31 @@ impl Db {
 
     /// Código tipado do erro atual (None limpa). Separado de
     /// `set_fields` pra não quebrar os chamadores posicionais.
+    /// Erro + código atômicos (um UPDATE): FAILED nunca grava
+    /// mensagem nova com código velho se o processo morrer no meio.
+    pub fn set_error_with_code(
+        &self,
+        id: &str,
+        error: &str,
+        code: &str,
+        clear_message: bool,
+    ) -> Result<(), CoreError> {
+        let c = self.conn()?;
+        if clear_message {
+            c.execute(
+                "UPDATE downloads SET error=?1, error_code=?2, message=NULL WHERE id=?3",
+                params![error, code, id],
+            )
+        } else {
+            c.execute(
+                "UPDATE downloads SET error=?1, error_code=?2 WHERE id=?3",
+                params![error, code, id],
+            )
+        }
+        .map_err(|e| CoreError::database(format!("SQLite erro+código: {e}")))?;
+        Ok(())
+    }
+
     pub fn set_error_code(&self, id: &str, code: Option<&str>) -> Result<(), CoreError> {
         let c = self.conn();
         c.execute("UPDATE downloads SET error_code=?1 WHERE id=?2", params![code, id])

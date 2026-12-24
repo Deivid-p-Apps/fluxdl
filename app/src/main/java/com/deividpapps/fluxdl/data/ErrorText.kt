@@ -210,8 +210,16 @@ fun humanizeCodedError(
     action: UserAction = UserAction.GENERIC
 ): String = when (code) {
     "not_found" -> "Este download não existe mais. A lista foi atualizada."
-    "conflict" ->
+    // Conflito com mensagem específica conhecida (já concluído,
+    // pause antes, destino aguardando) usa a mensagem refinada;
+    // a frase genérica só vale pro conflito sem detalhe útil.
+    "conflict" -> if (raw.isNullOrBlank() ||
+        raw.contains("sendo excluído") || raw.contains("encerrado")
+    ) {
         "Este download está ocupado ou sendo excluído. Aguarde um instante e tente de novo."
+    } else {
+        humanizeEngineText(raw, action)
+    }
     "invalid" -> humanizeEngineText(raw, action)
     "database" ->
         "Não foi possível acessar os dados do app agora. Feche e abra o FluxDL; se repetir, reinicie o aparelho."
