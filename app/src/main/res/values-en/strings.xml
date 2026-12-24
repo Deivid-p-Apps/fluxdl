@@ -683,7 +683,7 @@
     <string name="torrent_pieces_map_note">The graph shows the verified proportion; the current library does not expose the piece-by-piece map, so each piece position is not shown.</string>
     <string name="torrent_seeders_unknown">Separate seeders, leechers and availability are not reported by the current library; only peer totals are real, and only while the torrent is active.</string>
     <string name="torrent_peers_detail_full">%1$d active, %2$d connecting, %3$d queued, %4$d dead, %5$d seen</string>
-    <string name="torrent_peers_individual_unknown">The current library does not expose each peer (address, %, speed, client); only the totals above.</string>
+    <string name="torrent_peers_individual_unknown" formatted="false">The current library does not expose each peer (address, %, speed, client); only the totals above.</string>
     <string name="torrent_dht_label">DHT</string>
     <string name="torrent_dht_on">On (finds peers without a tracker)</string>
     <string name="torrent_pex_label">PEX</string>

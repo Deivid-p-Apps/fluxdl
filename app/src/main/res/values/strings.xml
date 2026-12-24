@@ -679,7 +679,7 @@
     <string name="torrent_pieces_map_note">O gráfico mostra a proporção verificada; a biblioteca atual não expõe o mapa parte a parte, então a posição de cada parte não é mostrada.</string>
     <string name="torrent_seeders_unknown">Seeders, leechers e disponibilidade separados não são informados pela biblioteca atual; só os totais de peers são reais, e apenas com o torrent ativo.</string>
     <string name="torrent_peers_detail_full">%1$d ativos, %2$d conectando, %3$d na fila, %4$d mortos, %5$d vistos</string>
-    <string name="torrent_peers_individual_unknown">A biblioteca atual não expõe cada peer (endereço, %, velocidade, cliente); só os totais acima.</string>
+    <string name="torrent_peers_individual_unknown" formatted="false">A biblioteca atual não expõe cada peer (endereço, %, velocidade, cliente); só os totais acima.</string>
     <string name="torrent_dht_label">DHT</string>
     <string name="torrent_dht_on">Ligado (descobre peers sem tracker)</string>
     <string name="torrent_pex_label">PEX</string>
