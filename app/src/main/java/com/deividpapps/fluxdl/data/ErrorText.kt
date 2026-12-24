@@ -174,6 +174,7 @@ private fun rawMessage(t: Throwable?): String? {
     val fromMsg = runCatching {
         t.javaClass.methods
             .firstOrNull { it.name == "getMsg" && it.parameterCount == 0 }
+            ?.apply { isAccessible = true }
             ?.invoke(t) as? String
     }.getOrNull()
     if (!fromMsg.isNullOrBlank()) return fromMsg
@@ -188,6 +189,7 @@ fun errorCodeOf(t: Throwable?): String? {
     val code = runCatching {
         t.javaClass.methods
             .firstOrNull { it.name == "getCode" && it.parameterCount == 0 }
+            ?.apply { isAccessible = true }
             ?.invoke(t) as? String
     }.getOrNull()
     return code?.takeIf { it.isNotBlank() } ?: t.cause?.let { errorCodeOf(it) }
