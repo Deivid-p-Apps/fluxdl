@@ -31,7 +31,7 @@ import com.deividpapps.fluxdl.ui.InfoRow
 import com.deividpapps.fluxdl.ui.NoticeBanner
 import com.deividpapps.fluxdl.ui.NoticeKind
 import com.deividpapps.fluxdl.ui.SectionCard
-import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.takahirom.roborazzi.captureRoboImage
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -129,7 +129,7 @@ class DesignSystemScreenshotTest {
         // (TalkBack lê o mesmo que a screenshot mostra).
         composeRule.onNodeWithText("Downloads").assertIsDisplayed()
         composeRule.onNodeWithText("Pausar").assertIsDisplayed()
-        composeRule.onRoot().captureRoboImage()
+        composeRule.onRoot().captureRoboImage("src/test/snapshots/images/$name.png")
     }
 
     @Test fun designSystem_dark() = capture("design_system_dark", "DARK")
