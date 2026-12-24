@@ -79,6 +79,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -92,6 +93,10 @@ data class FluxUiState(
     /** Vídeos HLS/DASH do SegmentRuntime (lista única: mesmo estado). */
     val segmentDownloads: List<UiDownload> = emptyList(),
     val torrentLoading: Boolean = false,
+    /** Listagem torrent autoritativa (ausência prova exclusão). */
+    val torrentListedOk: Boolean = false,
+    /** Carga HLS/DASH autoritativa (idem, segmentos). */
+    val segmentLoadAuthoritative: Boolean = false,
     val torrentLoadError: String? = null,
     val loading: Boolean = true,
     val filter: DownloadFilter = DownloadFilter.ALL,
@@ -504,32 +509,67 @@ class FluxViewModel(
             }
         }
         viewModelScope.launch {
+            TorrentRuntime.listedOk.collect { listedOk ->
+                _state.update { it.copy(torrentListedOk = listedOk) }
+            }
+        }
+        viewModelScope.launch {
             TorrentRuntime.loadError.collect { error ->
                 _state.update { it.copy(torrentLoadError = error) }
             }
         }
         // HLS/DASH na mesma lista: coletar o StateFlow não baixa nada —
         // quem retoma é o startIfPersisted da Application/boot.
+        // Lista + autoritativo num combine só, aplicados no mesmo
+        // _state.update: coletores separados deixavam a UI ver
+        // autoritativo=true com a lista pré-carga por um tick
+        // (seleção/espera podada de item que tinha carregado). O
+        // runtime também publica antes de subir o flag; o combine
+        // fecha a corrida do lado da UI mesmo com os dois
+        // StateFlows emitindo em sequência.
         viewModelScope.launch {
-            SegmentRuntime.downloads.collect { segments ->
-                val (history, histories, version) =
-                    advanceHistoriesFromSegments(
-                        segments, _state.value.downloads, _state.value.torrents
-                    )
-                _state.update {
-                    if (version >= it.speedHistoryVersion) {
-                        it.copy(
-                            segmentDownloads = segments,
-                            totalSpeedHistory = history,
-                            histories = histories,
-                            speedHistoryVersion = version
-                        )
-                    } else {
-                        it.copy(segmentDownloads = segments)
+            var lastSegments: List<UiDownload>? = null
+            combine(
+                SegmentRuntime.downloads,
+                SegmentRuntime.loadAuthoritative
+            ) { segments, authoritative -> segments to authoritative }
+                .collect { (segments, authoritative) ->
+                    // Emissão só do flag (lista igual): não avança
+                    // histórico de novo — ponto duplicado no
+                    // gráfico por um flip de carga.
+                    if (segments == lastSegments) {
+                        _state.update {
+                            it.copy(
+                                segmentDownloads = segments,
+                                segmentLoadAuthoritative = authoritative
+                            )
+                        }
+                        return@collect
                     }
+                    lastSegments = segments
+                    val (history, histories, version) =
+                        advanceHistoriesFromSegments(
+                            segments, _state.value.downloads,
+                            _state.value.torrents
+                        )
+                    _state.update {
+                        if (version >= it.speedHistoryVersion) {
+                            it.copy(
+                                segmentDownloads = segments,
+                                segmentLoadAuthoritative = authoritative,
+                                totalSpeedHistory = history,
+                                histories = histories,
+                                speedHistoryVersion = version
+                            )
+                        } else {
+                            it.copy(
+                                segmentDownloads = segments,
+                                segmentLoadAuthoritative = authoritative
+                            )
+                        }
+                    }
+                    scheduleDerivedRecompute()
                 }
-                scheduleDerivedRecompute()
-            }
         }
         // Transformação (map de todos os snapshots + históricos +
         // derivados) fora da main: callbacks do Rust chegam a cada

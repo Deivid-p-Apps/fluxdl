@@ -118,12 +118,22 @@ fun statusIcon(status: String): ImageVector = when (status) {
     else -> Icons.Filled.HourglassEmpty
 }
 
-/** Chip de status theme-aware, com ícone e transição de cor entre estados. */
+/**
+ * Chip de status theme-aware, com ícone e transição de cor entre
+ * estados. [highlighted] = sobre o card destacado
+ * (primaryContainer): o fundo do chip caía a 1,00–1,11:1 contra
+ * o card no claro (baixando é o próprio primaryContainer) e a
+ * fronteira do chip sumia; contorno 1dp onPrimaryContainer
+ * define a forma a >= 5,06:1 contra card e fundo do chip nos
+ * 4 accents × claro/escuro (teste de contraste). Fora do card
+ * destacado, chip idêntico ao de sempre, sem contorno.
+ */
 @Composable
 fun StatusChip(
     status: String,
     automationBlock: AutomationBlock? = null,
-    torrentWait: TorrentWaitReason? = null
+    torrentWait: TorrentWaitReason? = null,
+    highlighted: Boolean = false
 ) {
     val scheme = MaterialTheme.colorScheme
     val (bgTarget, fgTarget) = when (status) {
@@ -144,6 +154,11 @@ fun StatusChip(
     Surface(
         color = Color.Transparent,
         shape = RoundedCornerShape(50),
+        border = if (highlighted) {
+            BorderStroke(1.dp, scheme.onPrimaryContainer)
+        } else {
+            null
+        },
         modifier = Modifier.drawBehind {
             drawRoundRect(
                 color = bgState.value,
@@ -192,33 +207,13 @@ fun StatusChip(
 /**
  * Tipo como detalhe discreto do card único: só o torrent ganha
  * marca (download comum é o padrão e não precisa de rótulo).
+ * [highlighted] = sobre o card destacado: mesmo contorno 1dp
+ * onPrimaryContainer do chip de status (surfaceVariant caía a
+ * 1,04–1,11:1 contra o card no claro e a forma sumia).
  */
 @Composable
-fun TorrentKindChip() {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        shape = RoundedCornerShape(50)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Hub,
-                contentDescription = null,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                text = stringResource(R.string.torrent_kind),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
-        }
-    }
-}
+fun TorrentKindChip(highlighted: Boolean = false) =
+    KindChip(R.string.torrent_kind, Icons.Filled.Hub, highlighted)
 
 /**
  * Marca discreta do vídeo em partes (HLS/DASH) no card/detalhe
@@ -226,24 +221,37 @@ fun TorrentKindChip() {
  * mensagem do item.
  */
 @Composable
-fun HlsKindChip() = SegmentKindChip(R.string.hls_kind)
+fun HlsKindChip(highlighted: Boolean = false) =
+    KindChip(R.string.hls_kind, Icons.Filled.Movie, highlighted)
 
 @Composable
-fun DashKindChip() = SegmentKindChip(R.string.dash_kind)
+fun DashKindChip(highlighted: Boolean = false) =
+    KindChip(R.string.dash_kind, Icons.Filled.Movie, highlighted)
 
 @Composable
-private fun SegmentKindChip(labelRes: Int) {
+private fun KindChip(
+    labelRes: Int,
+    icon: ImageVector,
+    highlighted: Boolean
+) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        shape = RoundedCornerShape(50)
+        shape = RoundedCornerShape(50),
+        border = if (highlighted) {
+            BorderStroke(
+                1.dp, MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        } else {
+            null
+        }
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.Movie,
+                imageVector = icon,
                 contentDescription = null,
                 modifier = Modifier.size(14.dp)
             )
@@ -332,7 +340,12 @@ fun CategoryBadge(category: DownloadCategory, modifier: Modifier = Modifier, siz
  * card comum não fica redesenhando pra sempre.
  */
 @Composable
-fun SegmentedProgress(download: UiDownload, modifier: Modifier = Modifier, height: Dp = 8.dp) {
+fun SegmentedProgress(
+    download: UiDownload,
+    modifier: Modifier = Modifier,
+    height: Dp = 8.dp,
+    highlighted: Boolean = false
+) {
     SegmentedProgress(
         status = download.status,
         downloadedBytes = download.downloadedBytes,
@@ -340,7 +353,8 @@ fun SegmentedProgress(download: UiDownload, modifier: Modifier = Modifier, heigh
         segments = download.segmentsTotal,
         isActive = download.isActive,
         modifier = modifier,
-        height = height
+        height = height,
+        highlighted = highlighted
     )
 }
 
@@ -357,7 +371,16 @@ fun SegmentedProgress(
     segments: Int,
     isActive: Boolean,
     modifier: Modifier = Modifier,
-    height: Dp = 8.dp
+    height: Dp = 8.dp,
+    // Card selecionado (primaryContainer): preenchimentos de
+    // status já passam >= 4,5:1 contra o trilho nos 4 accents;
+    // só o cancelado (outline) não passava e vira
+    // onPrimaryContainer nesse estado. O trilho em si
+    // (surfaceVariant) caía a 1,04–1,11:1 contra o card no
+    // claro — a extensão da barra sumia — então destacado ganha
+    // contorno 1dp onPrimaryContainer (>= 5,45:1 contra card e
+    // trilho, 4 accents × claro/escuro; teste de contraste).
+    highlighted: Boolean = false
 ) {
     val scheme = MaterialTheme.colorScheme
     val track = scheme.surfaceVariant
@@ -365,7 +388,11 @@ fun SegmentedProgress(
         "COMPLETED", "FINISHED", "SEEDING" -> scheme.secondary
         "FAILED", "ERROR" -> scheme.error
         "PAUSED" -> scheme.tertiary
-        "CANCELLED" -> scheme.outline
+        "CANCELLED" -> if (highlighted) {
+            scheme.onPrimaryContainer
+        } else {
+            scheme.outline
+        }
         else -> scheme.primary
     }
     val fillState = animateColorAsState(fillTarget, tween(300), label = "progressColor")
@@ -380,9 +407,11 @@ fun SegmentedProgress(
         animationSpec = tween(450),
         label = "progressFraction"
     )
+    val outline = if (highlighted) scheme.onPrimaryContainer else null
     if (fraction == null && isActive) {
         IndeterminateProgress(
             track = track, fillState = fillState, tick = tick,
+            outline = outline,
             segments = segments, modifier = modifier, height = height
         )
         return
@@ -411,6 +440,7 @@ fun SegmentedProgress(
             )
         }
         drawSegmentTicks(tick, segments)
+        outline?.let { drawProgressOutline(it) }
     }
 }
 
@@ -419,6 +449,7 @@ private fun IndeterminateProgress(
     track: Color,
     fillState: State<Color>,
     tick: Color,
+    outline: Color?,
     segments: Int,
     modifier: Modifier,
     height: Dp
@@ -450,7 +481,30 @@ private fun IndeterminateProgress(
             size = Size(segW.coerceAtMost(w), h)
         )
         drawSegmentTicks(tick, segments)
+        outline?.let { drawProgressOutline(it) }
     }
+}
+
+/**
+ * Contorno da barra sobre o card destacado, por cima de
+ * trilho/preenchimento/ticks: define a extensão total da barra
+ * mesmo com preenchimento parcial. Traço de 1dp centrado na
+ * borda interna do pill (inset de meio traço), sem mudar a
+ * altura nem o raio externo.
+ */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope
+    .drawProgressOutline(color: Color) {
+    val stroke = 1.dp.toPx()
+    val inset = stroke / 2f
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(inset, inset),
+        size = Size(size.width - stroke, size.height - stroke),
+        cornerRadius = CornerRadius(
+            (size.height - stroke) / 2f, (size.height - stroke) / 2f
+        ),
+        style = Stroke(width = stroke)
+    )
 }
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawProgressTrack(track: Color) {

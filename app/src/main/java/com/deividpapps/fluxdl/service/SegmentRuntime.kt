@@ -1045,10 +1045,15 @@ object SegmentRuntime {
             }
         }
         // Só agora a carga terminou: join/ações deferidas enxergam
-        // todos os jobs persistidos.
+        // todos os jobs persistidos. Publicar a lista ANTES de
+        // subir o autoritativo (mesma ordem do torrent: snapshot
+        // primeiro, listedOk depois): quem lê o par
+        // (downloads, loadAuthoritative) nunca vê autoritativo
+        // com a lista velha/vazia da pré-carga e poda seleção ou
+        // espera órfã de item que acabou de carregar.
         synchronized(lock) { loaded = true }
-        _loadAuthoritative.value = !transientFailure
         publish()
+        _loadAuthoritative.value = !transientFailure
     }
 
     /**

@@ -274,6 +274,8 @@ fun BrowserScreen(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val fileChooserHolder = remember { FileChooserHolder() }
 
+    // Atalhos localizados (Wikipédia/Wikipedia de strings.xml).
+    val shortcuts = browserShortcuts()
     val sslErrorMsg = stringResource(R.string.browser_ssl_error)
     val loadErrorMsg = stringResource(R.string.browser_load_error)
     val httpErrorMsg = stringResource(R.string.browser_http_error)
@@ -3531,7 +3533,7 @@ fun BrowserScreen(
                 val suggestions = browserSuggestions(
                     visibleHistory,
                     favorites.map { it.name to it.url } +
-                        BROWSER_SHORTCUTS.map { it.label to it.url },
+                        shortcuts.map { it.label to it.url },
                     query
                 )
                 if (suggestions.isNotEmpty()) {

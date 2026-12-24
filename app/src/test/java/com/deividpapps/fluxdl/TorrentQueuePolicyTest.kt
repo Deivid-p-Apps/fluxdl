@@ -511,7 +511,9 @@ class TorrentQueuePolicyTest {
         assertNull(parseSeedRatioCapX100("1,234"))
         assertNull(parseSeedRatioCapX100("-1"))
         assertEquals("0", formatSeedRatioCapX100(0))
-        assertEquals("1,50", formatSeedRatioCapX100(150))
+        // Separador segue o locale: vírgula pt-BR, ponto inglês.
+        assertEquals("1,50", formatSeedRatioCapX100(150, ','))
+        assertEquals("1.50", formatSeedRatioCapX100(150, '.'))
         assertEquals("2", formatSeedRatioCapX100(200))
     }
 }

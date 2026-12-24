@@ -170,7 +170,13 @@ fun containsRedactedMarker(url: String): Boolean {
  * "Download/FluxDL", SAF vira o caminho do documento, arquivo comum
  * vira a pasta pai.
  */
-fun folderDisplayName(outputUri: String?, outputPath: String?): String {
+fun folderDisplayName(
+    outputUri: String?,
+    outputPath: String?,
+    // Rótulo genérico da pasta SAF sem caminho legível: vem de
+    // strings.xml na tela (pt-BR/en); padrão mantém testes/legado.
+    chosenFolderLabel: String = "Pasta escolhida"
+): String {
     if (!outputPath.isNullOrBlank()) {
         val parent = outputPath.replace('\\', '/').substringBeforeLast('/', "")
         val name = parent.substringAfterLast('/')
@@ -211,7 +217,7 @@ fun folderDisplayName(outputUri: String?, outputPath: String?): String {
         // Árvore: o caminho É a pasta escolhida.
         rel
     }
-    return path.trim('/').ifBlank { "Pasta escolhida" }
+    return path.trim('/').ifBlank { chosenFolderLabel }
 }
 
 /**

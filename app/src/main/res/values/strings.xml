@@ -120,6 +120,12 @@
     <string name="accent_amber">Âmbar</string>
     <string name="language">Idioma</string>
     <string name="language_pt">Português (Brasil)</string>
+    <string name="language_en">English</string>
+    <string name="language_follows_system">Segue a lista de idiomas do aparelho (resolução de recursos do Android): inglês quando os recursos resolvem em inglês, português nos demais casos.</string>
+    <!-- Marcador do idioma resolvido: values/ = pt, values-en/ = en.
+         A tela de Aparência lê isto em vez de chutar pelo primeiro
+         idioma do aparelho (ex.: francês + inglês resolve inglês). -->
+    <string name="ui_language_code">pt</string>
 
     <string name="downloads_section">Downloads</string>
     <string name="wifi_only">Somente no Wi-Fi</string>
@@ -219,6 +225,7 @@
     <string name="browser_paste_address">Colar endereço</string>
     <string name="browser_home_subtitle">Busque ou cole um link para baixar sem anúncios.</string>
     <string name="browser_shortcuts">Atalhos</string>
+    <string name="wikipedia">Wikipédia</string>
     <string name="browser_recent">Recentes</string>
     <string name="browser_no_recent">Nenhuma página recente. Use a busca ou um atalho acima.</string>
     <string name="browser_copy_link">Copiar link</string>
@@ -358,8 +365,11 @@
         <item quantity="other">%1$d downloads serão excluídos.</item>
     </plurals>
     <string name="delete_selected_title">Excluir selecionados</string>
-    <string name="selected_item">Selecionado</string>
-    <string name="not_selected_item">Não selecionado</string>
+    <string name="detail_selected_item">Detalhe aberto ao lado</string>
+    <string name="detail_pane_empty_title">Nenhum download selecionado</string>
+    <string name="detail_pane_empty_desc">Toque em um download da lista para ver os detalhes aqui.</string>
+    <string name="close_detail">Fechar detalhes</string>
+    <string name="chosen_folder">Pasta escolhida</string>
     <string name="expanded">Expandido</string>
     <string name="collapsed">Recolhido</string>
     <string name="open_menu">Abrir menu</string>

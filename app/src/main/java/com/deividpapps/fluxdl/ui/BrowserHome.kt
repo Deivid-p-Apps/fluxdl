@@ -61,11 +61,20 @@ import com.deividpapps.fluxdl.data.hostFromUrl
 /** Página inicial interna do navegador e atalhos. */
 internal data class BrowserShortcut(val label: String, val url: String)
 
-internal val BROWSER_SHORTCUTS = listOf(
+/**
+ * Atalhos da página inicial. Nomes próprios iguais nos dois
+ * idiomas ficam literais; Wikipédia/Wikipedia vem de
+ * strings.xml (paridade pt/en).
+ */
+@Composable
+internal fun browserShortcuts(): List<BrowserShortcut> = listOf(
     BrowserShortcut("Google", "https://www.google.com/"),
     BrowserShortcut("YouTube", "https://www.youtube.com/"),
     BrowserShortcut("GitHub", "https://github.com/"),
-    BrowserShortcut("Wikipédia", "https://www.wikipedia.org/")
+    BrowserShortcut(
+        stringResource(R.string.wikipedia),
+        "https://www.wikipedia.org/"
+    )
 )
 
 /** Página inicial interna limpa: marca, busca grande, atalhos e recentes. */
@@ -84,6 +93,7 @@ internal fun BrowserHome(
     // anônima não aparece na home normal (nem em outra guia) ao
     // trocar de guia — a composição é a mesma, o estado não.
     var query by remember(tabId, incognito) { mutableStateOf("") }
+    val shortcuts = browserShortcuts()
     val searchFieldLabel = stringResource(R.string.browser_address_label)
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -200,7 +210,7 @@ internal fun BrowserHome(
                     // chama já passa vazio; aqui é a segunda trava).
                     if (incognito) emptyList() else history,
                     favorites.map { it.name to it.url } +
-                        BROWSER_SHORTCUTS.map { it.label to it.url },
+                        shortcuts.map { it.label to it.url },
                     query
                 )
                 if (suggestions.isNotEmpty()) {
@@ -233,12 +243,12 @@ internal fun BrowserHome(
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 // Em 320dp sobram 272dp: 4 itens de 76dp estouravam a
                 // linha. Item encolhe até caber, teto de 76dp no resto.
-                val itemWidth = minOf(76.dp, maxWidth / BROWSER_SHORTCUTS.size)
+                val itemWidth = minOf(76.dp, maxWidth / shortcuts.size)
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                BROWSER_SHORTCUTS.forEach { shortcut ->
+                shortcuts.forEach { shortcut ->
                     val shortcutDescription = stringResource(
                         R.string.browser_shortcut_description, shortcut.label
                     ) + ", " + (hostFromUrl(shortcut.url) ?: shortcut.url)

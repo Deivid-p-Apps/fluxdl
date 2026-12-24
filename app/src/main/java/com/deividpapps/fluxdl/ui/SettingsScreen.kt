@@ -336,8 +336,27 @@ private fun AppearanceSettings(state: FluxUiState, vm: FluxViewModel) {
             }
         }
         SectionCard(title = stringResource(R.string.language)) {
+            // Sem seletor próprio: o app segue a lista de idiomas
+            // do aparelho pela resolução de recursos do Android.
+            // O idioma em uso vem do marcador resolvido
+            // (ui_language_code: pt em values/, en em values-en/),
+            // nunca do primeiro idioma do aparelho — francês +
+            // inglês resolve inglês, e locales[0] diria português.
+            // A linha mostra o idioma em uso, sem fingir uma
+            // escolha que não existe aqui.
+            val englishUi =
+                stringResource(R.string.ui_language_code) == "en"
             SettingsRow(
-                title = stringResource(R.string.language_pt),
+                title = stringResource(
+                    if (englishUi) {
+                        R.string.language_en
+                    } else {
+                        R.string.language_pt
+                    }
+                ),
+                subtitle = stringResource(
+                    R.string.language_follows_system
+                ),
                 trailing = {
                     Icon(
                         Icons.Filled.Check,

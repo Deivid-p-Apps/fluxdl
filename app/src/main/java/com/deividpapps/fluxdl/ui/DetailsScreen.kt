@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
@@ -63,6 +65,8 @@ import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.core.TorrentSnapshot
 import com.deividpapps.fluxdl.data.IdentityVersion
 import com.deividpapps.fluxdl.data.ItemKind
+import com.deividpapps.fluxdl.data.detailDialogStale
+import com.deividpapps.fluxdl.data.detailSelectionStale
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.UnifiedItem
 import com.deividpapps.fluxdl.data.httpItemKey
@@ -103,6 +107,25 @@ import org.json.JSONObject
  * no HLS/DASH, sem atualizar link). [itemKey] é a chave da lista
  * única (http:<id> / torrent:<id> / hls:<id> / dash:<id>).
  */
+/** Diálogos do detalhe (único HTTP/torrent/HLS/DASH). */
+internal enum class DetailDialogKind {
+    UPDATE_LINK, RETRY_COMPLETED, AUTOMATION, DELETE
+}
+
+/**
+ * Diálogo aberto no detalhe, içado para o FluxApp: cruzar o
+ * breakpoint largo/compacto troca a posição do detalhe na
+ * composição (painel ao lado x tela cheia) e o diálogo — com
+ * checkbox e texto digitado no atualizar link — não pode
+ * morrer. Renderização em [DetailDialogs], fora do ramo do
+ * layout; trocar/limpar a seleção limpa este estado no FluxApp.
+ */
+internal data class DetailDialogState(
+    val itemKey: String,
+    val kind: DetailDialogKind,
+    val deleteFile: Boolean = false
+)
+
 @Composable
 fun DetailsScreen(
     state: FluxUiState,
@@ -110,7 +133,11 @@ fun DetailsScreen(
     itemKey: String,
     onOpenFile: (UiDownload) -> Unit,
     onBack: () -> Unit = {},
-    onFeedback: (String) -> Unit = {}
+    onFeedback: (String) -> Unit = {},
+    // Estado içado pelo FluxApp (sobrevive ao breakpoint):
+    // diálogo aberto e rolagem do item selecionado.
+    dialogState: MutableState<DetailDialogState?>,
+    scrollState: ScrollState
 ) {
     // Sem prefixo = id HTTP cru gravado por versão anterior.
     val httpItem = if (!itemKey.startsWith("torrent:") &&
@@ -136,14 +163,16 @@ fun DetailsScreen(
         null
     }
     when {
-        httpItem != null -> HttpDetails(state, vm, httpItem, onOpenFile, onBack)
+        httpItem != null -> HttpDetails(
+            state, vm, httpItem, onOpenFile, dialogState, scrollState
+        )
         segmentItem != null -> HttpDetails(
-            state, vm, segmentItem, onOpenFile, onBack,
+            state, vm, segmentItem, onOpenFile, dialogState, scrollState,
             isHls = itemKey.startsWith("hls:"),
             isDash = itemKey.startsWith("dash:")
         )
         torrentItem != null -> TorrentDetails(
-            state, vm, torrentItem, onBack, onFeedback
+            state, vm, torrentItem, onFeedback, dialogState, scrollState
         )
         state.loading || state.torrentLoading -> {
             Column(
@@ -174,13 +203,294 @@ fun DetailsScreen(
     }
 }
 
+
+/**
+ * Diálogos do detalhe renderizados pelo FluxApp, fora do ramo
+ * largo/compacto (ver [DetailDialogState]). Item sempre fresco
+ * do estado; diálogo não-renderizável (item sumiu pós-carga
+ * autoritativa, tipo que não vale mais pro item, ou fora da
+ * área lista/detalhe — navegador/configurações) é LIMPO, não
+ * só escondido, espelhando HomeDialogs: escondido ele
+ * ressuscitava ao item voltar a casar ou pipocava sobre outra
+ * tela. A decisão é a política pura [detailDialogStale]; aqui
+ * só se aplica (não renderiza no mesmo frame e limpa no
+ * efeito, sem apagar diálogo mais novo que tenha substituído
+ * este).
+ */
+@Composable
+internal fun DetailDialogs(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    dialogState: MutableState<DetailDialogState?>,
+    // Área lista/detalhe (Home/Detalhe): fora dela o diálogo
+    // nunca renderiza nem sobrevive.
+    inListDetailArea: Boolean,
+    // Seleção atual: diálogo de outra seleção (fechada/trocada)
+    // limpa sem um frame sobre a lista.
+    selectedDetailId: String?,
+    onBack: () -> Unit
+) {
+    val dialog = dialogState.value ?: return
+    val itemKey = dialog.itemKey
+    val isSegment = itemKey.startsWith("hls:") ||
+        itemKey.startsWith("dash:")
+    val httpItem = when {
+        itemKey.startsWith("torrent:") -> null
+        isSegment -> state.segmentDownloads.firstOrNull {
+            it.id == itemKey.substringAfter(':')
+        }
+        else -> state.downloads.firstOrNull {
+            it.id == itemKey.removePrefix("http:")
+        }
+    }
+    val torrentItem = if (itemKey.startsWith("torrent:")) {
+        val id = itemKey.removePrefix("torrent:").toLongOrNull()
+        state.torrents.firstOrNull { it.id == id }
+    } else {
+        null
+    }
+    val isTorrent = itemKey.startsWith("torrent:")
+    val itemExists = httpItem != null || torrentItem != null
+    // Tipo vale pro tipo do item (pela chave, definitivo) e
+    // estado vale agora: atualizar link com o item concluído
+    // não vale mais (concluiu com o diálogo aberto); item
+    // ausente tem estado desconhecido e quem decide é a
+    // ausência autoritativa.
+    val typeApplicable = when (dialog.kind) {
+        DetailDialogKind.UPDATE_LINK,
+        DetailDialogKind.RETRY_COMPLETED -> !isSegment && !isTorrent
+        DetailDialogKind.AUTOMATION, DetailDialogKind.DELETE -> true
+    }
+    val statusApplicable = when (dialog.kind) {
+        DetailDialogKind.UPDATE_LINK ->
+            httpItem?.status != "COMPLETED"
+        else -> true
+    }
+    val stale = detailDialogStale(
+        hasDialog = true,
+        inListDetailArea = inListDetailArea,
+        matchesSelection = dialog.itemKey == selectedDetailId,
+        itemExists = itemExists,
+        typeApplicable = typeApplicable,
+        statusApplicable = statusApplicable,
+        authoritativeAbsence = detailSelectionStale(
+            hasSelection = true,
+            itemExists = itemExists,
+            isTorrent = isTorrent,
+            isSegment = isSegment,
+            loading = state.loading,
+            torrentLoading = state.torrentLoading,
+            torrentListedOk = state.torrentListedOk,
+            segmentLoadAuthoritative = state.segmentLoadAuthoritative
+        )
+    )
+    LaunchedEffect(dialog, stale) {
+        if (stale && dialogState.value == dialog) {
+            dialogState.value = null
+        }
+    }
+    // Não-renderizável não espera o efeito pra sumir da tela:
+    // fora da área lista/detalhe nem um frame sobre navegador/
+    // configurações; item ausente sem prova também não
+    // renderiza fantasma enquanto a carga não decide.
+    if (stale || !itemExists || !statusApplicable) return
+    val deletedMsg = stringResource(R.string.torrent_deleted)
+    when (dialog.kind) {
+        DetailDialogKind.UPDATE_LINK -> {
+            // Se concluiu com o diálogo aberto, não confirma por
+            // cima do arquivo pronto.
+            val item = httpItem?.takeIf {
+                !isSegment && it.status != "COMPLETED"
+            }
+            if (item != null) {
+                UpdateLinkDialog(
+                    item = item,
+                    vm = vm,
+                    onDismiss = { dialogState.value = null }
+                )
+            }
+        }
+        DetailDialogKind.RETRY_COMPLETED -> {
+            val item = httpItem?.takeIf { !isSegment }
+            if (item != null) {
+                AlertDialog(
+                    onDismissRequest = { dialogState.value = null },
+                    title = {
+                        Text(stringResource(R.string.retry_completed_title))
+                    },
+                    text = {
+                        Text(stringResource(R.string.retry_completed_text))
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            dialogState.value = null
+                            vm.retry(item.id)
+                        }) { Text(stringResource(R.string.retry)) }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { dialogState.value = null }
+                        ) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    }
+                )
+            }
+        }
+        DetailDialogKind.AUTOMATION -> {
+            if (httpItem != null || torrentItem != null) {
+                AutomationModeDialog(
+                    itemKey = itemKey,
+                    settings = state.settings,
+                    onSelect = { mode ->
+                        vm.setAutomationMode(itemKey, mode)
+                        dialogState.value = null
+                    },
+                    onDismiss = { dialogState.value = null }
+                )
+            }
+        }
+        DetailDialogKind.DELETE -> {
+            when {
+                torrentItem != null -> AlertDialog(
+                    onDismissRequest = { dialogState.value = null },
+                    title = {
+                        Text(stringResource(R.string.torrent_delete_title))
+                    },
+                    text = {
+                        Column {
+                            Text(
+                                torrentItem.name,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(R.string.torrent_delete_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            DeleteFileCheckboxRow(dialog.deleteFile) {
+                                dialogState.value =
+                                    dialog.copy(deleteFile = it)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                vm.deleteTorrent(
+                                    torrentItem.id, dialog.deleteFile,
+                                    deletedMsg
+                                )
+                                dialogState.value = null
+                                onBack()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme
+                                    .error,
+                                contentColor = MaterialTheme.colorScheme
+                                    .onError
+                            )
+                        ) { Text(stringResource(R.string.delete)) }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { dialogState.value = null }
+                        ) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    }
+                )
+                httpItem != null -> AlertDialog(
+                    onDismissRequest = { dialogState.value = null },
+                    title = {
+                        Text(
+                            stringResource(R.string.delete),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    text = {
+                        Column {
+                            Text(
+                                httpItem.fileName,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            // DASH em dois arquivos: o áudio ao lado
+                            // também sai com "excluir arquivo" —
+                            // nomeia.
+                            httpItem.secondaryFileName?.let { secondary ->
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    stringResource(
+                                        R.string.delete_secondary_file_note,
+                                        secondary
+                                    ),
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            DeleteFileCheckboxRow(dialog.deleteFile) {
+                                dialogState.value =
+                                    dialog.copy(deleteFile = it)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                vm.delete(httpItem.id, dialog.deleteFile)
+                                dialogState.value = null
+                                // Item some da lista ao excluir:
+                                // volta pra Home em vez de cair na
+                                // tela vazia de não encontrado.
+                                onBack()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme
+                                    .error,
+                                contentColor = MaterialTheme.colorScheme
+                                    .onError
+                            )
+                        ) {
+                            Text(
+                                stringResource(R.string.delete),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { dialogState.value = null }
+                        ) {
+                            Text(
+                                stringResource(R.string.cancel),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                )
+                else -> Unit
+            }
+        }
+    }
+}
+
 @Composable
 private fun HttpDetails(
     state: FluxUiState,
     vm: FluxViewModel,
     item: UiDownload,
     onOpenFile: (UiDownload) -> Unit,
-    onBack: () -> Unit,
+    dialogState: MutableState<DetailDialogState?>,
+    scrollState: ScrollState,
     isHls: Boolean = false,
     isDash: Boolean = false
 ) {
@@ -197,10 +507,6 @@ private fun HttpDetails(
         }
     }
 
-    var showUpdate by remember { mutableStateOf(false) }
-    var showRetryCompleted by remember { mutableStateOf(false) }
-    var showAutomation by remember { mutableStateOf(false) }
-    var showDelete by remember { mutableStateOf(false) }
     val itemKey = when {
         isDash -> dashItemKey(item.id)
         isHls -> hlsItemKey(item.id)
@@ -208,9 +514,9 @@ private fun HttpDetails(
     }
     val automationBlock = state.automationBlocks[itemKey]
         ?.takeIf { item.status == "PAUSED" }
-    var deleteFile by remember { mutableStateOf(false) }
 
     UnifiedDetailLayout(
+        scrollState = scrollState,
         item = when {
             isDash -> item.toUnifiedDash()
             isHls -> item.toUnifiedHls()
@@ -349,7 +655,10 @@ private fun HttpDetails(
                 InfoRow(stringResource(R.string.url), item.url)
                 InfoRow(
                     stringResource(R.string.folder),
-                    folderDisplayName(item.outputUri, item.outputPath)
+                    folderDisplayName(
+                        item.outputUri, item.outputPath,
+                        stringResource(R.string.chosen_folder)
+                    )
                 )
                 if (isSegment) {
                     // Formato/qualidade/duração vão no log abaixo;
@@ -468,7 +777,11 @@ private fun HttpDetails(
                 // HLS/DASH sem atualizar link: qualidade/segmentos
                 // nascem do manifesto; baixar de novo é pela página.
                 if (!isSegment) FilledTonalButton(
-                    onClick = { showUpdate = true },
+                    onClick = {
+                        dialogState.value = DetailDialogState(
+                            itemKey, DetailDialogKind.UPDATE_LINK
+                        )
+                    },
                     // Concluído: atualizar o link reenfileirava e baixava
                     // de novo por cima do arquivo pronto.
                     enabled = item.status != "COMPLETED",
@@ -487,7 +800,10 @@ private fun HttpDetails(
                         // Concluído: baixar de novo por cima do arquivo
                         // pronto exige confirmação explícita.
                         if (item.status == "COMPLETED") {
-                            showRetryCompleted = true
+                            dialogState.value = DetailDialogState(
+                                itemKey,
+                                DetailDialogKind.RETRY_COMPLETED
+                            )
                         } else {
                             vm.retry(item.id)
                         }
@@ -510,7 +826,11 @@ private fun HttpDetails(
             }
             if (item.status != "COMPLETED") {
                 FilledTonalButton(
-                    onClick = { showAutomation = true },
+                    onClick = {
+                        dialogState.value = DetailDialogState(
+                            itemKey, DetailDialogKind.AUTOMATION
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
                 ) {
                     Icon(
@@ -535,7 +855,11 @@ private fun HttpDetails(
                     }
                 }
                 OutlinedButton(
-                    onClick = { showDelete = true },
+                    onClick = {
+                        dialogState.value = DetailDialogState(
+                            itemKey, DetailDialogKind.DELETE
+                        )
+                    },
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.error
                     ),
@@ -551,93 +875,6 @@ private fun HttpDetails(
                 }
             }
         },
-        dialogs = {
-        // Se concluiu com o diálogo aberto, não confirma por cima do
-        // arquivo pronto (o botão já desabilita em COMPLETED).
-        if (showRetryCompleted) {
-            AlertDialog(
-                onDismissRequest = { showRetryCompleted = false },
-                title = { Text(stringResource(R.string.retry_completed_title)) },
-                text = { Text(stringResource(R.string.retry_completed_text)) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showRetryCompleted = false
-                        vm.retry(item.id)
-                    }) { Text(stringResource(R.string.retry)) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showRetryCompleted = false }) {
-                        Text(stringResource(R.string.cancel))
-                    }
-                }
-            )
-        }
-        if (showUpdate && !isSegment && item.status != "COMPLETED") {
-            UpdateLinkDialog(
-                item = item,
-                vm = vm,
-                onDismiss = { showUpdate = false }
-            )
-        }
-
-        if (showAutomation) {
-            AutomationModeDialog(
-                itemKey = itemKey,
-                settings = state.settings,
-                onSelect = { mode ->
-                    vm.setAutomationMode(itemKey, mode)
-                    showAutomation = false
-                },
-                onDismiss = { showAutomation = false }
-            )
-        }
-        if (showDelete) {
-            AlertDialog(
-                onDismissRequest = { showDelete = false },
-                title = { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                text = {
-                    Column {
-                        Text(item.fileName, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        // DASH em dois arquivos: o áudio ao lado
-                        // também sai com "excluir arquivo" — nomeia.
-                        item.secondaryFileName?.let { secondary ->
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                stringResource(
-                                    R.string.delete_secondary_file_note,
-                                    secondary
-                                ),
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            vm.delete(item.id, deleteFile)
-                            showDelete = false
-                            // Item some da lista ao excluir: volta pra Home
-                            // em vez de cair na tela vazia de não encontrado.
-                            onBack()
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
-                        )
-                    ) { Text(stringResource(R.string.delete), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDelete = false }) {
-                        Text(stringResource(R.string.cancel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            )
-        }
-        }
     )
 }
 
@@ -646,18 +883,15 @@ private fun TorrentDetails(
     state: FluxUiState,
     vm: FluxViewModel,
     torrent: TorrentSnapshot,
-    onBack: () -> Unit,
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    dialogState: MutableState<DetailDialogState?>,
+    scrollState: ScrollState
 ) {
     val torrentKey = "${torrent.id}:${torrent.infoHash.lowercase()}"
-    var showDelete by remember(torrentKey) { mutableStateOf(false) }
-    var showAutomation by remember(torrentKey) { mutableStateOf(false) }
     val automationBlock = state.automationBlocks[
         torrentItemKey(torrent.id)
     ]?.takeIf { torrent.status == "PAUSED" }
-    var deleteFiles by remember(torrentKey) { mutableStateOf(false) }
     val seedEnabledMsg = stringResource(R.string.torrent_seed_enabled_feedback)
-    val deletedMsg = stringResource(R.string.torrent_deleted)
     // Derivados O(n) (projeção unificada e restante do escopo
     // selecionado) fora da main thread a cada poll. A semente
     // do primeiro frame é O(1) (agregados do snapshot, escopo
@@ -693,6 +927,7 @@ private fun TorrentDetails(
 
     val torrentWait = state.torrentWaits[torrentItemKey(torrent.id)]
     UnifiedDetailLayout(
+        scrollState = scrollState,
         item = unified.copy(
             automationBlock = automationBlock,
             torrentWait = torrentWait
@@ -1188,7 +1423,12 @@ private fun TorrentDetails(
             }
             if (torrent.status != "FINISHED") {
                 FilledTonalButton(
-                    onClick = { showAutomation = true },
+                    onClick = {
+                        dialogState.value = DetailDialogState(
+                            torrentItemKey(torrent.id),
+                            DetailDialogKind.AUTOMATION
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
                 ) {
                     Icon(
@@ -1201,7 +1441,12 @@ private fun TorrentDetails(
                 }
             }
             OutlinedButton(
-                onClick = { showDelete = true },
+                onClick = {
+                    dialogState.value = DetailDialogState(
+                        torrentItemKey(torrent.id),
+                        DetailDialogKind.DELETE
+                    )
+                },
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = MaterialTheme.colorScheme.error
                 ),
@@ -1216,60 +1461,6 @@ private fun TorrentDetails(
                 Text(stringResource(R.string.delete))
             }
         },
-        dialogs = {
-        if (showAutomation) {
-            AutomationModeDialog(
-                itemKey = torrentItemKey(torrent.id),
-                settings = state.settings,
-                onSelect = { mode ->
-                    vm.setAutomationMode(torrentItemKey(torrent.id), mode)
-                    showAutomation = false
-                },
-                onDismiss = { showAutomation = false }
-            )
-        }
-        if (showDelete) {
-            AlertDialog(
-                onDismissRequest = { showDelete = false },
-                title = { Text(stringResource(R.string.torrent_delete_title)) },
-                text = {
-                    Column {
-                        Text(
-                            torrent.name,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            stringResource(R.string.torrent_delete_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        DeleteFileCheckboxRow(deleteFiles) { deleteFiles = it }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            vm.deleteTorrent(torrent.id, deleteFiles, deletedMsg)
-                            showDelete = false
-                            onBack()
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
-                        )
-                    ) { Text(stringResource(R.string.delete)) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDelete = false }) {
-                        Text(stringResource(R.string.cancel))
-                    }
-                }
-            )
-        }
-        }
     )
 }
 
@@ -1282,17 +1473,20 @@ private fun TorrentDetails(
  */
 @Composable
 private fun UnifiedDetailLayout(
+    // Rolagem içada pelo FluxApp chaveada pela seleção: cruzar o
+    // breakpoint preserva a posição; trocar o item começa do
+    // topo do novo detalhe.
+    scrollState: ScrollState,
     item: UnifiedItem,
     segments: Int,
     errorText: String?,
     infoText: String? = null,
     headerExtra: (@Composable () -> Unit)? = null,
     sections: @Composable ColumnScope.() -> Unit,
-    actions: @Composable ColumnScope.() -> Unit,
-    dialogs: @Composable () -> Unit = {}
+    actions: @Composable ColumnScope.() -> Unit
 ) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        Modifier.fillMaxSize().verticalScroll(scrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1411,7 +1605,6 @@ private fun UnifiedDetailLayout(
         actions()
         Spacer(Modifier.height(24.dp))
     }
-    dialogs()
 }
 
 @Composable

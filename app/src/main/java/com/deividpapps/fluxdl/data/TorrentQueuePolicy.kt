@@ -573,14 +573,24 @@ fun parseSeedRatioCapX100(text: String): Int? {
     return total.takeIf { it in 0..10_000 }
 }
 
-/** Centésimos -> texto da tela ("0" desligado, "1,50"). */
-fun formatSeedRatioCapX100(x100: Int): String {
+/**
+ * Centésimos -> texto da tela ("0" desligado, "1,50" em pt-BR,
+ * "1.50" em inglês): separador decimal do locale em uso, nunca
+ * vírgula fixa com a interface em inglês. O parse aceita os dois.
+ */
+fun formatSeedRatioCapX100(
+    x100: Int,
+    decimalSeparator: Char =
+        java.text.DecimalFormatSymbols.getInstance(Locale.getDefault())
+            .decimalSeparator
+): String {
     if (x100 <= 0) return "0"
     val whole = x100 / 100
     val fraction = x100 % 100
     return if (fraction == 0) {
         whole.toString()
     } else {
-        "$whole," + fraction.toString().padStart(2, '0')
+        "$whole$decimalSeparator" +
+            fraction.toString().padStart(2, '0')
     }
 }

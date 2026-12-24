@@ -2,6 +2,7 @@ package com.deividpapps.fluxdl.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
@@ -101,22 +102,15 @@ private fun fluxTypography(): Typography = Typography(
 )
 
 /**
- * Tema único do app: TODOS os papéis de cor definidos nos dois esquemas,
- * derivados do accent — nenhum roxo baseline do Material vazando em
- * sheets/chips/badges. Escuro por padrão: fundo #151515, cartões grafite.
+ * Esquema de cores real do tema (accent x claro/escuro), fora da
+ * composição para o teste de contraste provar os tokens que a UI
+ * usa — nada de cópia de fórmula no teste.
  */
-@Composable
-fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
-    val systemDark = isSystemInDarkTheme()
-    val dark = when (settings.themeMode) {
-        "LIGHT" -> false
-        "DARK" -> true
-        else -> systemDark
-    }
-    val accent = accentColorFor(settings.accent)
-    val secondaryAccent = secondaryAccentFor(settings.accent, accent)
-    val tertiaryAccent = tertiaryAccentFor(settings.accent, accent)
-    val scheme = if (dark) {
+internal fun fluxColorScheme(accentName: String, dark: Boolean): ColorScheme {
+    val accent = accentColorFor(accentName)
+    val secondaryAccent = secondaryAccentFor(accentName, accent)
+    val tertiaryAccent = tertiaryAccentFor(accentName, accent)
+    return if (dark) {
         val background = Color(0xFF151515)
         val surface = Color(0xFF1E1E1E)
         darkColorScheme(
@@ -160,7 +154,7 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
     } else {
         val background = Color(0xFFF6F6F6)
         lightColorScheme(
-            primary = lightPrimaryFor(settings.accent),
+            primary = lightPrimaryFor(accentName),
             onPrimary = Color.White,
             primaryContainer = lerp(Color.White, accent, 0.34f),
             onPrimaryContainer = lerp(Color.Black, accent, 0.45f),
@@ -198,6 +192,22 @@ fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
             surfaceContainerHighest = Color(0xFFE6E6E6)
         )
     }
+}
+
+/**
+ * Tema único do app: TODOS os papéis de cor definidos nos dois esquemas,
+ * derivados do accent — nenhum roxo baseline do Material vazando em
+ * sheets/chips/badges. Escuro por padrão: fundo #151515, cartões grafite.
+ */
+@Composable
+fun FluxTheme(settings: AppSettings, content: @Composable () -> Unit) {
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (settings.themeMode) {
+        "LIGHT" -> false
+        "DARK" -> true
+        else -> systemDark
+    }
+    val scheme = fluxColorScheme(settings.accent, dark)
     // M3 Expressive adotado só onde não mexe no visual aprovado:
     // motionScheme expressivo (springs) nos componentes que já animam
     // (chips, sheets, FAB) e os raios novos largeIncreased/

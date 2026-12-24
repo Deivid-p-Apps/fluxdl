@@ -32,9 +32,13 @@ Gerenciador de downloads Android sem anúncios: Kotlin + Compose
   navegador só oferecem/abrem o fluxo com confirmação. Prévia de
   torrent busca metadados (expõe IP) só após toque explícito, e o
   aviso de IP fica visível onde torrent é adicionado/detalhado.
-- **Erro humano em PT-BR**, com próximo passo quando houver: nunca
-  texto cru de exceção, classe, `msg=` ou JSON na tela/log de UI.
-  Strings em `strings.xml` (PT-BR), sem texto solto no código.
+- **Erro humano**, com próximo passo quando houver: nunca texto
+  cru de exceção, classe, `msg=` ou JSON na tela/log de UI.
+  Strings de UI em `strings.xml` (pt-BR em `values/`, inglês em
+  `values-en/`, paridade de chaves/placeholders sempre), sem texto
+  solto no código. Limite declarado: mensagens que nascem nos
+  motores/humanizador fora do `strings.xml` ainda são pt-BR mesmo
+  com a interface em inglês (ver README).
 - **Segredos nunca em UI/log/disco**: token de URL, cookie, header
   sensível, proxy com senha e magnet com tracker não entram em
   rótulo, histórico, hash persistido ou mensagem. Clipboard

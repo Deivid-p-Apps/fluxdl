@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,11 +24,15 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ArrowBack
@@ -43,6 +48,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FabPosition
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -79,6 +86,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
@@ -94,7 +102,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.CapturedLink
+import com.deividpapps.fluxdl.data.ListDetailBackAction
+import com.deividpapps.fluxdl.data.detailSelectionStale
 import com.deividpapps.fluxdl.data.drawerEdgeGestureEnabled
+import com.deividpapps.fluxdl.data.isExpandedListDetail
+import com.deividpapps.fluxdl.data.listDetailBackAction
+import com.deividpapps.fluxdl.data.listPaneWidthDp
 import com.deividpapps.fluxdl.data.hiddenBrowserBlockerConsumes
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.FeedbackActionOutcome
@@ -372,6 +385,74 @@ fun FluxAppRoute(
 
         var screen by rememberSaveable(stateSaver = ScreenSaver) {
             mutableStateOf<Screen>(Screen.Home)
+        }
+        // Layout largo lista+detalhe (ListDetailPolicy): a seleção
+        // É a tela de detalhe — em largura expandida Home/Detalhe
+        // mostram os dois painéis; girar/redimensionar preserva a
+        // seleção porque ela já vive neste estado salvo. Largura da
+        // janela (configuration), não do aparelho: multi-janela e
+        // foldable respondem ao espaço real disponível.
+        val windowWidthDp = LocalConfiguration.current.screenWidthDp
+        val expandedListDetail = isExpandedListDetail(windowWidthDp)
+        val listVisible = screen is Screen.Home ||
+            (expandedListDetail && screen is Screen.Details)
+        val selectedDetailId = (screen as? Screen.Details)?.id
+        // Diálogos da lista/detalhe e rolagem do detalhe içados
+        // pra cá: cruzar o breakpoint troca a posição da Home/
+        // detalhe na composição e nada disso pode morrer (ver
+        // HomeDialogState/DetailDialogState). Rolagem chaveada
+        // pela seleção: trocar o item começa do topo, cruzar o
+        // breakpoint com o mesmo item preserva a posição.
+        val homeDialogs = remember { HomeDialogState() }
+        val detailDialogState = remember {
+            mutableStateOf<DetailDialogState?>(null)
+        }
+        val detailScrollState = remember(selectedDetailId) {
+            ScrollState(0)
+        }
+        // Seleção fantasma: item excluído (lote, outro fluxo)
+        // com o detalhe aberto limpa a seleção pós-loading —
+        // painel/tela "não encontrado" não fica pra sempre.
+        val selectedItemExists = remember(
+            selectedDetailId, state.downloads,
+            state.segmentDownloads, state.torrents
+        ) {
+            val id = selectedDetailId
+            when {
+                id == null -> false
+                id.startsWith("torrent:") -> state.torrents.any {
+                    it.id == id.removePrefix("torrent:").toLongOrNull()
+                }
+                id.startsWith("hls:") || id.startsWith("dash:") ->
+                    state.segmentDownloads.any {
+                        it.id == id.substringAfter(':')
+                    }
+                else -> state.downloads.any {
+                    it.id == id.removePrefix("http:")
+                }
+            }
+        }
+        val selectionStale = detailSelectionStale(
+            hasSelection = selectedDetailId != null,
+            itemExists = selectedItemExists,
+            isTorrent = selectedDetailId?.startsWith("torrent:") == true,
+            isSegment = selectedDetailId?.startsWith("hls:") == true ||
+                selectedDetailId?.startsWith("dash:") == true,
+            loading = state.loading,
+            torrentLoading = state.torrentLoading,
+            torrentListedOk = state.torrentListedOk,
+            segmentLoadAuthoritative = state.segmentLoadAuthoritative
+        )
+        LaunchedEffect(selectionStale) {
+            if (selectionStale) screen = Screen.Home
+        }
+        // Diálogo do detalhe não sobrevive à troca/limpeza da
+        // seleção (ressuscitaria ao reselecionar o item); cruzar
+        // o breakpoint não muda a seleção, então não limpa.
+        LaunchedEffect(selectedDetailId) {
+            if (detailDialogState.value?.itemKey != selectedDetailId) {
+                detailDialogState.value = null
+            }
         }
         var settingsCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
         val settingsCategory = settingsCategoryName?.let { name ->
@@ -705,11 +786,35 @@ fun FluxAppRoute(
         // No navegador quem decide o voltar é o BrowserScreen (sheet -> edição
         // -> página -> página inicial interna -> Home do app), sem conflito.
         // Em Configurações: categoria -> lista de categorias -> início.
-        BackHandler(enabled = screen !is Screen.Home && screen !is Screen.Browser) {
-            if (screen is Screen.Settings && settingsCategory != null) {
-                settingsCategoryName = null
-            } else {
-                screen = Screen.Home
+        // Voltar na área lista+detalhe, ordem da policy: lote ->
+        // detalhe -> sistema, nos dois layouts. Lote tem
+        // precedência: no largo ele coexiste com o detalhe ao
+        // lado (voltar sai do lote sem fechar o detalhe) e no
+        // compacto vive na Home (voltar sai do lote em vez de
+        // sair do app). Depois, detalhe aberto fecha a seleção
+        // (no largo a lista fica ao lado do painel vazio; no
+        // compacto volta pra lista). Sem lote nem seleção na
+        // Home nada intercepta: sair é do sistema. Fora da área
+        // (Configurações) o lote não é tocado: categoria ->
+        // lista de categorias -> início, como sempre.
+        val backAction = listDetailBackAction(
+            expanded = expandedListDetail,
+            hasSelection = screen is Screen.Details,
+            batchSelectionMode = state.selectionMode && listVisible
+        )
+        BackHandler(
+            enabled = screen !is Screen.Browser &&
+                (backAction != ListDetailBackAction.SYSTEM ||
+                    screen is Screen.Settings)
+        ) {
+            when {
+                backAction ==
+                    ListDetailBackAction.CLOSE_BATCH_SELECTION ->
+                    vm.exitSelection()
+                screen is Screen.Settings &&
+                    settingsCategory != null ->
+                    settingsCategoryName = null
+                else -> screen = Screen.Home
             }
         }
 
@@ -720,7 +825,9 @@ fun FluxAppRoute(
             // arrastando o drawer pela metade sobre o site (vídeo do
             // Deivid, 22/12/2026). Aberto, continua fechável por gesto.
             gesturesEnabled = drawerEdgeGestureEnabled(
-                onHome = screen == Screen.Home,
+                // Lista visível inclui o detalhe no layout largo
+                // (painéis lado a lado): gesto de borda vale ali.
+                onHome = listVisible,
                 drawerOpen = drawerState.isOpen
             ),
             drawerContent = {
@@ -735,6 +842,7 @@ fun FluxAppRoute(
                         totalSpeedBps = state.totalSpeedBps,
                         selectedCategory = state.category,
                         currentScreen = screen,
+                        listVisible = listVisible,
                         onHome = {
                             vm.setCategory(null)
                             vm.setPinnedOnly(false)
@@ -841,13 +949,39 @@ fun FluxAppRoute(
                         Snackbar(
                             snackbarData = data,
                             shape = MaterialTheme.shapes.large,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            // No largo com lista visível o aviso
+                            // fica sobre o painel da lista (mesmo
+                            // lado do FAB), nunca flutuando sobre
+                            // o detalhe.
+                            modifier = if (expandedListDetail &&
+                                listVisible
+                            ) {
+                                Modifier.fillMaxWidth()
+                                    .wrapContentWidth(
+                                        androidx.compose.ui.Alignment.Start
+                                    )
+                                    .widthIn(
+                                        max = listPaneWidthDp(
+                                            windowWidthDp
+                                        ).dp
+                                    )
+                                    .padding(
+                                        horizontal = 16.dp, vertical = 8.dp
+                                    )
+                            } else {
+                                Modifier.padding(
+                                    horizontal = 16.dp, vertical = 8.dp
+                                )
+                            }
                         )
                     }
                 },
                 topBar = {
-                    when (val current = screen) {
-                        is Screen.Home -> TopAppBar(
+                    when {
+                        // No layout largo o detalhe é painel ao lado
+                        // da lista: a barra é a da Home (drawer,
+                        // navegador, configurações), sem barra dupla.
+                        listVisible -> TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
                             ),
@@ -896,8 +1030,8 @@ fun FluxAppRoute(
                         )
                         // Navegador tem chrome próprio (barra pill + inferior):
                         // sem TopAppBar aqui, nada de barra dupla.
-                        is Screen.Browser -> Unit
-                        is Screen.Settings -> TopAppBar(
+                        screen is Screen.Browser -> Unit
+                        screen is Screen.Settings -> TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
                             ),
@@ -931,7 +1065,7 @@ fun FluxAppRoute(
                                 }
                             }
                         )
-                        is Screen.Details -> TopAppBar(
+                        screen is Screen.Details -> TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
                             ),
@@ -950,10 +1084,18 @@ fun FluxAppRoute(
                         )
                     }
                 },
+                // No largo o FAB fica no lado da lista (Start, que
+                // acompanha RTL junto com os painéis), não sobre o
+                // detalhe; a lista já tem respiro inferior de 96dp.
+                floatingActionButtonPosition = if (expandedListDetail) {
+                    FabPosition.Start
+                } else {
+                    FabPosition.End
+                },
                 floatingActionButton = {
                     // Sem downloads, o estado vazio já tem o botão principal;
                     // FAB junto duplicava "Novo download" na mesma tela.
-                    if (screen is Screen.Home &&
+                    if (listVisible &&
                         (state.downloads.isNotEmpty() || state.torrents.isNotEmpty())
                     ) {
                         // derivedStateOf: colapso não invalida a
@@ -1059,14 +1201,77 @@ fun FluxAppRoute(
                             .zIndex(if (browserVisible) 0f else 1f)
                     ) {
                         when (val current = screen) {
-                            is Screen.Home -> HomeScreen(
-                                state = state,
-                                vm = vm,
-                                onOpenDetails = openDetails,
-                                onNewDownload = openNew,
-                                onOpenFile = openFile,
-                                listState = homeListState
-                            )
+                            is Screen.Home, is Screen.Details -> {
+                                val selectedId =
+                                    (current as? Screen.Details)?.id
+                                if (expandedListDetail) {
+                                    // Dois painéis: lista única à
+                                    // esquerda (largura da policy),
+                                    // detalhe à direita. Tocar num
+                                    // item troca a seleção/painel;
+                                    // sem seleção, painel vazio
+                                    // honesto. Drawer, navegador e
+                                    // configurações não mudam.
+                                    Row(Modifier.fillMaxSize()) {
+                                        Box(
+                                            Modifier
+                                                .width(
+                                                    listPaneWidthDp(
+                                                        windowWidthDp
+                                                    ).dp
+                                                )
+                                                .fillMaxHeight()
+                                        ) {
+                                            HomeScreen(
+                                                state = state,
+                                                vm = vm,
+                                                onOpenDetails = openDetails,
+                                                onNewDownload = openNew,
+                                                onOpenFile = openFile,
+                                                listState = homeListState,
+                                                detailSelectedKey = selectedId,
+                                                dialogs = homeDialogs
+                                            )
+                                        }
+                                        VerticalDivider(
+                                            color = MaterialTheme
+                                                .colorScheme.outlineVariant
+                                        )
+                                        DetailPane(
+                                            state = state,
+                                            vm = vm,
+                                            selectedId = selectedId,
+                                            onOpenFile = openFile,
+                                            onClose = goHome,
+                                            onFeedback = feedback,
+                                            dialogState = detailDialogState,
+                                            scrollState = detailScrollState,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                } else if (current is Screen.Home) {
+                                    HomeScreen(
+                                        state = state,
+                                        vm = vm,
+                                        onOpenDetails = openDetails,
+                                        onNewDownload = openNew,
+                                        onOpenFile = openFile,
+                                        listState = homeListState,
+                                        dialogs = homeDialogs
+                                    )
+                                } else if (selectedId != null) {
+                                    DetailsScreen(
+                                        state = state,
+                                        vm = vm,
+                                        itemKey = selectedId,
+                                        onOpenFile = openFile,
+                                        onBack = goHome,
+                                        onFeedback = feedback,
+                                        dialogState = detailDialogState,
+                                        scrollState = detailScrollState
+                                    )
+                                }
+                            }
                             is Screen.Browser -> Unit
                             is Screen.Settings -> SettingsScreen(
                                 state = state,
@@ -1076,19 +1281,28 @@ fun FluxAppRoute(
                                 onChooseFolder = { folderLauncher.launch(null) },
                                 onFeedback = feedback
                             )
-                            is Screen.Details -> DetailsScreen(
-                                state = state,
-                                vm = vm,
-                                itemKey = current.id,
-                                onOpenFile = openFile,
-                                onBack = goHome,
-                                onFeedback = feedback
-                            )
                         }
                     }
                 }
             }
         }
+
+        // Diálogos içados da lista/detalhe: renderizados aqui,
+        // fora do ramo largo/compacto, sobrevivem ao cruzamento
+        // de breakpoint com checkbox/texto intactos.
+        HomeDialogs(state = state, vm = vm, dialogs = homeDialogs)
+        DetailDialogs(
+            state = state,
+            vm = vm,
+            dialogState = detailDialogState,
+            // Fora da área lista/detalhe (navegador/
+            // configurações) o diálogo do detalhe não renderiza
+            // nem sobrevive: DetailDialogs limpa o estado.
+            inListDetailArea = screen is Screen.Home ||
+                screen is Screen.Details,
+            selectedDetailId = selectedDetailId,
+            onBack = goHome
+        )
 
         // Banner do clipboard: fora do navegador (não cobre a página),
         // escondido com drawer aberto ou captura desligada, e oferta
@@ -1116,31 +1330,51 @@ fun FluxAppRoute(
             state.settings.clipboardCapture &&
             !offer.isExistingIn(existingKeys)
         ) {
+            // No largo com lista visível o banner fica sobre o
+            // painel da lista, nunca sobre o detalhe.
+            val bannerOnListPane = expandedListDetail && listVisible
             Box(
                 Modifier.fillMaxSize()
                     .windowInsetsPadding(
                         WindowInsets.navigationBars
-                    )
-                    .padding(
-                    start = 16.dp, end = 16.dp, top = 16.dp,
-                    // Acima do FAB das telas que têm um.
-                    bottom = if (screen is Screen.Home) {
-                        96.dp
-                    } else {
-                        16.dp
-                    }
-                ),
-                contentAlignment = androidx.compose.ui.Alignment.BottomCenter
+                    ),
+                contentAlignment = if (bannerOnListPane) {
+                    androidx.compose.ui.Alignment.BottomStart
+                } else {
+                    androidx.compose.ui.Alignment.BottomCenter
+                }
             ) {
-                ClipboardOfferBanner(
-                    link = offer,
-                    onDownload = { onClipboardDownload(offer) },
-                    onIgnore = {
-                        vm.ignoreClipboardLink(offer.hash)
-                        onClipboardIgnore(offer)
-                    },
-                    onDismiss = onClipboardDismiss
-                )
+                Box(
+                    Modifier
+                        .then(
+                            if (bannerOnListPane) {
+                                Modifier.width(
+                                    listPaneWidthDp(windowWidthDp).dp
+                                )
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
+                        )
+                        .padding(
+                            start = 16.dp, end = 16.dp, top = 16.dp,
+                            // Acima do FAB das telas que têm um.
+                            bottom = if (listVisible) {
+                                96.dp
+                            } else {
+                                16.dp
+                            }
+                        )
+                ) {
+                    ClipboardOfferBanner(
+                        link = offer,
+                        onDownload = { onClipboardDownload(offer) },
+                        onIgnore = {
+                            vm.ignoreClipboardLink(offer.hash)
+                            onClipboardIgnore(offer)
+                        },
+                        onDismiss = onClipboardDismiss
+                    )
+                }
             }
         }
 
@@ -1246,6 +1480,91 @@ fun FluxAppRoute(
     }
 }
 
+/**
+ * Painel de detalhe do layout largo: mesmo detalhe único de
+ * sempre (HTTP/torrent/HLS/DASH), com cabeçalho próprio e botão
+ * de fechar a seleção. Sem seleção, estado vazio honesto — nunca
+ * um detalhe inventado nem o último item fantasma. Conteúdo com
+ * largura máxima pra linha não esticar em tablet muito grande.
+ */
+@Composable
+private fun DetailPane(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    selectedId: String?,
+    onOpenFile: (UiDownload) -> Unit,
+    onClose: () -> Unit,
+    onFeedback: (String) -> Unit,
+    dialogState: androidx.compose.runtime.MutableState<DetailDialogState?>,
+    scrollState: ScrollState,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier.fillMaxHeight(),
+        contentAlignment = androidx.compose.ui.Alignment.TopCenter
+    ) {
+        Column(
+            Modifier
+                .fillMaxHeight()
+                .widthIn(max = 880.dp)
+                .fillMaxWidth()
+        ) {
+            if (selectedId != null) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, top = 8.dp, end = 8.dp),
+                    verticalAlignment =
+                        androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Text(
+                        stringResource(R.string.details),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(
+                                R.string.close_detail
+                            )
+                        )
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    DetailsScreen(
+                        state = state,
+                        vm = vm,
+                        itemKey = selectedId,
+                        onOpenFile = onOpenFile,
+                        onBack = onClose,
+                        onFeedback = onFeedback,
+                        dialogState = dialogState,
+                        scrollState = scrollState
+                    )
+                }
+            } else {
+                EmptyState(
+                    icon = Icons.Filled.Download,
+                    title = stringResource(
+                        R.string.detail_pane_empty_title
+                    ),
+                    description = stringResource(
+                        R.string.detail_pane_empty_desc
+                    ),
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun DrawerContent(
     activeCount: Int,
@@ -1255,6 +1574,9 @@ private fun DrawerContent(
     totalSpeedBps: Long,
     selectedCategory: DownloadCategory?,
     currentScreen: Screen,
+    // Lista visível (Home ou detalhe no layout largo): Downloads/
+    // categoria continuam marcados com o detalhe aberto ao lado.
+    listVisible: Boolean = currentScreen is Screen.Home,
     onHome: () -> Unit,
     onBrowser: () -> Unit,
     onCategory: (DownloadCategory?) -> Unit,
@@ -1304,7 +1626,7 @@ private fun DrawerContent(
             } else {
                 null
             },
-            selected = currentScreen is Screen.Home && selectedCategory == null,
+            selected = listVisible && selectedCategory == null,
             onClick = onHome
         )
         NavigationDrawerItem(
@@ -1376,7 +1698,7 @@ private fun DrawerContent(
                 } else {
                     null
                 },
-                selected = currentScreen is Screen.Home && selectedCategory == category,
+                selected = listVisible && selectedCategory == category,
                 onClick = { onCategory(category) }
             )
         }

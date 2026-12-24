@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,6 +78,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,6 +93,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.res.pluralStringResource
@@ -122,6 +125,24 @@ import com.deividpapps.fluxdl.data.formatSpeed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/**
+ * Alvos dos diálogos da lista (excluir item/lote, automação,
+ * atualizar link), içados para o FluxApp: cruzar o breakpoint
+ * largo/compacto troca a posição da Home na composição (painel
+ * ao lado do detalhe x tela cheia) e diálogo aberto não pode
+ * morrer nem perder o checkbox marcado. Só chaves/ids — o item
+ * exibido é sempre o fresco do estado, nunca snapshot do toque.
+ * A renderização mora em [HomeDialogs], fora do ramo do layout.
+ */
+internal class HomeDialogState {
+    var updateLinkId by mutableStateOf<String?>(null)
+    var deleteTargetKey by mutableStateOf<String?>(null)
+    var deleteFile by mutableStateOf(false)
+    var automationTargetKey by mutableStateOf<String?>(null)
+    var deleteSelection by mutableStateOf(false)
+    var deleteSelectionFiles by mutableStateOf(false)
+}
+
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
@@ -131,7 +152,14 @@ fun HomeScreen(
     onNewDownload: () -> Unit,
     onOpenFile: (UiDownload) -> Unit,
     // Rolagem preservada ao trocar de destino no drawer e voltar.
-    listState: LazyListState = rememberLazyListState()
+    listState: LazyListState = rememberLazyListState(),
+    // Layout largo (lista+detalhe): chave do item com o detalhe
+    // aberto no painel ao lado, pra marcar o card. Null no
+    // compacto/sem seleção — card idêntico ao de sempre.
+    detailSelectedKey: String? = null,
+    // Diálogos içados (ver HomeDialogState): sobrevivem ao
+    // cruzamento de breakpoint; renderizados pelo FluxApp.
+    dialogs: HomeDialogState
 ) {
     // Índices por id derivados uma vez por snapshot (remember),
     // incondicionais: dentro do ramo da lista eles nasciam/morriam
@@ -199,8 +227,6 @@ fun HomeScreen(
     // o ViewModel nunca monta texto de UI).
     val batchPausedVerb = stringResource(R.string.batch_verb_paused)
     val batchResumedVerb = stringResource(R.string.batch_verb_resumed)
-    val batchDeletedVerb = stringResource(R.string.batch_verb_deleted)
-    val torrentDeletedMsg = stringResource(R.string.torrent_deleted)
     // Callbacks do pai chegam como lambda nova a cada recomposição:
     // rememberUpdatedState + handler remember sem chaves = handler
     // estável de verdade para o card pular o tick sem mudança.
@@ -261,24 +287,25 @@ fun HomeScreen(
     }
     val cardPin = remember(vm) { { key: String -> vm.togglePin(key) } }
     val cardSelect = remember(vm) { { key: String -> vm.enterSelection(key) } }
-    // Holders explícitos: os handlers abaixo são remember sem chaves e
-    // escrevem sempre no mesmo MutableState, então o card inalterado
-    // pula a recomposição do tick (lambda nova a cada recomposição da
-    // Home impedia o skip, mesmo com os demais handlers estáveis).
-    val updateLinkTarget = remember { mutableStateOf<UiDownload?>(null) }
-    val deleteTarget = remember { mutableStateOf<UnifiedItem?>(null) }
-    val cardDelete = remember { { item: UnifiedItem -> deleteTarget.value = item } }
-    val cardUpdateLink = remember {
-        { item: UiDownload -> updateLinkTarget.value = item }
+    // Handlers estáveis escrevendo no holder içado: o card
+    // inalterado pula a recomposição do tick (lambda nova a cada
+    // recomposição da Home impedia o skip) e o alvo do diálogo
+    // sobrevive ao cruzamento de breakpoint.
+    val cardDelete = remember(dialogs) {
+        { item: UnifiedItem ->
+            dialogs.deleteFile = false
+            dialogs.deleteTargetKey = item.key
+        }
     }
-    val automationTarget = remember { mutableStateOf<String?>(null) }
-    val cardAutomation = remember {
-        { key: String -> automationTarget.value = key }
+    val cardUpdateLink = remember(dialogs) {
+        { item: UiDownload -> dialogs.updateLinkId = item.id }
+    }
+    val cardAutomation = remember(dialogs) {
+        { key: String -> dialogs.automationTargetKey = key }
     }
     val cardDownloadNow = remember(vm) {
         { key: String -> vm.downloadNow(key) }
     }
-    var deleteSelection by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         // Painel superior: gráfico de velocidade + números.
@@ -541,7 +568,10 @@ fun HomeScreen(
                                 Text(stringResource(R.string.resume))
                             }
                             TextButton(
-                                onClick = { deleteSelection = true },
+                                onClick = {
+                                    dialogs.deleteSelectionFiles = false
+                                    dialogs.deleteSelection = true
+                                },
                                 enabled = state.selectedIds.isNotEmpty(),
                                 colors = ButtonDefaults.textButtonColors(
                                     contentColor = MaterialTheme.colorScheme.error
@@ -643,6 +673,7 @@ fun HomeScreen(
                             null
                         },
                         selected = item.key in state.selectedIds,
+                        detailSelected = item.key == detailSelectedKey,
                         pinned = isPinnedKey(state.settings.pinnedIds, item.key),
                         selectionMode = state.selectionMode,
                         onClick = cardClick,
@@ -662,34 +693,93 @@ fun HomeScreen(
             }
         }
     }
+}
 
+/**
+ * Diálogos da lista renderizados pelo FluxApp, fora do ramo
+ * largo/compacto: cruzar o breakpoint (girar, dobrar, multi-
+ * janela) não fecha diálogo aberto nem perde checkbox/texto —
+ * inclusive com o detalhe em tela cheia no compacto, onde a
+ * Home nem está composta. Alvo que some da lista pós-loading
+ * limpa sozinho (nada de excluir/automatizar fantasma).
+ */
+@Composable
+internal fun HomeDialogs(
+    state: FluxUiState,
+    vm: FluxViewModel,
+    dialogs: HomeDialogState
+) {
+    val batchDeletedVerb = stringResource(R.string.batch_verb_deleted)
+    val torrentDeletedMsg = stringResource(R.string.torrent_deleted)
+    LaunchedEffect(
+        dialogs.updateLinkId, state.downloads, state.loading
+    ) {
+        val id = dialogs.updateLinkId
+        if (id != null && !state.loading) {
+            val fresh = state.downloads.firstOrNull { it.id == id }
+            if (fresh == null || fresh.status == "COMPLETED") {
+                dialogs.updateLinkId = null
+            }
+        }
+    }
+    LaunchedEffect(
+        dialogs.deleteTargetKey, dialogs.automationTargetKey,
+        state.unifiedItems, state.loading, state.torrentLoading
+    ) {
+        // Sem diálogo aberto (caso comum a cada tick da lista):
+        // nada a limpar e nenhum HashSet de todas as chaves
+        // reconstruído à toa. Com alvo, no máximo duas buscas
+        // lineares na lista já derivada — mais barato que montar
+        // o conjunto inteiro pra responder 1–2 perguntas.
+        val deleteKey = dialogs.deleteTargetKey
+        val automationKey = dialogs.automationTargetKey
+        if ((deleteKey == null && automationKey == null) ||
+            state.loading || state.torrentLoading
+        ) {
+            return@LaunchedEffect
+        }
+        if (deleteKey != null &&
+            state.unifiedItems.none { it.key == deleteKey }
+        ) {
+            dialogs.deleteTargetKey = null
+        }
+        if (automationKey != null &&
+            state.unifiedItems.none { it.key == automationKey }
+        ) {
+            dialogs.automationTargetKey = null
+        }
+    }
+    LaunchedEffect(dialogs.deleteSelection, state.selectedIds) {
+        if (dialogs.deleteSelection && state.selectedIds.isEmpty()) {
+            dialogs.deleteSelection = false
+        }
+    }
     // Status fresco, não o do toque: se concluiu com o diálogo
     // aberto, ele some em vez de rebaixar o arquivo pronto.
-    updateLinkTarget.value?.let { target ->
+    dialogs.updateLinkId?.let { id ->
         // Item fresco: progresso/ETag do toque podem ter mudado.
-        val fresh = state.downloads.firstOrNull { it.id == target.id }
+        val fresh = state.downloads.firstOrNull { it.id == id }
         if (fresh != null && fresh.status != "COMPLETED") {
             UpdateLinkDialog(
                 item = fresh,
                 vm = vm,
-                onDismiss = { updateLinkTarget.value = null }
+                onDismiss = { dialogs.updateLinkId = null }
             )
         }
     }
-    automationTarget.value?.let { key ->
+    dialogs.automationTargetKey?.let { key ->
         AutomationModeDialog(
             itemKey = key,
             settings = state.settings,
             onSelect = { mode ->
                 vm.setAutomationMode(key, mode)
-                automationTarget.value = null
+                dialogs.automationTargetKey = null
             },
-            onDismiss = { automationTarget.value = null }
+            onDismiss = { dialogs.automationTargetKey = null }
         )
     }
 
-    if (deleteSelection) {
-        var deleteFiles by remember { mutableStateOf(false) }
+    if (dialogs.deleteSelection) {
         // DASH em dois arquivos na seleção: o áudio ao lado sai
         // junto com "excluir arquivo" — a confirmação nomeia cada
         // um (regra: confirmação nomeando o que sai), não só a
@@ -702,7 +792,7 @@ fun HomeScreen(
             )
         }
         AlertDialog(
-            onDismissRequest = { deleteSelection = false },
+            onDismissRequest = { dialogs.deleteSelection = false },
             title = { Text(stringResource(R.string.delete_selected_title)) },
             text = {
                 Column {
@@ -735,14 +825,18 @@ fun HomeScreen(
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    DeleteFileCheckboxRow(deleteFiles) { deleteFiles = it }
+                    DeleteFileCheckboxRow(dialogs.deleteSelectionFiles) {
+                        dialogs.deleteSelectionFiles = it
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        vm.deleteSelected(deleteFiles, batchDeletedVerb)
-                        deleteSelection = false
+                        vm.deleteSelected(
+                            dialogs.deleteSelectionFiles, batchDeletedVerb
+                        )
+                        dialogs.deleteSelection = false
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
@@ -751,83 +845,91 @@ fun HomeScreen(
                 ) { Text(stringResource(R.string.delete)) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteSelection = false }) {
+                TextButton(onClick = { dialogs.deleteSelection = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             }
         )
     }
 
-    deleteTarget.value?.let { target ->
-        var deleteFile by remember(target.key) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { deleteTarget.value = null },
-            title = { Text(stringResource(R.string.delete)) },
-            text = {
-                Column {
-                    Text(
-                        target.name,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (target.kind == ItemKind.TORRENT) {
-                        Spacer(Modifier.height(4.dp))
+    dialogs.deleteTargetKey?.let { key ->
+        // Item fresco da lista única: nome/arquivo secundário do
+        // estado atual, nunca snapshot do toque. Sumiu da lista
+        // (pós-loading) o efeito acima limpa o alvo e o diálogo
+        // fecha em vez de excluir fantasma.
+        val target = state.unifiedItems.firstOrNull { it.key == key }
+        if (target != null) {
+            AlertDialog(
+                onDismissRequest = { dialogs.deleteTargetKey = null },
+                title = { Text(stringResource(R.string.delete)) },
+                text = {
+                    Column {
                         Text(
-                            stringResource(R.string.torrent_delete_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    // DASH em dois arquivos: o áudio ao lado também
-                    // sai com "excluir arquivo" — nomeia (idem
-                    // detalhe), nunca apaga arquivo sem dizer qual.
-                    target.secondaryFileName?.let { secondary ->
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            stringResource(
-                                R.string.delete_secondary_file_note,
-                                secondary
-                            ),
+                            target.name,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    DeleteFileCheckboxRow(deleteFile) { deleteFile = it }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        when (target.kind) {
-                            ItemKind.HTTP -> vm.delete(
-                                target.key.removePrefix("http:"), deleteFile
-                            )
-                            ItemKind.TORRENT ->
-                                target.key.removePrefix("torrent:")
-                                    .toLongOrNull()?.let { id ->
-                                        vm.deleteTorrent(
-                                            id, deleteFile, torrentDeletedMsg
-                                        )
-                                    }
-                            ItemKind.HLS, ItemKind.DASH -> vm.delete(
-                                target.key.substringAfter(':'), deleteFile
+                        if (target.kind == ItemKind.TORRENT) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(R.string.torrent_delete_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        deleteTarget.value = null
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    )
-                ) { Text(stringResource(R.string.delete)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTarget.value = null }) {
-                    Text(stringResource(R.string.cancel))
+                        // DASH em dois arquivos: o áudio ao lado também
+                        // sai com "excluir arquivo" — nomeia (idem
+                        // detalhe), nunca apaga arquivo sem dizer qual.
+                        target.secondaryFileName?.let { secondary ->
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(
+                                    R.string.delete_secondary_file_note,
+                                    secondary
+                                ),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        DeleteFileCheckboxRow(dialogs.deleteFile) {
+                            dialogs.deleteFile = it
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            when (target.kind) {
+                                ItemKind.HTTP -> vm.delete(
+                                    target.key.removePrefix("http:"), dialogs.deleteFile
+                                )
+                                ItemKind.TORRENT ->
+                                    target.key.removePrefix("torrent:")
+                                        .toLongOrNull()?.let { id ->
+                                            vm.deleteTorrent(
+                                                id, dialogs.deleteFile, torrentDeletedMsg
+                                            )
+                                        }
+                                ItemKind.HLS, ItemKind.DASH -> vm.delete(
+                                    target.key.substringAfter(':'), dialogs.deleteFile
+                                )
+                            }
+                            dialogs.deleteTargetKey = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    ) { Text(stringResource(R.string.delete)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { dialogs.deleteTargetKey = null }) {
+                        Text(stringResource(R.string.cancel))
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 }
 
@@ -884,6 +986,10 @@ private fun UnifiedRowCard(
     http: UiDownload?,
     torrent: TorrentSnapshot?,
     selected: Boolean,
+    // Detalhe deste item aberto no painel ao lado (layout largo):
+    // marca visual de selecionado + semântica selected, distinta
+    // da seleção múltipla de lote (selectionMode).
+    detailSelected: Boolean = false,
     pinned: Boolean,
     selectionMode: Boolean,
     // Handlers estáveis do pai: lambda nova por card a cada tick
@@ -904,8 +1010,18 @@ private fun UnifiedRowCard(
 ) {
     var menu by remember(item.key) { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
-    val selectedLabel = stringResource(R.string.selected_item)
-    val notSelectedLabel = stringResource(R.string.not_selected_item)
+    val detailSelectedLabel = stringResource(R.string.detail_selected_item)
+    // Destacado = lote selecionado ou detalhe aberto ao lado:
+    // fundo primaryContainer nos dois. Texto secundário e
+    // percentual viram onPrimaryContainer nesse estado —
+    // onSurfaceVariant/primary/secondary/error caíam abaixo de
+    // 4,5:1 sobre o container no escuro (teste de contraste).
+    val highlighted = selected || detailSelected
+    val secondaryTextColor = if (highlighted) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
     val pinnedLabel = stringResource(R.string.pinned_item)
     val kindLabel = stringResource(
         when (item.kind) {
@@ -925,15 +1041,15 @@ private fun UnifiedRowCard(
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
-            containerColor = if (selected) {
+            containerColor = if (highlighted) {
                 MaterialTheme.colorScheme.primaryContainer
             } else {
                 MaterialTheme.colorScheme.surfaceContainerHigh
             }
         ),
         border = BorderStroke(
-            width = if (selected) 2.dp else 1.dp,
-            color = if (selected) {
+            width = if (highlighted) 2.dp else 1.dp,
+            color = if (highlighted) {
                 MaterialTheme.colorScheme.primary
             } else {
                 MaterialTheme.colorScheme.outlineVariant
@@ -944,11 +1060,24 @@ private fun UnifiedRowCard(
             .clip(MaterialTheme.shapes.large)
             .semantics {
                 contentDescription = item.name
+                // Semântica selected coerente e sem anúncio
+                // duplicado: no modo lote ela é a seleção de lote
+                // (verdadeiro/falso, como lista selecionável) e o
+                // detalhe aberto vai no stateDescription; fora do
+                // lote ela marca o detalhe aberto ao lado (só
+                // quando verdadeiro: selected=false em todo card
+                // faria o TalkBack anunciar "não selecionado" na
+                // lista toda) e o stateDescription não repete.
+                if (selectionMode) {
+                    this.selected = selected
+                } else if (detailSelected) {
+                    this.selected = true
+                }
                 stateDescription = listOfNotNull(
                     kindLabel,
                     statusLabel,
-                    if (selectionMode) {
-                        if (selected) selectedLabel else notSelectedLabel
+                    if (selectionMode && detailSelected) {
+                        detailSelectedLabel
                     } else {
                         null
                     },
@@ -993,12 +1122,27 @@ private fun UnifiedRowCard(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
+                        if (detailSelected) {
+                            // Distingue detalhe aberto (olho) de
+                            // seleção de lote (check no rodapé do
+                            // card): mesmo fundo/borda, sinal
+                            // diferente. Só visual — TalkBack já
+                            // anuncia pela semântica do card.
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                Icons.Filled.Visibility,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme
+                                    .onPrimaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = metaLine(item, torrent),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = secondaryTextColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1172,36 +1316,42 @@ private fun UnifiedRowCard(
             }
             Spacer(Modifier.height(12.dp))
             if (http != null) {
-                SegmentedProgress(http)
+                SegmentedProgress(http, highlighted = highlighted)
             } else {
                 SegmentedProgress(
                     status = item.status,
                     downloadedBytes = item.doneBytes,
                     totalBytes = item.totalBytes,
                     segments = 0,
-                    isActive = item.isActive
+                    isActive = item.isActive,
+                    highlighted = highlighted
                 )
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusChip(item.status, item.automationBlock, item.torrentWait)
+                // Destacado: chips ganham contorno (fundo deles
+                // sumia contra o primaryContainer no claro).
+                StatusChip(
+                    item.status, item.automationBlock, item.torrentWait,
+                    highlighted = highlighted
+                )
                 if (item.kind == ItemKind.TORRENT) {
                     Spacer(Modifier.width(6.dp))
-                    TorrentKindChip()
+                    TorrentKindChip(highlighted = highlighted)
                 }
                 if (item.kind == ItemKind.HLS) {
                     Spacer(Modifier.width(6.dp))
-                    HlsKindChip()
+                    HlsKindChip(highlighted = highlighted)
                 }
                 if (item.kind == ItemKind.DASH) {
                     Spacer(Modifier.width(6.dp))
-                    DashKindChip()
+                    DashKindChip(highlighted = highlighted)
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = progressText(item),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryTextColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -1211,7 +1361,13 @@ private fun UnifiedRowCard(
                         text = formatPercent(item.percent),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
+                        // Destacado: onPrimaryContainer (status
+                        // continua no chip; cor do % não é o
+                        // único sinal e as cores de status não
+                        // passavam 4,5:1 sobre o container).
                         color = when {
+                            highlighted -> MaterialTheme.colorScheme
+                                .onPrimaryContainer
                             item.isFailed -> MaterialTheme.colorScheme.error
                             item.isCompleted ->
                                 MaterialTheme.colorScheme.secondary
@@ -1227,14 +1383,15 @@ private fun UnifiedRowCard(
                         } else {
                             Icons.Filled.RadioButtonUnchecked
                         },
-                        contentDescription = stringResource(
-                            if (selected) {
-                                R.string.selected_item
-                            } else {
-                                R.string.not_selected_item
-                            }
-                        ),
-                        tint = MaterialTheme.colorScheme.primary,
+                        // Sem descrição própria: a semântica
+                        // selected do card já anuncia o lote
+                        // (não duplicar no TalkBack).
+                        contentDescription = null,
+                        tint = if (selected) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -1260,7 +1417,7 @@ private fun UnifiedRowCard(
                 Text(
                     text = torrentWaitDescription(torrentWait, settings),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = secondaryTextColor
                 )
             } else {
                 item.automationBlock?.let { block ->
@@ -1268,7 +1425,7 @@ private fun UnifiedRowCard(
                     Text(
                         text = automationBlockDescription(block, settings),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = secondaryTextColor
                     )
                 }
             }
@@ -1280,6 +1437,14 @@ private fun UnifiedRowCard(
                 Spacer(Modifier.height(4.dp))
                 TextButton(
                     onClick = { onUpdateLink(http) },
+                    colors = if (highlighted) {
+                        ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme
+                                .onPrimaryContainer
+                        )
+                    } else {
+                        ButtonDefaults.textButtonColors()
+                    },
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Icon(

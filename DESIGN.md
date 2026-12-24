@@ -73,8 +73,57 @@ nome (`VERDE`/`AZUL`/`ROXO`/`AMBAR`).
   (MaterialShapes) e sem componente novo neste ciclo — visual
   aprovado preservado, movimento mais vivo onde já animava.
 - Screenshot tests do design system: Roborazzi em
-  `DesignSystemScreenshotTest` (claro/escuro/320dp/fonte grande),
-  goldens em `app/src/test/snapshots/images/`, verify no CI.
+  `DesignSystemScreenshotTest` (claro/escuro/320dp/fonte grande) e
+  `ListDetailScreenshotTest` (compacto 360dp x expandido 1000dp,
+  claro/escuro + painel vazio), goldens em
+  `app/src/test/snapshots/images/`, verify no CI; gravar goldens é
+  só pelo job record do CI, fora da main.
+- Layout largo lista+detalhe: breakpoint 840dp (classe expanded
+  do M3, decisão pura em `data/ListDetailPolicy.kt`); painel da
+  lista 42% da janela (340–440dp), detalhe com conteúdo até
+  880dp, divisor `outlineVariant` 1dp, FAB no lado da lista
+  (Start). Snackbar e banner de clipboard também ficam sobre o
+  painel da lista no largo, nunca sobre o detalhe. Voltar segue
+  a ordem lote → detalhe → sistema nos dois layouts. Diálogos
+  da lista/detalhe (excluir, lote, automação, atualizar link) e
+  a rolagem do detalhe sobrevivem ao cruzamento de breakpoint
+  (estado içado no FluxApp, renderização fora do ramo do
+  layout); seleção de item que some pós-loading se limpa
+  sozinha. Abaixo de 840dp o layout é o painel único de sempre.
+- Card destacado (seleção de lote ou detalhe aberto ao lado):
+  `primaryContainer` + borda `primary` 2dp; detalhe aberto ganha
+  ícone de olho ao lado do nome e lote ganha check no rodapé —
+  mesmo fundo, sinal diferente. TalkBack sem duplicar: no modo
+  lote a semântica `selected` é a do lote e o detalhe aberto
+  vai no `stateDescription`; fora do lote `selected` marca o
+  detalhe aberto. Meta, texto de progresso, percentual,
+  descrição de espera/automação e ação de link expirado usam
+  `onPrimaryContainer` no card destacado (antes
+  `onSurfaceVariant`/`primary`/`secondary`/`error` caíam abaixo
+  de 4,5:1 sobre o container no escuro). Contraste
+  `onPrimaryContainer` × `primaryContainer` (teste
+  `TorrentContrastTest` sobre `fluxColorScheme` real):
+
+  | Accent | Escuro | Claro |
+  |---|---|---|
+  | VERDE | 6,65:1 | 6,53:1 |
+  | AZUL | 6,69:1 | 6,58:1 |
+  | ROXO | 6,86:1 | 6,78:1 |
+  | ÂMBAR | 5,93:1 | 5,68:1 |
+
+  Preenchimento da barra × trilho (`surfaceVariant`) nos 4
+  accents × claro/escuro: primary 5,51–9,13:1, secondary
+  4,66–8,28:1, tertiary 6,11–7,71:1, error 5,32–6,29:1;
+  cancelado em card destacado usa `onPrimaryContainer`
+  (5,45–12,53:1) em vez de `outline`. Fronteira não-texto no
+  card destacado: trilho e fundos dos chips (status/tipo)
+  caíam a 1,00–1,11:1 contra o card no claro (forma do chip e
+  extensão da barra sumiam; escuro 1,00–2,11:1), então chips e
+  barra destacados ganham contorno 1dp `onPrimaryContainer` —
+  5,06–7,54:1 no claro e 6,34–12,53:1 no escuro contra card,
+  trilho e cada fundo de chip (teste de contraste, mínimo
+  não-texto 3:1 com folga). Fora do destacado, chips/barra sem
+  contorno, como sempre.
 - Tipografia (fonte do sistema): headlineMedium 28/36 SemiBold,
   headlineSmall 24/32 SemiBold, titleLarge 22/28 SemiBold,
   titleMedium 16/24 SemiBold, titleSmall 14/20 SemiBold,
