@@ -229,13 +229,13 @@ impl Db {
     pub fn insert_download(&self, row: &DownloadRow) -> Result<(), CoreError> {
         let c = self.conn();
         c.execute(
-            &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"),
+            &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"),
             params![
                 row.id, row.url, row.file_name, row.output_uri, row.output_path, row.status,
                 row.total_bytes, row.downloaded_bytes, row.supports_ranges as i64, row.etag,
                 row.last_modified, row.connections, row.priority, row.per_item_speed_bps,
                 row.expected_sha256, row.actual_sha256, row.headers_json, row.proxy, row.error,
-                row.message, row.scheduled_at_ms, row.created_at_ms, row.segments_total,
+                row.error_code, row.message, row.scheduled_at_ms, row.created_at_ms, row.segments_total,
                 row.jar_json
             ],
         )
