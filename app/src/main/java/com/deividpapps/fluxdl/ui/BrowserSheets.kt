@@ -3,7 +3,6 @@ package com.deividpapps.fluxdl.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -33,14 +31,12 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Tab
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,17 +50,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.BrowserHistoryEntry
-import com.deividpapps.fluxdl.data.SniffedLink
-import com.deividpapps.fluxdl.data.hostFromUrl
 
-/** Sheets do navegador: links detectados, histórico e menu. */
+/** Sheets do navegador: histórico e menu (coletor em PageGrabberSheet). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SheetHeader(title: String, onDismiss: () -> Unit) {
@@ -85,130 +78,6 @@ internal fun SheetHeader(title: String, onDismiss: () -> Unit) {
                     R.string.browser_close_named, title
                 )
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun LinksSheet(
-    links: List<SniffedLink>,
-    onDismiss: () -> Unit,
-    onClear: () -> Unit,
-    onDownload: (SniffedLink) -> Unit
-) {
-    val sheetMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.88f).dp
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = sheetMaxHeight)
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-        ) {
-            SheetHeader(stringResource(R.string.browser_found_links), onDismiss)
-            if (links.isEmpty()) {
-                BrowserEmptyState(
-                    icon = Icons.Filled.Link,
-                    title = stringResource(R.string.browser_links_empty_title),
-                    description = stringResource(R.string.browser_no_links)
-                )
-            } else {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = pluralStringResource(
-                            R.plurals.browser_found_count, links.size, links.size
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
-                    )
-                    val clearLinksDescription = stringResource(
-                        R.string.browser_clear_links_named
-                    )
-                    TextButton(
-                        onClick = onClear,
-                        modifier = Modifier.heightIn(min = 48.dp)
-                            .semantics(mergeDescendants = true) {
-                                contentDescription = clearLinksDescription
-                            }
-                    ) {
-                        Text(stringResource(R.string.browser_clear_links))
-                    }
-                }
-                Column(
-                    Modifier
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    links.forEach { link ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 64.dp)
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.size(44.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Filled.Download,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            val linkHost = hostFromUrl(link.url) ?: link.url
-                            Column(
-                                Modifier.weight(1f)
-                                    .semantics(mergeDescendants = true) {
-                                        contentDescription =
-                                            "${link.fileName}, $linkHost"
-                                    }
-                            ) {
-                                Text(
-                                    text = link.fileName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = linkHost,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            val downloadDescription = stringResource(
-                                R.string.browser_download_named, link.fileName
-                            )
-                            Button(
-                                onClick = { onDownload(link) },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                                    .semantics(mergeDescendants = true) {
-                                        contentDescription = downloadDescription
-                                    }
-                            ) {
-                                Text(stringResource(R.string.browser_download_action))
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

@@ -661,8 +661,15 @@ private fun TorrentDetails(
     val unified = derived.first
     val remaining = derived.second
 
+    val torrentWait = state.torrentWaits[torrentItemKey(torrent.id)]
     UnifiedDetailLayout(
-        item = unified.copy(automationBlock = automationBlock),
+        item = unified.copy(
+            automationBlock = automationBlock,
+            torrentWait = torrentWait
+        ),
+        infoText = torrentWait?.let {
+            torrentWaitDescription(it, state.settings)
+        },
         segments = 0,
         errorText = torrent.error?.let { humanizeTorrentErrorText(it) },
         sections = {
@@ -763,6 +770,49 @@ private fun TorrentDetails(
                         }
                     )
                 )
+                InfoRow(
+                    stringResource(R.string.torrent_seed_cap_label),
+                    when {
+                        // 0 = sem teto, declarado por parte: nunca
+                        // "razão 0" fingindo teto zerado.
+                        state.settings.torrentSeedRatioCapX100 <= 0 &&
+                            state.settings.torrentSeedTimeCapMinutes <= 0 ->
+                            stringResource(
+                                R.string.torrent_seed_cap_none
+                            )
+                        state.settings.torrentSeedTimeCapMinutes <= 0 ->
+                            stringResource(
+                                R.string.torrent_seed_cap_ratio_only,
+                                com.deividpapps.fluxdl.data
+                                    .formatSeedRatioCapX100(
+                                        state.settings
+                                            .torrentSeedRatioCapX100
+                                    )
+                            )
+                        state.settings.torrentSeedRatioCapX100 <= 0 ->
+                            stringResource(
+                                R.string.torrent_seed_cap_time_only,
+                                state.settings.torrentSeedTimeCapMinutes
+                            )
+                        else -> stringResource(
+                            R.string.torrent_seed_cap_value,
+                            com.deividpapps.fluxdl.data
+                                .formatSeedRatioCapX100(
+                                    state.settings.torrentSeedRatioCapX100
+                                ),
+                            state.settings.torrentSeedTimeCapMinutes
+                        )
+                    }
+                )
+                if (state.settings.torrentMaxActiveDownloads > 0) {
+                    InfoRow(
+                        stringResource(R.string.torrent_queue_label),
+                        stringResource(
+                            R.string.torrent_queue_value,
+                            state.settings.torrentMaxActiveDownloads
+                        )
+                    )
+                }
             }
 
             SectionCard(
@@ -1240,7 +1290,7 @@ private fun UnifiedDetailLayout(
                         )
                         Spacer(Modifier.height(6.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusChip(item.status, item.automationBlock)
+                            StatusChip(item.status, item.automationBlock, item.torrentWait)
                             if (item.kind == ItemKind.TORRENT) {
                                 Spacer(Modifier.width(6.dp))
                                 TorrentKindChip()

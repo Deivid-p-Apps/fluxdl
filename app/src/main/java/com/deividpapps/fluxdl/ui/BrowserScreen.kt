@@ -80,6 +80,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
@@ -192,6 +193,14 @@ import com.deividpapps.fluxdl.data.showHomeAfterPageStarted
 import com.deividpapps.fluxdl.data.updateBrowserTab
 import com.deividpapps.fluxdl.data.BrowserNavigationDecision
 import com.deividpapps.fluxdl.data.DOM_SNIFF_SCRIPT
+import com.deividpapps.fluxdl.data.GRABBER_SCAN_SCRIPT
+import com.deividpapps.fluxdl.data.GrabberCandidate
+import com.deividpapps.fluxdl.data.GrabberKind
+import com.deividpapps.fluxdl.data.GrabberResult
+import com.deividpapps.fluxdl.data.buildGrabberItems
+import com.deividpapps.fluxdl.data.extractGrabberDom
+import com.deividpapps.fluxdl.data.stripUrlUserInfo
+import com.deividpapps.fluxdl.service.PageGrabberRuntime
 import com.deividpapps.fluxdl.data.SniffedLink
 import com.deividpapps.fluxdl.data.addSniffCandidate
 import com.deividpapps.fluxdl.data.addSniffCandidates
@@ -218,6 +227,7 @@ import com.deividpapps.fluxdl.data.normalizeBrowserInput
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 
 /**
@@ -280,6 +290,11 @@ fun BrowserScreen(
     val pendingLimitMsg = stringResource(R.string.browser_pending_limit)
     val segmentAddedMsg = stringResource(R.string.hls_added)
     val dataClearedMsg = stringResource(R.string.settings_history_cleared)
+    val grabberInvalidMsg = stringResource(R.string.grabber_paste_invalid)
+    val grabberProxyMsg = stringResource(R.string.grabber_paste_proxy)
+    val grabberBlockedMsg = stringResource(R.string.grabber_paste_blocked)
+    val grabberNotHtmlMsg = stringResource(R.string.grabber_paste_not_html)
+    val grabberFailedMsg = stringResource(R.string.grabber_paste_failed)
     val permissionDeniedFmt =
         stringResource(R.string.browser_permission_denied)
     val permissionDeniedOtherFmt =
@@ -448,6 +463,21 @@ fun BrowserScreen(
     var isAddressFocused by remember { mutableStateOf(false) }
     var clipboardText by remember { mutableStateOf<String?>(null) }
     var showLinks by rememberSaveable { mutableStateOf(false) }
+    // Coletor de página: resultado da última varredura/busca e a
+    // página de origem (Referer/headers do lote). URL com token
+    // nunca vai pra saved-state — estado comum, morre com a tela.
+    var grabberResult by remember { mutableStateOf<GrabberResult?>(null) }
+    var grabberScanning by remember { mutableStateOf(false) }
+    var grabberSourceHost by remember { mutableStateOf<String?>(null) }
+    var grabberPageUrl by remember { mutableStateOf("") }
+    var grabberPasteBusy by remember { mutableStateOf(false) }
+    var grabberPasteError by remember { mutableStateOf<String?>(null) }
+    val grabberGeneration = remember { AtomicInteger(0) }
+    val grabberScope = rememberCoroutineScope()
+    // Busca colada em voo: fechar a folha cancela de verdade.
+    var grabberJob by remember {
+        mutableStateOf<kotlinx.coroutines.Job?>(null)
+    }
     var showVideos by rememberSaveable { mutableStateOf(false) }
     var showTabs by rememberSaveable { mutableStateOf(false) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
@@ -1626,6 +1656,177 @@ fun BrowserScreen(
     }
 
     /**
+     * Coletor de página: varre o DOM da guia ativa (só neste toque),
+     * junta o que o sniff/vídeos já detectaram e classifica pela
+     * política pura (anúncio/popunder fora pela mesma decisão do
+     * sniff). Nada baixa aqui — a folha só lista e o usuário escolhe.
+     */
+    fun openGrabber() {
+        showLinks = true
+        grabberPasteError = null
+        val generation = grabberGeneration.incrementAndGet()
+        val tabId = tabsState.activeId
+        val holder = holders[tabId]
+        val pageUrl = holder?.pageUrl?.takeIf { it.isNotBlank() }
+            ?: tabsState.active.url
+        if (!isHttpUrl(pageUrl) || holder?.webView == null) {
+            // Home interna/sem página: folha abre vazia e o campo de
+            // endereço colado continua disponível.
+            grabberResult = GrabberResult(emptyList(), false, 0, 0, 0)
+            grabberSourceHost = null
+            grabberPageUrl = ""
+            grabberScanning = false
+            return
+        }
+        grabberScanning = true
+        grabberSourceHost = hostFromUrl(pageUrl)
+        // Referer sem userinfo: credencial da URL da página não
+        // viaja em header nem fica guardada no estado da folha.
+        grabberPageUrl = stripUrlUserInfo(pageUrl)
+        val sniffedNow = sniffedByTab[tabId] ?: emptyList()
+        val videosNow = videosByTab[tabId] ?: emptyList()
+        // Detectados entram primeiro E com prioridade máxima na
+        // política: mídia detectada nunca some atrás dos links.
+        fun detectedCandidates(): List<GrabberCandidate> {
+            val out = mutableListOf<GrabberCandidate>()
+            videosNow.forEach { video ->
+                out += GrabberCandidate(
+                    rawUrl = video.url,
+                    label = video.title,
+                    sizeBytes = video.sizeBytes,
+                    kindHint = GrabberKind.VIDEO,
+                    detected = true
+                )
+            }
+            sniffedNow.forEach { link ->
+                out += GrabberCandidate(
+                    rawUrl = link.url,
+                    declaredDownload = true,
+                    detected = true
+                )
+            }
+            return out
+        }
+        fun publish(
+            domCandidates: List<GrabberCandidate>,
+            domTruncated: Boolean = false
+        ) {
+            val snapshot = AdBlockFilterStore.snapshot()
+            val built = buildGrabberItems(
+                candidates = detectedCandidates() + domCandidates,
+                pageUrl = pageUrl,
+                existingDedupeKeys = vm.state.value.existingDedupeKeys,
+                isExcluded = { url ->
+                    shouldExcludeSniffCandidate(url, pageUrl, snapshot)
+                }
+            )
+            // Corte do DOM (balde/payload) declara igual ao teto
+            // da lista: folha curta nunca é silenciosa.
+            grabberResult = if (domTruncated && !built.truncated) {
+                built.copy(truncated = true)
+            } else {
+                built
+            }
+            grabberScanning = false
+        }
+        try {
+            holder.webView?.evaluateJavascript(GRABBER_SCAN_SCRIPT) { raw ->
+                if (generation != grabberGeneration.get() || !showLinks) {
+                    return@evaluateJavascript
+                }
+                val dom = extractGrabberDom(raw.orEmpty())
+                publish(dom.candidates, dom.truncated)
+            }
+            // Página travada não deixa a folha girando pra sempre:
+            // sem resposta em 5 s, lista o que a rede já detectou,
+            // declarando incompleto (truncado).
+            grabberScope.launch {
+                delay(5_000L)
+                if (generation == grabberGeneration.get() &&
+                    showLinks && grabberScanning
+                ) {
+                    publish(emptyList(), domTruncated = true)
+                }
+            }
+        } catch (_: Exception) {
+            publish(emptyList(), domTruncated = true)
+        }
+    }
+
+    /** Fechar a folha cancela busca colada e invalida varredura. */
+    fun dismissGrabber() {
+        showLinks = false
+        grabberGeneration.incrementAndGet()
+        grabberJob?.cancel()
+        grabberJob = null
+        grabberPasteBusy = false
+        grabberScanning = false
+    }
+
+    /** Coletar de endereço colado: busca só o HTML público. */
+    fun grabFromPastedUrl(rawInput: String) {
+        val input = rawInput.trim()
+        val url = when {
+            isHttpUrl(input) -> input
+            input.contains('.') && input.none { it.isWhitespace() } ->
+                "https://$input"
+            else -> {
+                grabberPasteError = grabberInvalidMsg
+                return
+            }
+        }
+        val generation = grabberGeneration.incrementAndGet()
+        grabberPasteBusy = true
+        grabberPasteError = null
+        grabberJob?.cancel()
+        grabberJob = grabberScope.launch {
+            try {
+                val fetch = PageGrabberRuntime.fetchPage(
+                    rawUrl = url,
+                    invalidMessage = grabberInvalidMsg,
+                    proxyMessage = grabberProxyMsg,
+                    blockedMessage = grabberBlockedMsg,
+                    notHtmlMessage = grabberNotHtmlMsg,
+                    failedMessage = grabberFailedMsg
+                )
+                if (generation != grabberGeneration.get()) return@launch
+                val snapshot = AdBlockFilterStore.snapshot()
+                val built = buildGrabberItems(
+                    candidates = fetch.candidates,
+                    // Relativos resolvem contra <base href> quando a
+                    // página declara; exclusão/Referer seguem a página.
+                    pageUrl = fetch.baseUrl ?: fetch.finalUrl,
+                    existingDedupeKeys = vm.state.value.existingDedupeKeys,
+                    isExcluded = { candidate ->
+                        shouldExcludeSniffCandidate(
+                            candidate, fetch.finalUrl, snapshot
+                        )
+                    }
+                )
+                grabberResult = if (fetch.bodyTruncated) {
+                    built.copy(truncated = true)
+                } else {
+                    built
+                }
+                grabberSourceHost = hostFromUrl(fetch.finalUrl)
+                grabberPageUrl = fetch.finalUrl
+            } catch (t: PageGrabberRuntime.GrabberException) {
+                if (generation == grabberGeneration.get()) {
+                    grabberPasteError = t.message
+                }
+            } catch (_: Exception) {
+                if (generation == grabberGeneration.get()) {
+                    grabberPasteError = grabberFailedMsg
+                }
+            } finally {
+                if (generation == grabberGeneration.get()) {
+                    grabberPasteBusy = false
+                }
+            }
+        }
+    }
+
+    /**
      * Download attachment pedido pelo WebView. A decisão vem ANTES de
      * qualquer folha/probe: clique legítimo mesmo-site abre a folha
      * direto; automático sem gesto, cross-host, popunder/anúncio, guia
@@ -1730,7 +1931,7 @@ fun BrowserScreen(
     fun downloadCurrentUrl() {
         val url = tabsState.active.url
         when {
-            !isHttpUrl(url) -> showLinks = true
+            !isHttpUrl(url) -> openGrabber()
             // Ação explícita do usuário no menu: já confirmado, folha
             // direto (cookie recapturado ao abrir a folha).
             else -> if (!enqueueDownload(
@@ -1966,7 +2167,7 @@ fun BrowserScreen(
         pauseTab(tabsState.activeId, stampLastUsed = true)
         focusManager.clearFocus()
         keyboardController?.hide()
-        showLinks = false
+        dismissGrabber()
         showVideos = false
         showTabs = false
         showHistory = false
@@ -2016,7 +2217,7 @@ fun BrowserScreen(
             }
             showTabs -> showTabs = false
             showVideos -> showVideos = false
-            showLinks -> showLinks = false
+            showLinks -> dismissGrabber()
             showHistory -> showHistory = false
             showFavorites -> closeFavoritesSheet()
             showMenu -> showMenu = false
@@ -2293,7 +2494,7 @@ fun BrowserScreen(
             // File chooser pendente não sobrevive oculto (callback vazaria
             // pra guia errada); pendências em fila esperam a volta.
             if (fileChooserHolder.callback != null) deliverFileChooser(null)
-            showLinks = false
+            dismissGrabber()
             showVideos = false
             showTabs = false
             showHistory = false
@@ -3786,29 +3987,35 @@ fun BrowserScreen(
     }
 
     if (visible && showLinks) {
-        LinksSheet(
-            links = sniffed,
-            onDismiss = { showLinks = false },
-            onClear = {
-                sniffedByTab.remove(activeTab.id)
-                webViewHolder.sniffSeen.clear()
-            },
-            onDownload = { link ->
-                showLinks = false
-                // Toque explícito do usuário: já confirmado, folha direto.
-                // Cookie recapturado ao abrir a folha, não aqui.
-                if (!enqueueDownload(
-                        PendingBrowserDownload(
-                            url = link.url,
-                            fileName = link.fileName,
-                            userAgent = webViewHolder.webView
-                                ?.settings?.userAgentString,
-                            referer = link.pageUrl.ifBlank { currentUrl },
-                            tabId = activeTab.id
-                        )
+        PageGrabberSheet(
+            result = grabberResult,
+            scanning = grabberScanning,
+            sourceHost = grabberSourceHost,
+            pasteBusy = grabberPasteBusy,
+            pasteError = grabberPasteError,
+            onDismiss = { dismissGrabber() },
+            onPasteUrl = { grabFromPastedUrl(it) },
+            onDownload = { chosen ->
+                dismissGrabber()
+                // Toque explícito em baixar: headers montados AGORA
+                // na main (cookie só do host de cada arquivo, via
+                // CookieManager) e lote pela fila existente, com
+                // resumo honesto sucesso/falha no fim.
+                val headersByUrl = chosen.associate { item ->
+                    item.url to buildHeadersFor(
+                        item.url,
+                        referer = grabberPageUrl.ifBlank { currentUrl }
                     )
-                ) {
-                    showMessage(pendingLimitMsg)
+                }
+                vm.addDownloadBatch(
+                    context = context,
+                    urls = chosen.map { it.url },
+                    headersFor = { url ->
+                        headersByUrl[url] ?: emptyMap()
+                    },
+                    pageUrl = grabberPageUrl
+                ) { summary, _ ->
+                    if (!summary.isNullOrBlank()) showMessage(summary)
                 }
             }
         )
@@ -3988,9 +4195,11 @@ fun BrowserScreen(
             videoCount = detectedVideos.size,
             onLinks = {
                 showMenu = false
-                showLinks = true
+                openGrabber()
             },
-            linkCount = sniffed.size,
+            // Sem contador: o coletor varre na abertura e o total
+            // real só existe lá (sniff sozinho mentiria o número).
+            linkCount = 0,
             onTabs = {
                 showMenu = false
                 captureThumbnail(activeTab.id, force = true)

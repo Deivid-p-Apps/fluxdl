@@ -165,8 +165,39 @@
     <string name="browser_menu">Menu do navegador</string>
     <string name="browser_menu_short">Menu</string>
     <string name="browser_address_label">Endereço ou busca</string>
-    <string name="browser_found_links">Links encontrados</string>
-    <string name="browser_no_links">Nenhum link de mídia ou arquivo detectado nesta página ainda. Navegue um pouco e tente de novo.</string>
+    <string name="browser_found_links">Coletar arquivos da página</string>
+    <!-- Coletor de página (website grabber) -->
+    <string name="grabber_desc">Arquivos que esta página já expõe (imagens, vídeos, áudios, documentos e outros). Nada baixa sem você escolher e tocar em baixar. Anúncio, tracker e popunder conhecidos ficam fora.</string>
+    <string name="grabber_search_hint">Buscar por nome, site ou extensão</string>
+    <string name="grabber_kind_all">Todos</string>
+    <string name="grabber_kind_image">Imagens</string>
+    <string name="grabber_kind_video">Vídeos</string>
+    <string name="grabber_kind_audio">Áudios</string>
+    <string name="grabber_kind_document">Documentos</string>
+    <string name="grabber_kind_archive">Compactados</string>
+    <string name="grabber_kind_other">Outros</string>
+    <string name="grabber_select_all">Selecionar tudo</string>
+    <string name="grabber_select_none">Limpar seleção</string>
+    <string name="grabber_select_kind">Selecionar este tipo</string>
+    <string name="grabber_deselect_kind">Desmarcar este tipo</string>
+    <string name="grabber_download_selected">Baixar selecionados (%1$d)</string>
+    <string name="grabber_size_unknown">tamanho desconhecido</string>
+    <string name="grabber_already_exists">já está na lista</string>
+    <string name="grabber_truncated">Página com arquivos demais: mostro até %1$d arquivos (varredura de até %2$d candidatos); o restante ficou de fora.</string>
+    <string name="grabber_empty_title">Nenhum arquivo coletável</string>
+    <string name="grabber_empty_desc">Esta página não expõe imagens, vídeos, áudios, documentos ou outros arquivos baixáveis — ou eles foram barrados como anúncio/popunder. Conteúdo atrás de login ou paywall não é coletado.</string>
+    <string name="grabber_no_match">Nenhum arquivo bate com a busca ou o tipo escolhido.</string>
+    <string name="grabber_scanning">Procurando arquivos nesta página…</string>
+    <string name="grabber_paste_url_hint">Ou cole o endereço de outra página</string>
+    <string name="grabber_paste_url_action">Coletar dessa página</string>
+    <string name="grabber_paste_url_note">Busca só o HTML da página (até 2 MiB), sem rodar o site e sem furar login ou paywall. Usa os cookies do navegador só para o host do endereço colado (como abrir a página já logado); redirect para outro host não leva cookie. Endereço de rede local é barrado pelo nome/IP escrito, mas um domínio público que resolva para a sua rede local (DNS rebinding) não é detectado. Com proxy ligado nas Configurações, a coleta por endereço colado é recusada para não vazar fora do proxy.</string>
+    <string name="grabber_paste_invalid">Esse endereço não é uma página http(s) válida. Confira e tente de novo.</string>
+    <string name="grabber_paste_proxy">Com proxy ligado nas Configurações o coletor não busca página por endereço colado, para não vazar fora do proxy. Desligue o proxy ou abra a página no navegador e colete dela.</string>
+    <string name="grabber_paste_blocked">Essa página aponta para a sua rede local ou para uma rede de anúncio/popunder conhecida, então a coleta foi barrada.</string>
+    <string name="grabber_paste_not_html">Esse endereço não devolveu uma página HTML coletável (pode ser um arquivo direto — baixe pelo fluxo normal de novo download).</string>
+    <string name="grabber_paste_failed">Não consegui buscar essa página agora. Confira a conexão e o endereço e tente de novo.</string>
+    <string name="grabber_source_page">Da página atual: %1$s</string>
+    <string name="grabber_item_desc">%1$s, %2$s, %3$s</string>
     <string name="browser_download_action">Baixar</string>
     <string name="browser_history">Histórico</string>
     <string name="browser_history_empty">Nenhuma página visitada ainda.</string>
@@ -507,7 +538,7 @@
     <string name="torrent_status_seeding">Semeando</string>
     <string name="torrent_seed_setting">Semear ao concluir</string>
     <string name="torrent_seed_setting_desc">Continuar enviando (upload) depois de baixar, ajudando outros peers. Desligado, o torrent pausa sozinho ao concluir.</string>
-    <string name="torrent_limits_note">Limites valem para torrents novos; mudar o limite (aumentar ou diminuir) não afeta torrents já adicionados até a próxima abertura do app (limite da biblioteca atual). 0 = sem limite, mínimo 16 KiB/s. Torrent não segue o \"somente Wi-Fi\" nem o proxy dos downloads comuns, e semear continua até você pausar.</string>
+    <string name="torrent_limits_note">Limites de velocidade valem para torrents novos; mudar o limite (aumentar ou diminuir) não afeta torrents já adicionados até a próxima abertura do app — a biblioteca atual (librqbit 8.0.0, sem a feature http-api) não expõe ajuste ao vivo por método público — ligar essa feature exigiria um servidor HTTP local dentro do app, que o FluxDL não roda. 0 = sem limite, mínimo 16 KiB/s. Torrent não segue o \"somente Wi-Fi\" nem o proxy dos downloads comuns.</string>
     <string name="torrent_download_limit">Limite de download (KiB/s)</string>
     <string name="torrent_upload_limit">Limite de upload (KiB/s)</string>
     <string name="torrent_files">Arquivos</string>
@@ -521,6 +552,30 @@
     <string name="torrent_no_space">Sem espaço livre suficiente para os arquivos selecionados.</string>
     <string name="torrent_preview_tap_note">A prévia busca metadados nos peers e expõe seu IP: só começa quando você toca em Ver arquivos. Adicionar pausado também precisa dos metadados.</string>
     <string name="torrent_seed_enabled_feedback">Seed ligado: este torrent vai semear.</string>
+    <string name="torrent_seed_ratio_cap">Parar de semear na razão (0 = sem teto)</string>
+    <string name="torrent_seed_ratio_cap_desc">Razão upload/download de cada torrent. O upload é acumulado entre pausas, retomadas e aberturas do app (o contador do motor zera a cada episódio; o FluxDL soma por diferença e guarda). É um piso: o upload entre a última leitura e uma pausa/morte súbita pode não entrar, então o teto pode parar um pouco depois do valor. Ex.: 1,50 para parar quando enviar 1,5x o que baixou.</string>
+    <string name="torrent_seed_time_cap">Parar de semear após (minutos, 0 = sem teto)</string>
+    <string name="torrent_seed_time_cap_desc">Conta o tempo semeando nesta abertura do app (a biblioteca não guarda tempo de seed entre aberturas).</string>
+    <string name="torrent_max_active">Baixando ao mesmo tempo (0 = sem teto)</string>
+    <string name="torrent_max_active_desc">Excedente espera na fila com motivo visível e entra sozinho quando um concluir ou pausar. Semear não ocupa vaga. Diminuir o teto não pausa quem já está baixando.</string>
+    <string name="torrent_cap_invalid">Valor inválido: mantive o teto anterior. Use números como 1,50 para a razão e minutos inteiros para o tempo.</string>
+    <string name="torrent_wait_queue">Na fila</string>
+    <string name="torrent_wait_queue_desc">Esperando vaga na fila de torrents simultâneos (teto de %1$d baixando). Entra sozinho quando um concluir ou pausar; retomar à mão fura a fila.</string>
+    <string name="torrent_wait_seed_ratio">Seed parado (razão)</string>
+    <string name="torrent_wait_seed_ratio_desc">Parou de semear porque atingiu a razão de %1$s configurada. Retomar à mão volta a semear e o teto só volta a valer se você mudar o teto.</string>
+    <string name="torrent_wait_seed_time">Seed parado (tempo)</string>
+    <string name="torrent_wait_seed_time_desc">Parou de semear porque atingiu %1$d minutos semeando nesta abertura do app. Retomar à mão volta a semear e o teto só volta a valer se você mudar o teto.</string>
+    <string name="torrent_seed_cap_label">Teto de seed</string>
+    <string name="torrent_seed_cap_none">sem teto</string>
+    <string name="torrent_seed_cap_value">razão %1$s · %2$d min</string>
+    <string name="torrent_seed_cap_ratio_only">razão %1$s · tempo sem teto</string>
+    <string name="torrent_seed_cap_time_only">razão sem teto · %1$d min</string>
+    <string name="torrent_queue_label">Fila de simultâneos</string>
+    <string name="torrent_queue_value">até %1$d baixando</string>
+    <string name="torrent_move_completed_note">Mover concluídos para uma pasta escolhida ainda não existe: os arquivos ficam na pasta do app porque a biblioteca guarda o caminho de cada torrent na sessão/fastresume e mover por fora quebraria a retomada e o seed. Nada é movido sem você saber.</string>
+    <string name="backup_setting_torrent_seed_ratio">Teto de seed (razão x100)</string>
+    <string name="backup_setting_torrent_seed_time">Teto de seed (minutos)</string>
+    <string name="backup_setting_torrent_max_active">Torrents simultâneos</string>
     <!-- Captura sem fricção: clipboard inteligente + importar/exportar -->
     <string name="clipboard_link_title">Link copiado</string>
     <string name="clipboard_download">Baixar</string>

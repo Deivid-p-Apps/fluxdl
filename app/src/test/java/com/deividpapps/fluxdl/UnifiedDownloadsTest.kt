@@ -21,6 +21,8 @@ import com.deividpapps.fluxdl.data.isPinnedKey
 import com.deividpapps.fluxdl.data.primaryActionFor
 import com.deividpapps.fluxdl.data.secondaryFileNamesForSelection
 import com.deividpapps.fluxdl.data.segmentNotificationKind
+import com.deividpapps.fluxdl.data.TorrentWaitReason
+import com.deividpapps.fluxdl.data.matchesUnifiedFilter
 import com.deividpapps.fluxdl.data.torrentItemKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -397,5 +399,21 @@ class UnifiedDownloadsTest {
             "HLS", segmentNotificationKind(listOf("hls-1"))
         )
         assertEquals(null, segmentNotificationKind(emptyList()))
+    }
+
+    @Test
+    fun queuedFilterIncludesTorrentQueueWait() {
+        val waiting = torrent(11, "fila.iso", "PAUSED")
+            .copy(torrentWait = TorrentWaitReason.QUEUE)
+        assertTrue(matchesUnifiedFilter(waiting, DownloadFilter.QUEUED))
+        // Mesmo se o status ainda não refletiu a espera.
+        val odd = torrent(12, "fila2.iso", "FINISHED")
+            .copy(torrentWait = TorrentWaitReason.QUEUE)
+        assertTrue(matchesUnifiedFilter(odd, DownloadFilter.QUEUED))
+        val seedStopped = torrent(13, "seed.iso", "FINISHED")
+            .copy(torrentWait = TorrentWaitReason.SEED_RATIO)
+        assertFalse(
+            matchesUnifiedFilter(seedStopped, DownloadFilter.QUEUED)
+        )
     }
 }

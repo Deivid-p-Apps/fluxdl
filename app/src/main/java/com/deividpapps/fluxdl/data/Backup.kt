@@ -41,6 +41,10 @@ data class BackupSettings(
     val torrentSeed: Boolean = true,
     val torrentDownloadBps: Long = 0L,
     val torrentUploadBps: Long = 0L,
+    // Tetos de seed/fila viajam; quem espera é deste aparelho.
+    val torrentSeedRatioCapX100: Int = 0,
+    val torrentSeedTimeCapMinutes: Int = 0,
+    val torrentMaxActiveDownloads: Int = 0,
     val clipboardCapture: Boolean = true,
     // Automação global viaja; modo por download e itens segurados
     // são deste aparelho/downloads e ficam fora (como fixados).
@@ -103,6 +107,9 @@ fun backupSettingsFrom(settings: AppSettings): BackupSettings = BackupSettings(
     torrentSeed = settings.torrentSeed,
     torrentDownloadBps = settings.torrentDownloadBps,
     torrentUploadBps = settings.torrentUploadBps,
+    torrentSeedRatioCapX100 = settings.torrentSeedRatioCapX100,
+    torrentSeedTimeCapMinutes = settings.torrentSeedTimeCapMinutes,
+    torrentMaxActiveDownloads = settings.torrentMaxActiveDownloads,
     clipboardCapture = settings.clipboardCapture,
     automationEnabled = settings.automationEnabled,
     automationStartMinute = settings.automationStartMinute,
@@ -237,6 +244,22 @@ fun applyBackupSettings(
             torrentSeed = s.torrentSeed,
             torrentDownloadBps = s.torrentDownloadBps,
             torrentUploadBps = s.torrentUploadBps,
+            torrentSeedRatioCapX100 = s.torrentSeedRatioCapX100,
+            torrentSeedTimeCapMinutes = s.torrentSeedTimeCapMinutes,
+            torrentMaxActiveDownloads = s.torrentMaxActiveDownloads,
+            // Teto de seed restaurado diferente do atual: isenção de
+            // quem retomou à mão morre, como ao mudar nas
+            // Configurações — o teto do backup vale pra todos.
+            torrentSeedExemptKeys = if (
+                s.torrentSeedRatioCapX100 !=
+                current.torrentSeedRatioCapX100 ||
+                s.torrentSeedTimeCapMinutes !=
+                current.torrentSeedTimeCapMinutes
+            ) {
+                emptySet()
+            } else {
+                current.torrentSeedExemptKeys
+            },
             clipboardCapture = s.clipboardCapture,
             automationEnabled = s.automationEnabled,
             automationStartMinute = s.automationStartMinute,
@@ -366,6 +389,16 @@ private fun backupSettingValues(
         BackupSettingValue.Number(settings.torrentDownloadBps),
     "torrentUploadBps" to
         BackupSettingValue.Number(settings.torrentUploadBps),
+    "torrentSeedRatioCapX100" to
+        BackupSettingValue.Number(settings.torrentSeedRatioCapX100.toLong()),
+    "torrentSeedTimeCapMinutes" to
+        BackupSettingValue.Number(
+            settings.torrentSeedTimeCapMinutes.toLong()
+        ),
+    "torrentMaxActiveDownloads" to
+        BackupSettingValue.Number(
+            settings.torrentMaxActiveDownloads.toLong()
+        ),
     "clipboardCapture" to BackupSettingValue.Bool(settings.clipboardCapture),
     "automationEnabled" to
         BackupSettingValue.Bool(settings.automationEnabled),
@@ -538,6 +571,9 @@ fun encodeBackup(rawBackup: FluxBackup): String {
         "\"torrentSeed\": ${s.torrentSeed}",
         "\"torrentDownloadBps\": ${s.torrentDownloadBps}",
         "\"torrentUploadBps\": ${s.torrentUploadBps}",
+        "\"torrentSeedRatioCapX100\": ${s.torrentSeedRatioCapX100}",
+        "\"torrentSeedTimeCapMinutes\": ${s.torrentSeedTimeCapMinutes}",
+        "\"torrentMaxActiveDownloads\": ${s.torrentMaxActiveDownloads}",
         "\"clipboardCapture\": ${s.clipboardCapture}",
         "\"automationEnabled\": ${s.automationEnabled}",
         "\"automationStartMinute\": ${s.automationStartMinute}",
@@ -821,6 +857,15 @@ private fun decodeBackupSettings(obj: Map<*, *>): BackupSettings? {
         ) ?: return null,
         torrentUploadBps = long(
             "torrentUploadBps", defaults.torrentUploadBps
+        ) ?: return null,
+        torrentSeedRatioCapX100 = int(
+            "torrentSeedRatioCapX100", defaults.torrentSeedRatioCapX100
+        ) ?: return null,
+        torrentSeedTimeCapMinutes = int(
+            "torrentSeedTimeCapMinutes", defaults.torrentSeedTimeCapMinutes
+        ) ?: return null,
+        torrentMaxActiveDownloads = int(
+            "torrentMaxActiveDownloads", defaults.torrentMaxActiveDownloads
         ) ?: return null,
         clipboardCapture = boolean(
             "clipboardCapture", defaults.clipboardCapture

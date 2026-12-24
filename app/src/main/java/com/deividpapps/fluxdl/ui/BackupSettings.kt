@@ -325,6 +325,12 @@ private fun backupSettingLabel(key: String): String = stringResource(
         "torrentSeed" -> R.string.backup_setting_torrent_seed
         "torrentDownloadBps" -> R.string.backup_setting_torrent_download
         "torrentUploadBps" -> R.string.backup_setting_torrent_upload
+        "torrentSeedRatioCapX100" ->
+            R.string.backup_setting_torrent_seed_ratio
+        "torrentSeedTimeCapMinutes" ->
+            R.string.backup_setting_torrent_seed_time
+        "torrentMaxActiveDownloads" ->
+            R.string.backup_setting_torrent_max_active
         "automationEnabled" -> R.string.backup_setting_automation
         "automationStartMinute" ->
             R.string.backup_setting_automation_start

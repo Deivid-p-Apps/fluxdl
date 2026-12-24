@@ -417,6 +417,18 @@ object AutomationRuntime {
                         newBlocks[item.key] = block
                     }
                     block == null && isHeld &&
+                        item.status == "PAUSED" &&
+                        item.kind == "torrent" &&
+                        TorrentRuntime.waitReasonFor(
+                            item.key.removePrefix("torrent:")
+                                .toLongOrNull() ?: -1L
+                        ) != null -> {
+                        // Fila/teto de seed segura agora: automação
+                        // não fura. A espera dela continua (quando a
+                        // fila promover, a promoção confere o gate);
+                        // o motivo visível é o da fila/teto.
+                    }
+                    block == null && isHeld &&
                         item.status == "PAUSED" -> {
                         val nowMs = SystemClock.elapsedRealtime()
                         if (nowMs >=
@@ -580,7 +592,12 @@ object AutomationRuntime {
                 } else {
                     null
                 },
-                uploadBps = item.uploadBps
+                uploadBps = item.uploadBps,
+                torrentWait = item.kind == "torrent" &&
+                    TorrentRuntime.waitReasonFor(
+                        item.key.removePrefix("torrent:")
+                            .toLongOrNull() ?: -1L
+                    ) != null
             )
         }
     }
@@ -680,15 +697,22 @@ object AutomationRuntime {
         }
     }
 
-    private suspend fun resumeItem(app: Context, item: ItemRef) {
+    private suspend fun resumeItem(
+        app: Context,
+        item: ItemRef,
+        manual: Boolean = false
+    ) {
         when (item.kind) {
             "http" -> DownloadRuntime.repository(app)
                 .resume(item.key.removePrefix("http:"))
             "segment" -> SegmentRuntime.resume(
                 item.key.substringAfter(':')
             )
+            // Retomada da avaliação não é manual (não limpa fila/
+            // isenção); "baixar agora"/ANYTIME é decisão do usuário.
             "torrent" -> TorrentRuntime.resume(
-                app, item.key.removePrefix("torrent:").toLong()
+                app, item.key.removePrefix("torrent:").toLong(),
+                manual = manual
             )
         }
     }
@@ -790,7 +814,7 @@ object AutomationRuntime {
                         )
                         itemRefForKey(app, key)?.let { item ->
                             if (item.status == "PAUSED") {
-                                resumeItem(app, item)
+                                resumeItem(app, item, manual = true)
                             }
                         }
                     }
@@ -857,7 +881,7 @@ object AutomationRuntime {
                             )
                             itemRefForKey(app, key)?.let { item ->
                                 if (item.status == "PAUSED") {
-                                    resumeItem(app, item)
+                                    resumeItem(app, item, manual = true)
                                 }
                             }
                         }
@@ -955,6 +979,11 @@ object AutomationRuntime {
                     TorrentRuntime.startIfPersisted(
                         app, gateAfterRestore = false
                     ).join()
+                    // Pausar tudo segura a fila ANTES de pausar os
+                    // ativos: quem esperava vaga vira pausa manual,
+                    // senão a vaga liberada promoveria a fila contra
+                    // a ordem de pausar tudo.
+                    TorrentRuntime.holdQueueForPauseAll()
                     val items = collectItems()
                     val widgetStates = widgetItems(app)
                     val byKey = items.associateBy { it.key }
@@ -1006,6 +1035,16 @@ object AutomationRuntime {
                     val widgetStates = widgetItems(app)
                     val byKey = items.associateBy { it.key }
                     for (key in resumeAllKeys(widgetStates)) {
+                        // Widget não fura fila/teto de seed: quem
+                        // espera neles não foi pausado pelo usuário.
+                        if (key.startsWith("torrent:") &&
+                            TorrentRuntime.waitReasonFor(
+                                key.removePrefix("torrent:")
+                                    .toLongOrNull() ?: -1L
+                            ) != null
+                        ) {
+                            continue
+                        }
                         byKey[key]?.let { item ->
                             runCatching { resumeItem(app, item) }
                                 .onFailure {

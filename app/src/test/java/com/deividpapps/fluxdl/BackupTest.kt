@@ -137,6 +137,33 @@ class BackupTest {
     }
 
     @Test
+    fun applyCapChangeClearsSeedExemptions() {
+        val exempt = setOf("1:" + "a".repeat(40))
+        val current = sampleSettings().copy(
+            torrentSeedRatioCapX100 = 100,
+            torrentSeedExemptKeys = exempt
+        )
+        // Backup com teto diferente: isenção morre (teto restaurado
+        // vale pra todos, como ao mudar nas Configurações).
+        val changed = applyBackupSettings(
+            current,
+            FluxBackup(
+                settings = BackupSettings(torrentSeedRatioCapX100 = 200)
+            )
+        )
+        assertEquals(200, changed.torrentSeedRatioCapX100)
+        assertTrue(changed.torrentSeedExemptKeys.isEmpty())
+        // Mesmo teto: isenção fica.
+        val same = applyBackupSettings(
+            current,
+            FluxBackup(
+                settings = BackupSettings(torrentSeedRatioCapX100 = 100)
+            )
+        )
+        assertEquals(exempt, same.torrentSeedExemptKeys)
+    }
+
+    @Test
     fun validationRejectsWrongFileVersionAndBrokenJson() {
         fun errorOf(text: String) =
             (decodeBackup(text) as BackupDecodeResult.Failure).error

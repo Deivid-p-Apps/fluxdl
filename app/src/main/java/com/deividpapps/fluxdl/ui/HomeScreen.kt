@@ -915,7 +915,8 @@ private fun UnifiedRowCard(
         }
     )
     val statusLabel = stringResource(
-        item.automationBlock?.let { automationBlockLabelRes(it) }
+        item.torrentWait?.let { torrentWaitLabelRes(it) }
+            ?: item.automationBlock?.let { automationBlockLabelRes(it) }
             ?: statusResId(item.status)
     )
     val detailsLabel = stringResource(R.string.details)
@@ -1182,7 +1183,7 @@ private fun UnifiedRowCard(
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusChip(item.status, item.automationBlock)
+                StatusChip(item.status, item.automationBlock, item.torrentWait)
                 if (item.kind == ItemKind.TORRENT) {
                     Spacer(Modifier.width(6.dp))
                     TorrentKindChip()
@@ -1250,13 +1251,25 @@ private fun UnifiedRowCard(
                     kind = if (item.isFailed) NoticeKind.ERROR else NoticeKind.INFO
                 )
             }
-            item.automationBlock?.let { block ->
+            // Espera de torrent (fila/teto) é quem segura agora:
+            // descrição dela vence a da automação no card.
+            val torrentWait = item.torrentWait
+            if (torrentWait != null) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = automationBlockDescription(block, settings),
+                    text = torrentWaitDescription(torrentWait, settings),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            } else {
+                item.automationBlock?.let { block ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = automationBlockDescription(block, settings),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             // Link expirado (403/410/assinatura): ação guiada direto
             // no card, sem caçar no menu. Só HTTP.

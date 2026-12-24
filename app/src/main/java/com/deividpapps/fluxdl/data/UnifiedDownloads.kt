@@ -74,7 +74,14 @@ data class UnifiedItem(
      * (status PAUSED por dentro, espera honesta por fora: o card
      * mostra o motivo, nunca "pausado" genérico nem erro).
      */
-    val automationBlock: AutomationBlock? = null
+    val automationBlock: AutomationBlock? = null,
+    /**
+     * Torrent esperando na fila de simultâneos ou parado pelo teto
+     * de seed: motivo visível no card/detalhe, nunca "pausado"
+     * genérico. Coexiste com [automationBlock]; a tela mostra este
+     * quando é ele quem segura agora.
+     */
+    val torrentWait: TorrentWaitReason? = null
 ) {
     val percent: Float
         get() = when {
@@ -108,9 +115,11 @@ fun matchesUnifiedFilter(item: UnifiedItem, filter: DownloadFilter): Boolean =
         DownloadFilter.ALL -> true
         DownloadFilter.DOWNLOADING -> item.isActive
         // "Na fila" sempre incluiu pausado no HTTP; torrent pausado
-        // segue a mesma leitura.
+        // segue a mesma leitura, e quem espera vaga na fila de
+        // simultâneos entra pelo motivo mesmo se o status mudar.
         DownloadFilter.QUEUED -> item.status in
-            setOf("QUEUED", "SCHEDULED", "PAUSED")
+            setOf("QUEUED", "SCHEDULED", "PAUSED") ||
+            item.torrentWait == TorrentWaitReason.QUEUE
         DownloadFilter.COMPLETED -> item.isCompleted
         DownloadFilter.FAILED -> item.isFailed
         DownloadFilter.TORRENT -> item.kind == ItemKind.TORRENT

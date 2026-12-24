@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
 import com.deividpapps.fluxdl.data.AutomationBlock
+import com.deividpapps.fluxdl.data.TorrentWaitReason
 import com.deividpapps.fluxdl.data.DownloadCategory
 import com.deividpapps.fluxdl.data.UiDownload
 import com.deividpapps.fluxdl.data.progressFraction
@@ -121,7 +122,8 @@ fun statusIcon(status: String): ImageVector = when (status) {
 @Composable
 fun StatusChip(
     status: String,
-    automationBlock: AutomationBlock? = null
+    automationBlock: AutomationBlock? = null,
+    torrentWait: TorrentWaitReason? = null
 ) {
     val scheme = MaterialTheme.colorScheme
     val (bgTarget, fgTarget) = when (status) {
@@ -154,7 +156,9 @@ fun StatusChip(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Icon(
-                imageVector = if (automationBlock != null) {
+                imageVector = if (torrentWait != null) {
+                    Icons.Filled.HourglassEmpty
+                } else if (automationBlock != null) {
                     Icons.Filled.Schedule
                 } else {
                     statusIcon(status)
@@ -166,10 +170,14 @@ fun StatusChip(
             Spacer(Modifier.width(4.dp))
             Text(
                 text = stringResource(
-                    if (automationBlock != null) {
-                        automationBlockLabelRes(automationBlock)
-                    } else {
-                        statusResId(status)
+                    when {
+                        // Fila/teto é quem segura agora: rótulo dele
+                        // vence o da automação e o status cru.
+                        torrentWait != null ->
+                            torrentWaitLabelRes(torrentWait)
+                        automationBlock != null ->
+                            automationBlockLabelRes(automationBlock)
+                        else -> statusResId(status)
                     }
                 ),
                 color = fg,

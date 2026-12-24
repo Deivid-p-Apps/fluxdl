@@ -35,6 +35,27 @@ data class AppSettings(
      *  novos e para a próxima abertura (limite da librqbit 8.0). */
     val torrentDownloadBps: Long = 0L,
     val torrentUploadBps: Long = 0L,
+    /** Torrent: teto de seed por razão upload/download x100
+     *  (150 = 1,50; 0 = sem teto). Pausa sozinho ao atingir. */
+    val torrentSeedRatioCapX100: Int = 0,
+    /** Torrent: teto de seed por tempo semeando nesta abertura do
+     *  app, em minutos (0 = sem teto; a lib não expõe tempo
+     *  persistido, declarado na tela). */
+    val torrentSeedTimeCapMinutes: Int = 0,
+    /** Torrent: máx. baixando ao mesmo tempo (0 = sem teto);
+     *  excedente espera na fila com motivo visível. */
+    val torrentMaxActiveDownloads: Int = 0,
+    /** Chaves id:infoHash esperando na fila de simultâneos. */
+    val torrentQueueHeldKeys: Set<String> = emptySet(),
+    /** Seed parado pelo teto, codificado id:hash:RATIO|TIME. */
+    val torrentSeedStoppedKeys: Set<String> = emptySet(),
+    /** Seed retomado à mão: teto não pausa de novo até mudar o teto. */
+    val torrentSeedExemptKeys: Set<String> = emptySet(),
+    /** Upload acumulado por torrent (id:hash:acumulado:episódio):
+     *  o uploaded_bytes do motor zera a cada episódio, a razão do
+     *  teto usa este acumulado entre pausas/aberturas. Deste
+     *  aparelho: não viaja no backup. */
+    val torrentUploadedAccumKeys: Set<String> = emptySet(),
     /** Clipboard inteligente: oferecer link copiado ao voltar ao app. */
     val clipboardCapture: Boolean = true,
     /** Hashes (SHA-256) de links do clipboard que o usuário ignorou,
@@ -86,6 +107,25 @@ class SettingsStore(context: Context) {
         torrentSeed = prefs.getBoolean("torrentSeed", true),
         torrentDownloadBps = prefs.getLong("torrentDownloadBps", 0L),
         torrentUploadBps = prefs.getLong("torrentUploadBps", 0L),
+        torrentSeedRatioCapX100 = prefs.getInt("torrentSeedRatioCapX100", 0),
+        torrentSeedTimeCapMinutes = prefs.getInt(
+            "torrentSeedTimeCapMinutes", 0
+        ),
+        torrentMaxActiveDownloads = prefs.getInt(
+            "torrentMaxActiveDownloads", 0
+        ),
+        torrentQueueHeldKeys = prefs.getStringSet(
+            "torrentQueueHeldKeys", emptySet()
+        )?.toSet() ?: emptySet(),
+        torrentSeedStoppedKeys = prefs.getStringSet(
+            "torrentSeedStoppedKeys", emptySet()
+        )?.toSet() ?: emptySet(),
+        torrentSeedExemptKeys = prefs.getStringSet(
+            "torrentSeedExemptKeys", emptySet()
+        )?.toSet() ?: emptySet(),
+        torrentUploadedAccumKeys = prefs.getStringSet(
+            "torrentUploadedAccumKeys", emptySet()
+        )?.toSet() ?: emptySet(),
         clipboardCapture = prefs.getBoolean("clipboardCapture", true),
         ignoredClipboardHashes = (prefs.getString(
             "ignoredClipboardHashesCsv", ""
@@ -135,6 +175,20 @@ class SettingsStore(context: Context) {
                     "torrentSeed" -> edit.putBoolean(key, next.torrentSeed)
                     "torrentDownloadBps" -> edit.putLong(key, next.torrentDownloadBps)
                     "torrentUploadBps" -> edit.putLong(key, next.torrentUploadBps)
+                    "torrentSeedRatioCapX100" ->
+                        edit.putInt(key, next.torrentSeedRatioCapX100)
+                    "torrentSeedTimeCapMinutes" ->
+                        edit.putInt(key, next.torrentSeedTimeCapMinutes)
+                    "torrentMaxActiveDownloads" ->
+                        edit.putInt(key, next.torrentMaxActiveDownloads)
+                    "torrentQueueHeldKeys" ->
+                        edit.putStringSet(key, next.torrentQueueHeldKeys)
+                    "torrentSeedStoppedKeys" ->
+                        edit.putStringSet(key, next.torrentSeedStoppedKeys)
+                    "torrentSeedExemptKeys" ->
+                        edit.putStringSet(key, next.torrentSeedExemptKeys)
+                    "torrentUploadedAccumKeys" ->
+                        edit.putStringSet(key, next.torrentUploadedAccumKeys)
                     "clipboardCapture" -> edit.putBoolean(key, next.clipboardCapture)
                     "ignoredClipboardHashes" -> edit.putString(
                         "ignoredClipboardHashesCsv",
@@ -182,6 +236,27 @@ fun changedSettingsKeys(before: AppSettings, next: AppSettings): List<String> {
     if (before.torrentSeed != next.torrentSeed) keys += "torrentSeed"
     if (before.torrentDownloadBps != next.torrentDownloadBps) keys += "torrentDownloadBps"
     if (before.torrentUploadBps != next.torrentUploadBps) keys += "torrentUploadBps"
+    if (before.torrentSeedRatioCapX100 != next.torrentSeedRatioCapX100) {
+        keys += "torrentSeedRatioCapX100"
+    }
+    if (before.torrentSeedTimeCapMinutes != next.torrentSeedTimeCapMinutes) {
+        keys += "torrentSeedTimeCapMinutes"
+    }
+    if (before.torrentMaxActiveDownloads != next.torrentMaxActiveDownloads) {
+        keys += "torrentMaxActiveDownloads"
+    }
+    if (before.torrentQueueHeldKeys != next.torrentQueueHeldKeys) {
+        keys += "torrentQueueHeldKeys"
+    }
+    if (before.torrentSeedStoppedKeys != next.torrentSeedStoppedKeys) {
+        keys += "torrentSeedStoppedKeys"
+    }
+    if (before.torrentSeedExemptKeys != next.torrentSeedExemptKeys) {
+        keys += "torrentSeedExemptKeys"
+    }
+    if (before.torrentUploadedAccumKeys != next.torrentUploadedAccumKeys) {
+        keys += "torrentUploadedAccumKeys"
+    }
     if (before.clipboardCapture != next.clipboardCapture) keys += "clipboardCapture"
     if (before.ignoredClipboardHashes != next.ignoredClipboardHashes) {
         keys += "ignoredClipboardHashes"
@@ -225,6 +300,22 @@ fun sanitizeSettings(s: AppSettings): AppSettings = s.copy(
     globalSpeedBps = s.globalSpeedBps.coerceAtLeast(0L),
     torrentDownloadBps = s.torrentDownloadBps.coerceAtLeast(0L),
     torrentUploadBps = s.torrentUploadBps.coerceAtLeast(0L),
+    torrentSeedRatioCapX100 = s.torrentSeedRatioCapX100.coerceIn(0, 10_000),
+    torrentSeedTimeCapMinutes = s.torrentSeedTimeCapMinutes
+        .coerceIn(0, 7 * 24 * 60),
+    torrentMaxActiveDownloads = s.torrentMaxActiveDownloads.coerceIn(0, 20),
+    // Conjuntos de espera relidos saneados: chave inválida de
+    // prefs/backup adulterado não segura torrent nenhum.
+    torrentQueueHeldKeys = sanitizeTorrentStateKeys(s.torrentQueueHeldKeys),
+    torrentSeedStoppedKeys = encodeSeedStopped(
+        decodeSeedStopped(s.torrentSeedStoppedKeys)
+    ),
+    torrentSeedExemptKeys = sanitizeTorrentStateKeys(
+        s.torrentSeedExemptKeys
+    ),
+    torrentUploadedAccumKeys = encodeUploadedAccumulator(
+        decodeUploadedAccumulator(s.torrentUploadedAccumKeys)
+    ),
     pinnedIds = s.pinnedIds.take(512).toSet(),
     // Favoritos relidos já saneados (dedupe/teto/sem token): prefs de
     // versão antiga ou backup adulterado não ressuscita URL com token.

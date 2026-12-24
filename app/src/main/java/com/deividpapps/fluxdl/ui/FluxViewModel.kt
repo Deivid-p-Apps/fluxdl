@@ -63,6 +63,7 @@ import com.deividpapps.fluxdl.data.isDashDownloadId
 import com.deividpapps.fluxdl.data.dashItemKey
 import com.deividpapps.fluxdl.data.DashQuality
 import com.deividpapps.fluxdl.data.AutomationBlock
+import com.deividpapps.fluxdl.data.TorrentWaitReason
 import com.deividpapps.fluxdl.data.ItemAutomationMode
 import com.deividpapps.fluxdl.data.LinkRefreshVerdict
 import com.deividpapps.fluxdl.data.decideLinkRefresh
@@ -129,7 +130,9 @@ data class FluxUiState(
      *  calculadas em Default, nunca na composição a cada tick. */
     val existingDedupeKeys: Set<String> = emptySet(),
     /** Motivo da espera por automação, por chave da lista única. */
-    val automationBlocks: Map<String, AutomationBlock> = emptyMap()
+    val automationBlocks: Map<String, AutomationBlock> = emptyMap(),
+    /** Espera de torrent (fila/teto de seed), por chave da lista. */
+    val torrentWaits: Map<String, TorrentWaitReason> = emptyMap()
 )
 
 /** Resultado da conferência do link novo (fluxo guiado). */
@@ -174,7 +177,8 @@ fun deriveDownloads(
     torrentInfoHashes: List<String> = emptyList(),
     pinnedOnly: Boolean = false,
     segmentDownloads: List<UiDownload> = emptyList(),
-    automationBlocks: Map<String, AutomationBlock> = emptyMap()
+    automationBlocks: Map<String, AutomationBlock> = emptyMap(),
+    torrentWaits: Map<String, TorrentWaitReason> = emptyMap()
 ): DerivedDownloads {
     val unified = (downloads.map { it.toUnified() } +
         segmentDownloads.map {
@@ -182,11 +186,19 @@ fun deriveDownloads(
             else it.toUnifiedHls()
         } + torrentItems).map { item ->
         val block = automationBlocks[item.key]
+        val wait = torrentWaits[item.key]
+        var projected = item
         if (block != null && item.status == "PAUSED") {
-            item.copy(automationBlock = block)
-        } else {
-            item
+            projected = projected.copy(automationBlock = block)
         }
+        // Fila espera PAUSED; teto de seed para FINISHED (e o ciclo
+        // que pausa ainda mostra SEEDING por um poll).
+        if (wait != null &&
+            item.status in setOf("PAUSED", "FINISHED", "SEEDING")
+        ) {
+            projected = projected.copy(torrentWait = wait)
+        }
+        projected
     }
     return DerivedDownloads(
         filtered = applyUnifiedFilters(
@@ -243,7 +255,8 @@ private data class MappedSnapshots(
     val sort: SortMode,
     val pinnedIds: Set<String>,
     val pinnedOnly: Boolean,
-    val automationBlocks: Map<String, AutomationBlock>
+    val automationBlocks: Map<String, AutomationBlock>,
+    val torrentWaits: Map<String, TorrentWaitReason>
 )
 
 class FluxViewModel(
@@ -426,6 +439,14 @@ class FluxViewModel(
             }
         }
         viewModelScope.launch {
+            TorrentRuntime.waits.collect { waits ->
+                if (_state.value.torrentWaits != waits) {
+                    _state.update { it.copy(torrentWaits = waits) }
+                    scheduleDerivedRecompute()
+                }
+            }
+        }
+        viewModelScope.launch {
             AutomationRuntime.blocks.collect { blocks ->
                 if (_state.value.automationBlocks != blocks) {
                     _state.update { it.copy(automationBlocks = blocks) }
@@ -528,7 +549,8 @@ class FluxViewModel(
                         torrentInfoHashes = st.torrents.map { it.infoHash },
                         pinnedOnly = st.pinnedOnly,
                         segmentDownloads = st.segmentDownloads,
-                        automationBlocks = st.automationBlocks
+                        automationBlocks = st.automationBlocks,
+                        torrentWaits = st.torrentWaits
                     )
                     val (history, histories, version) =
                         advanceHistoriesFromHttp(ui, derived.totalSpeedBps)
@@ -538,7 +560,8 @@ class FluxViewModel(
                         derived,
                         st.filter, st.category, st.query, st.sort, pinnedIds,
                         st.pinnedOnly,
-                        automationBlocks = st.automationBlocks
+                        automationBlocks = st.automationBlocks,
+                        torrentWaits = st.torrentWaits
                     )
                 }
                 .flowOn(Dispatchers.Default)
@@ -609,7 +632,8 @@ class FluxViewModel(
                         now.torrents !== mapped.torrents ||
                         now.segmentDownloads !== mapped.segmentDownloads ||
                         now.settings.pinnedIds != mapped.pinnedIds ||
-                        now.automationBlocks != mapped.automationBlocks
+                        now.automationBlocks != mapped.automationBlocks ||
+                        now.torrentWaits != mapped.torrentWaits
                     ) {
                         scheduleDerivedRecompute()
                     }
@@ -638,7 +662,8 @@ class FluxViewModel(
                 torrentInfoHashes = captured.torrents.map { it.infoHash },
                 pinnedOnly = captured.pinnedOnly,
                 segmentDownloads = captured.segmentDownloads,
-                automationBlocks = captured.automationBlocks
+                automationBlocks = captured.automationBlocks,
+                torrentWaits = captured.torrentWaits
             )
             // deriveDownloads é CPU sem suspensão: sem isto, job
             // cancelado no meio ainda aplicaria o resultado.
@@ -653,7 +678,8 @@ class FluxViewModel(
                     st.sort == captured.sort &&
                     st.pinnedOnly == captured.pinnedOnly &&
                     st.settings.pinnedIds == captured.settings.pinnedIds &&
-                    st.automationBlocks == captured.automationBlocks
+                    st.automationBlocks == captured.automationBlocks &&
+                    st.torrentWaits == captured.torrentWaits
                 ) {
                     st.copy(
                         filteredItems = derived.filtered,
@@ -1592,6 +1618,9 @@ class FluxViewModel(
                     appContext?.let {
                         AutomationRuntime.onBackupRestored(it)
                     }
+                    // Teto/fila restaurados valem já: promove/pausa
+                    // no ciclo, sem esperar a próxima abertura.
+                    TorrentRuntime.applySettings()
                 }
                 var togglesApplied = false
                 try {
@@ -1920,6 +1949,11 @@ class FluxViewModel(
     fun addDownloadBatch(
         context: Context,
         urls: List<String>,
+        // Coletor de página: headers por item montados no toque de
+        // baixar (cookie só do host do arquivo, via CookieManager)
+        // e página de origem pro HLS/DASH. Importação segue vazia.
+        headersFor: (String) -> Map<String, String> = { emptyMap() },
+        pageUrl: String = "",
         onDone: (String?, List<String>) -> Unit
     ) {
         if (urls.isEmpty()) {
@@ -1940,7 +1974,7 @@ class FluxViewModel(
                         .extensionFromUrl(url)
                     if (ext == "mpd") {
                         val inspect = SegmentRuntime.inspectDash(
-                            context, url, emptyMap(), ""
+                            context, url, headersFor(url), pageUrl
                         )
                         val quality = inspect.manifest.qualities
                             .firstOrNull()
@@ -1952,8 +1986,8 @@ class FluxViewModel(
                             context = context,
                             inspect = inspect,
                             quality = quality,
-                            headers = emptyMap(),
-                            pageUrl = "",
+                            headers = headersFor(url),
+                            pageUrl = pageUrl,
                             fileNameBase = com.deividpapps.fluxdl.data
                                 .hlsFileNameBase(null, url)
                         )
@@ -1962,7 +1996,7 @@ class FluxViewModel(
                     }
                     if (ext == "m3u8") {
                         val inspect = SegmentRuntime.inspect(
-                            context, url, emptyMap(), ""
+                            context, url, headersFor(url), pageUrl
                         )
                         val variant = inspect.variants?.firstOrNull {
                             !it.requiresSeparateAudio
@@ -1978,8 +2012,8 @@ class FluxViewModel(
                             context = context,
                             inspect = inspect,
                             variant = variant,
-                            headers = emptyMap(),
-                            pageUrl = "",
+                            headers = headersFor(url),
+                            pageUrl = pageUrl,
                             fileNameBase = com.deividpapps.fluxdl.data
                                 .hlsFileNameBase(null, url)
                         )
@@ -1997,7 +2031,7 @@ class FluxViewModel(
                         priority = 0,
                         perItemSpeedBps = 0L,
                         expectedSha256 = null,
-                        headers = emptyMap(),
+                        headers = headersFor(url),
                         scheduledAtMs = 0L,
                         proxy = s.proxy.ifBlank { null },
                         safTreeUri = s.safTreeUri,

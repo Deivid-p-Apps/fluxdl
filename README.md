@@ -81,6 +81,30 @@ Motor separado do HTTP por dentro (a interface é a lista única), com
   arquivos** antes de baixar.
 - Progresso, peers, velocidades, pausar/retomar/excluir, **seed** ao
   concluir e limites de velocidade.
+- **Teto de seed** (Configurações → Torrents): parar de semear ao
+  atingir uma **razão** upload/download e/ou um **tempo** semeando
+  nesta abertura do app (a biblioteca não guarda tempo de seed
+  entre aberturas — declarado na tela). O upload da razão é
+  **acumulado entre pausas, retomadas e aberturas**: o contador do
+  motor zera a cada episódio, o FluxDL soma por diferença e
+  persiste. É um **piso** (subconta declarada): o upload entre a
+  última leitura do contador e uma pausa/morte súbita pode não
+  entrar, então o teto pode parar um pouco depois do valor.
+  Pausa automática com o
+  motivo visível no card/detalhe e persistido; retomar à mão um
+  seed parado pelo teto volta a semear com isenção até o teto
+  mudar (retomar download pausado não isenta o seed futuro).
+- **Fila de simultâneos** (Configurações → Torrents): teto de
+  torrents baixando ao mesmo tempo; excedente espera com motivo
+  visível ("Na fila") e entra sozinho quando um concluir ou
+  pausar. Semear não ocupa vaga, diminuir o teto não pausa quem
+  já está baixando e retomar à mão fura a fila. Promoção que
+  falhar (ou morte do processo no meio) não perde a espera: quem
+  espera continua na fila com o motivo e tenta de novo no ciclo
+  seguinte. Interação com a automação: promoção não fura
+  janela/bateria e a automação não retoma quem a fila/teto segura;
+  o widget não fura a fila ao retomar tudo e "pausar tudo" segura
+  a fila (quem esperava vira pausa manual, sem promoção).
 - **Detalhe completo do torrent**: árvore de pastas/arquivos com
   selecionar/deselecionar e aplicar (inclusive depois de adicionar),
   status, trackers e peers com os dados reais que o motor expõe —
@@ -93,11 +117,21 @@ Motor separado do HTTP por dentro (a interface é a lista única), com
 
 Limites declarados hoje: BitTorrent v1, TCP+DHT+trackers (**sem
 uTP/LSD**; UPnP desligado), link http(s) de `.torrent` não é aceito
-(abra o arquivo, teto de 16 MiB), limites de velocidade valem para
-torrents novos (mínimo 16 KiB/s), torrent não segue o "somente Wi-Fi"
-nem o proxy dos downloads comuns, semear continua até pausar (sem teto
-de razão/tempo) e dois torrents com o mesmo nome de arquivo na pasta
-Torrent podem colidir.
+(abra o arquivo, teto de 16 MiB), torrent não segue o "somente Wi-Fi"
+nem o proxy dos downloads comuns e dois torrents com o mesmo nome de
+arquivo na pasta Torrent podem colidir. **Limite de velocidade ao
+vivo não existe**: na librqbit 8.0.0, sem a feature `http-api`, o
+ajuste de sessão (`Limits::set_download_bps/set_upload_bps`) é
+interno do crate (`Session.ratelimits` é `pub(crate)`, sem método
+público) e o limite por torrent é copiado ao adicionar. A feature
+`http-api` não é habilitada porque exigiria rodar um servidor HTTP
+local dentro do app só para isso. Por isso mudar o limite vale
+para torrents novos e para a próxima abertura (mínimo 16 KiB/s),
+sem fingir ajuste ao vivo. **Mover concluídos para pasta escolhida
+(SAF) também não**: a biblioteca guarda o caminho de cada torrent na
+sessão/fastresume e não expõe mover; mover por fora quebraria a
+retomada e o seed, então os arquivos ficam na pasta do app
+(declarado nas Configurações).
 
 ### Vídeo HLS e DASH
 
@@ -137,6 +171,30 @@ pausa antes do próximo pedaço; o pedido já em voo pode terminar).
   (formato EasyList/hosts), salvas no aparelho e funcionando offline.
 - **Detecção de links de mídia e arquivos** na página, com prévia de
   vídeo e download em um toque — incluindo HLS/DASH.
+- **Coletor de página** (menu do navegador → "Coletar arquivos da
+  página", ou colando o endereço de outra página na própria folha):
+  lista o que a página já expõe — imagens, vídeos, áudios,
+  documentos, compactados e outros — com seleção em lote
+  (tudo/nenhum/por tipo), filtro por tipo (chip só filtra) e busca.
+  Mídia detectada pela rede/vídeos e mídia da página têm prioridade
+  nos tetos: mil links comuns não escondem o vídeo. Prévia honesta:
+  nome sem token/query, host, tipo e tamanho só quando conhecido de
+  verdade; credencial embutida na URL (usuário:senha@) é removida
+  antes de listar/baixar. Baixa só no toque, pela fila existente
+  (HLS/DASH viram vídeo, não manifesto), com resumo sucesso/falha e
+  já-existente sinalizado e fora do lote. Anúncio/tracker/popunder
+  conhecidos ficam fora pela mesma decisão do bloqueador;
+  login/paywall/DRM não é furado (só o que a página expõe; cookie
+  só do host de cada arquivo ao baixar). No endereço colado, a
+  busca usa os cookies do navegador só para o host inicial colado
+  (como abrir a página já logado; redirect para outro host não leva
+  cookie — declarado na folha) e barra rede local pelo nome/IP
+  escrito; domínio público que resolve para rede local (DNS
+  rebinding) não é detectado, também declarado. Tetos declarados
+  na tela: até 200 arquivos listados, varredura de até 1.000
+  candidatos e, no endereço colado, HTML de até 2 MiB sem rodar o
+  site, com prazo total de 30 s (com proxy ligado, a coleta por
+  endereço colado é recusada para não vazar fora do proxy).
 - Modo desktop, limpar histórico e dados, abrir em navegador externo.
 
 ### Lista única e interface

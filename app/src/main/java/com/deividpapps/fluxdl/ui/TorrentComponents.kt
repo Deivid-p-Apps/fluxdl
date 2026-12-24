@@ -94,6 +94,8 @@ import com.deividpapps.fluxdl.data.toTreeFile
 import com.deividpapps.fluxdl.data.toggleTorrentTreeRow
 import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.formatBytes
+import com.deividpapps.fluxdl.data.formatSeedRatioCapX100
+import com.deividpapps.fluxdl.data.parseSeedRatioCapX100
 import com.deividpapps.fluxdl.data.selectionTotalBytes
 import com.deividpapps.fluxdl.data.torrentErrorText
 import com.deividpapps.fluxdl.service.TorrentRuntime
@@ -156,9 +158,51 @@ fun TorrentIpWarning(modifier: Modifier = Modifier) {
 fun TorrentSettingsCard(settings: AppSettings, vm: FluxViewModel) {
     var downKbps by remember { mutableStateOf((settings.torrentDownloadBps / 1024).toString()) }
     var upKbps by remember { mutableStateOf((settings.torrentUploadBps / 1024).toString()) }
+    var seedRatio by remember {
+        mutableStateOf(formatSeedRatioCapX100(settings.torrentSeedRatioCapX100))
+    }
+    var seedMinutes by remember {
+        mutableStateOf(settings.torrentSeedTimeCapMinutes.toString())
+    }
+    var maxActive by remember {
+        mutableStateOf(settings.torrentMaxActiveDownloads.toString())
+    }
+    var capError by remember { mutableStateOf(false) }
+    // Grava tetos/fila: inválido mantém o anterior e avisa (nunca
+    // grava chute). Mudar o teto de seed limpa a isenção de quem
+    // retomou à mão — o teto novo volta a valer pra todos.
+    fun commitCaps() {
+        val ratio = parseSeedRatioCapX100(seedRatio)
+        val minutes = seedMinutes.toIntOrNull()
+            ?.takeIf { it in 0..(7 * 24 * 60) }
+        val active = maxActive.toIntOrNull()?.takeIf { it in 0..20 }
+        if (ratio == null || minutes == null || active == null) {
+            capError = true
+            return
+        }
+        capError = false
+        val capChanged = ratio != settings.torrentSeedRatioCapX100 ||
+            minutes != settings.torrentSeedTimeCapMinutes
+        vm.updateSettings {
+            it.copy(
+                torrentSeedRatioCapX100 = ratio,
+                torrentSeedTimeCapMinutes = minutes,
+                torrentMaxActiveDownloads = active,
+                torrentSeedExemptKeys = if (capChanged) {
+                    emptySet()
+                } else {
+                    it.torrentSeedExemptKeys
+                }
+            )
+        }
+        TorrentRuntime.applySettings()
+    }
     val latestSettings by rememberUpdatedState(settings)
     val latestDown by rememberUpdatedState(downKbps)
     val latestUp by rememberUpdatedState(upKbps)
+    val latestSeedRatio by rememberUpdatedState(seedRatio)
+    val latestSeedMinutes by rememberUpdatedState(seedMinutes)
+    val latestMaxActive by rememberUpdatedState(maxActive)
     DisposableEffect(Unit) {
         onDispose {
             val down = latestDown.toLongOrNull() ?: 0L
@@ -170,6 +214,37 @@ fun TorrentSettingsCard(settings: AppSettings, vm: FluxViewModel) {
                     it.copy(
                         torrentDownloadBps = down * 1024,
                         torrentUploadBps = up * 1024
+                    )
+                }
+                TorrentRuntime.applySettings()
+            }
+            // Tetos/fila também salvam ao sair da tela (voltar sem
+            // tirar o foco do campo não perde o valor digitado).
+            // Inválido mantém o anterior, como no foco.
+            val ratio = parseSeedRatioCapX100(latestSeedRatio)
+            val minutes = latestSeedMinutes.toIntOrNull()
+                ?.takeIf { it in 0..(7 * 24 * 60) }
+            val active = latestMaxActive.toIntOrNull()
+                ?.takeIf { it in 0..20 }
+            if (ratio != null && minutes != null && active != null &&
+                (ratio != latestSettings.torrentSeedRatioCapX100 ||
+                    minutes != latestSettings.torrentSeedTimeCapMinutes ||
+                    active != latestSettings.torrentMaxActiveDownloads)
+            ) {
+                val capChanged =
+                    ratio != latestSettings.torrentSeedRatioCapX100 ||
+                        minutes !=
+                        latestSettings.torrentSeedTimeCapMinutes
+                vm.updateSettings {
+                    it.copy(
+                        torrentSeedRatioCapX100 = ratio,
+                        torrentSeedTimeCapMinutes = minutes,
+                        torrentMaxActiveDownloads = active,
+                        torrentSeedExemptKeys = if (capChanged) {
+                            emptySet()
+                        } else {
+                            it.torrentSeedExemptKeys
+                        }
                     )
                 }
                 TorrentRuntime.applySettings()
@@ -239,6 +314,87 @@ fun TorrentSettingsCard(settings: AppSettings, vm: FluxViewModel) {
         Spacer(Modifier.height(6.dp))
         Text(
             stringResource(R.string.torrent_limits_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = seedRatio,
+            onValueChange = { raw ->
+                seedRatio = raw.filter {
+                    it.isDigit() || it == ',' || it == '.'
+                }.take(6)
+            },
+            label = { Text(stringResource(R.string.torrent_seed_ratio_cap)) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Decimal
+            ),
+            modifier = Modifier.fillMaxWidth().onFocusChanged { focus ->
+                if (!focus.isFocused) commitCaps()
+            }
+        )
+        Text(
+            stringResource(R.string.torrent_seed_ratio_cap_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedTextField(
+                value = seedMinutes,
+                onValueChange = { raw ->
+                    seedMinutes = raw.filter { it.isDigit() }.take(5)
+                },
+                label = {
+                    Text(stringResource(R.string.torrent_seed_time_cap))
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number
+                ),
+                modifier = Modifier.weight(1f).onFocusChanged { focus ->
+                    if (!focus.isFocused) commitCaps()
+                }
+            )
+            OutlinedTextField(
+                value = maxActive,
+                onValueChange = { raw ->
+                    maxActive = raw.filter { it.isDigit() }.take(2)
+                },
+                label = {
+                    Text(stringResource(R.string.torrent_max_active))
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number
+                ),
+                modifier = Modifier.weight(1f).onFocusChanged { focus ->
+                    if (!focus.isFocused) commitCaps()
+                }
+            )
+        }
+        Text(
+            stringResource(R.string.torrent_seed_time_cap_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            stringResource(R.string.torrent_max_active_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (capError) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                stringResource(R.string.torrent_cap_invalid),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            stringResource(R.string.torrent_move_completed_note),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -837,7 +993,8 @@ fun TorrentPreviewSection(
                 }
                 TorrentRuntime.add(
                     context, srcAtStart, dataAtStart,
-                    selectionAtStart, startPaused = startPaused
+                    selectionAtStart, startPaused = startPaused,
+                    expectedInfoHash = result.infoHash
                 )
                 if (gen == generation) {
                     setBusy(false)

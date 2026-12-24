@@ -297,6 +297,31 @@ class AutomationPolicyTest {
     }
 
     @Test
+    fun widgetTorrentWaitIsNotResumablePaused() {
+        // Fila de simultâneos (PAUSED) e seed parado pelo teto
+        // (FINISHED): espera, não pausa do usuário — canResumeAll/
+        // pausedCount não contam, retomar tudo não fura.
+        val items = listOf(
+            WidgetItemState(
+                "torrent:1", "PAUSED", 0, torrentWait = true
+            ),
+            WidgetItemState(
+                "torrent:2", "FINISHED", 0, torrentWait = true
+            )
+        )
+        val summary = widgetSummary(items)
+        assertEquals(2, summary.waitingCount)
+        assertEquals(0, summary.pausedCount)
+        assertFalse(summary.canResumeAll)
+        assertTrue(resumeAllKeys(items).isEmpty())
+        // Pausado manual ao lado continua retomável sozinho.
+        val mixed = items + WidgetItemState("http:3", "PAUSED", 0)
+        assertEquals(listOf("http:3"), resumeAllKeys(mixed))
+        assertEquals(1, widgetSummary(mixed).pausedCount)
+        assertTrue(widgetSummary(mixed).canResumeAll)
+    }
+
+    @Test
     fun resumeNowAnytimeStillRespectsWifiOnly() {
         // "Baixar agora"/ANYTIME ignora janela e bateria, nunca Wi-Fi.
         assertEquals(

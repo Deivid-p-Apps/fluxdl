@@ -254,8 +254,12 @@ private fun resolveDomUrl(raw: String, pageUrl: String): String? {
 }
 
 /** Strings de um array JSON simples (mesma leitura tolerante do sniff). */
-internal fun extractJsonStrings(json: String): List<String> {
-    if (json.length > 512_000) return emptyList()
+internal fun extractJsonStrings(
+    json: String,
+    maxStrings: Int = 400,
+    maxChars: Int = 512_000
+): List<String> {
+    if (json.length > maxChars) return emptyList()
     val out = mutableListOf<String>()
     var i = 0
     while (i < json.length) {
@@ -294,7 +298,7 @@ internal fun extractJsonStrings(json: String): List<String> {
         }
         i++
         out += sb.toString()
-        if (out.size >= 400) break
+        if (out.size >= maxStrings) break
     }
     return out
 }

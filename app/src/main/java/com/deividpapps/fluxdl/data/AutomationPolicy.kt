@@ -387,6 +387,10 @@ data class WidgetItemState(
     val held: Boolean = false,
     /** Bloqueio atual da automação (null = pode baixar agora). */
     val block: AutomationBlock? = null,
+    /** Torrent esperando na fila de simultâneos ou parado pelo
+     *  teto de seed: espera, não pausa do usuário — "retomar tudo"
+     *  não fura e o resumo não conta como pausado retomável. */
+    val torrentWait: Boolean = false,
     /** Velocidade de upload (torrent semeando/baixando). */
     val uploadBps: Long = 0L
 )
@@ -431,7 +435,11 @@ fun widgetSummary(items: List<WidgetItemState>): WidgetSummary {
                 if (item.uploadBps > 0) upload += item.uploadBps
             }
             item.status in WIDGET_QUEUED_STATUSES -> queued++
-            item.status == "PAUSED" && item.held -> waiting++
+            item.status == "PAUSED" && (item.held || item.torrentWait) ->
+                waiting++
+            // Seed parado pelo teto (FINISHED) também é espera,
+            // nunca pausado retomável pelo widget.
+            item.torrentWait && item.status == "FINISHED" -> waiting++
             item.status == "PAUSED" -> paused++
         }
     }
@@ -442,12 +450,13 @@ fun widgetSummary(items: List<WidgetItemState>): WidgetSummary {
         pausedCount = paused,
         totalSpeedBps = speed,
         canPauseAll = items.any { it.status in WIDGET_PAUSABLE_STATUSES },
-        // "Retomar tudo" não fura a automação: quem espera
-        // janela/Wi-Fi/bateria continua esperando (o resumo
-        // mostra a contagem); retoma quem o usuário pausou e
-        // pode baixar agora (sem bloqueio restante).
+        // "Retomar tudo" não fura automação nem fila/teto de seed:
+        // quem espera continua esperando (o resumo mostra a
+        // contagem); retoma quem o usuário pausou e pode baixar
+        // agora (sem bloqueio restante).
         canResumeAll = items.any {
-            it.status == "PAUSED" && !it.held && it.block == null
+            it.status == "PAUSED" && !it.held && it.block == null &&
+                !it.torrentWait
         },
         totalUploadBps = upload
     )
@@ -515,5 +524,6 @@ fun pauseAllKeys(items: List<WidgetItemState>): List<String> =
  */
 fun resumeAllKeys(items: List<WidgetItemState>): List<String> =
     items.filter {
-        it.status == "PAUSED" && !it.held && it.block == null
+        it.status == "PAUSED" && !it.held && it.block == null &&
+            !it.torrentWait
     }.map { it.key }
