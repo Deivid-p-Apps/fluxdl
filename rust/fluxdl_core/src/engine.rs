@@ -1869,6 +1869,8 @@ error_code: None,
                     "pause o download antes de recomeçar pelo link novo",
                 ),
                 None => CoreError::not_found("download não encontrado"),
+            });
+        }
         let ctl = self.ctl_for(id, 0);
         ctl.clear_cancel();
         ctl.downloaded.store(0, Ordering::Relaxed);
