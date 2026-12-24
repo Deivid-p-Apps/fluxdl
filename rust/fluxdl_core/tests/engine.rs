@@ -330,6 +330,9 @@ async fn update_url_restart_never_mixes_versions() {
         let mut st = state.lock().unwrap();
         st.data = data_v2.clone();
     }
+    // PAUSED é gravado antes do ack do worker (pausa não bloqueia):
+    // o restart aguarda o worker parar em vez de falhar com "ainda
+    // está parando" — e só reseta com ele parado, sem misturar.
     engine.update_url_restart(&id, &url, None, false).unwrap();
     let done = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(done.status, "COMPLETED", "erro: {:?}", done.error);

@@ -1736,8 +1736,18 @@ impl CoreEngine {
     /// Atualiza o link RECOMEÇANDO do zero: usado pelo fluxo guiado
     /// quando o probe não prova que o link novo é o mesmo arquivo
     /// (tamanho/validador divergente ou ausente). Só com o download
-    /// parado — com worker vivo, recusa pedindo pausa, para nenhum
+    /// parado — rodando/na fila, recusa pedindo pausa, para nenhum
     /// byte da versão velha ser persistido por cima do reset.
+    ///
+    /// PAUSED/FAILED/CANCELLED não é sinônimo de worker parado: a
+    /// pausa grava o status na hora (não bloqueia) e o worker ainda
+    /// pode estar saindo. Nesse caso aguarda o ack de término com
+    /// teto de 10 s, como o delete — o reset só acontece com
+    /// `running=false` reverificado sob o lifecycle_lock, então a
+    /// garantia de nunca misturar versões é a mesma; o que some é o
+    /// erro espúrio "ainda está parando" logo após pausar. Bloqueia
+    /// a thread chamadora: chamar fora da UI (o Kotlin já chama em
+    /// Dispatchers.IO). Worker que não para no teto: erro, sem reset.
     pub fn update_url_restart(
         &self,
         id: &str,
@@ -1757,6 +1767,54 @@ impl CoreEngine {
         if !is_http_url(new_url) {
             return Err("URL inválida: use http:// ou https://".to_string());
         }
+        // Primeira seção crítica: valida o estado parado e, se o
+        // worker ainda está saindo, captura o ctl para aguardar o
+        // ack FORA do lifecycle_lock (como o delete: segurar o lock
+        // global durante a espera travaria resume/update_url/delete
+        // de todos os itens). Sem request_cancel aqui: status parado
+        // implica cancel já pedido pela pausa/cancelamento, ou
+        // FAILED gravado pelo próprio worker a caminho da saída —
+        // e um cancel tardio poderia atingir uma execução nova que
+        // o usuário retomasse durante a espera.
+        let (stopped_status, stopping) = {
+            let _lifecycle = self.lifecycle_lock.lock_recover();
+            if self.deleting.lock_recover().contains(id) {
+                return Err("download sendo excluído".to_string());
+            }
+            let row = self.db.get(id)?.ok_or("download não encontrado")?;
+            if row.status == st::COMPLETED {
+                return Err(
+                    "download já concluído: o link não pode ser atualizado"
+                        .to_string(),
+                );
+            }
+            if !matches!(row.status.as_str(), st::PAUSED | st::FAILED | st::CANCELLED) {
+                return Err(
+                    "pause o download antes de recomeçar pelo link novo"
+                        .to_string(),
+                );
+            }
+            let stopping = self
+                .tasks
+                .lock_recover()
+                .get(id)
+                .cloned()
+                .filter(|ctl| ctl.running.load(Ordering::Relaxed));
+            (row.status, stopping)
+        };
+        if let Some(ctl) = stopping {
+            if !ctl.wait_stopped(Duration::from_secs(10)) {
+                return Err(
+                    "o download ainda está parando; tente de novo em instantes"
+                        .to_string(),
+                );
+            }
+        }
+        // Segunda seção crítica: reverifica tudo antes do reset —
+        // durante a espera o usuário pode ter retomado/cancelado/
+        // excluído, e um worker novo pode ter nascido. Só reseta
+        // com o mesmo estado parado e nenhum worker vivo; qualquer
+        // mudança aborta sem tocar em progresso/URL.
         let _lifecycle = self.lifecycle_lock.lock_recover();
         if self.deleting.lock_recover().contains(id) {
             return Err("download sendo excluído".to_string());
@@ -1768,9 +1826,9 @@ impl CoreEngine {
                     .to_string(),
             );
         }
-        if row.status == st::DOWNLOADING || row.status == st::VERIFYING {
+        if row.status != stopped_status {
             return Err(
-                "pause o download antes de recomeçar pelo link novo"
+                "o download mudou de estado; tente de novo em instantes"
                     .to_string(),
             );
         }
