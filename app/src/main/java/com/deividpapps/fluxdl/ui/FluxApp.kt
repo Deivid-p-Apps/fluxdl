@@ -977,7 +977,7 @@ fun FluxAppRoute(
                                 // e o TalkBack precisa do nome no ícone.
                                 Icon(
                                     Icons.Filled.Add,
-                                    contentDescription = stringResource(R.string.new_download)
+                                    contentDescription = if (fabExpanded) null else stringResource(R.string.new_download)
                                 )
                             },
                             text = { Text(stringResource(R.string.new_download)) }

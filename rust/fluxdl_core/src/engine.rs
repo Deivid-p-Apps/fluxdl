@@ -195,6 +195,14 @@ impl AttemptError {
         }
     }
 
+    fn code(&self) -> &'static str {
+        match self {
+            AttemptError::Fatal(e) => e.code(),
+            AttemptError::Retryable { kind, .. } => kind.code(),
+            AttemptError::Sentinel(_) => "http",
+        }
+    }
+
     fn message(&self) -> &str {
         match self {
             AttemptError::Fatal(e) => &e.msg,
@@ -1014,12 +1022,13 @@ impl CoreEngine {
         ctl: &TaskCtl,
         state: &mut RetryState,
         message: &str,
+        kind: crate::model::ErrorKind,
         retry_after: Option<Duration>,
         shared_cooldown: bool,
         gained: i64,
     ) -> Result<bool, CoreError> {
         if !ctl.note_total_failure() {
-            return Err(CoreError::io(format!(
+            return Err(CoreError::new(kind, format!(
                 "{message} (limite de {MAX_TOTAL_FAILURES} falhas nesta execução atingido; retome manualmente para tentar de novo)"
             )));
         }
@@ -1044,7 +1053,7 @@ impl CoreEngine {
             ctl.push_retry_cooldown(delay);
         }
         if state.consecutive >= MAX_CONSECUTIVE_FAILURES {
-            return Err(CoreError::io(format!(
+            return Err(CoreError::new(kind, format!(
                 "{message} (falhou {MAX_CONSECUTIVE_FAILURES} vezes seguidas sem progresso)"
             )));
         }
@@ -1607,20 +1616,21 @@ error_code: None,
                 .lock_recover()
                 .insert(id.to_string(), Arc::new(target));
         }
+        // Estado em memória zerado ANTES de gravar QUEUED (auditoria
+        // + crítico): depois do reset um tick concorrente podia
+        // claimar e o zero atropelava a execução nova. Em COMPLETED
+        // nenhum worker roda, então zerar aqui é seguro. Sem isto o
+        // snapshot exibia o total antigo e a grade antiga mesclava.
+        let ctl = self.ctl_for(id, 0);
+        ctl.clear_cancel();
+        ctl.downloaded.store(0, Ordering::Relaxed);
+        *ctl.chunks.lock_recover() = None;
         let moved = self
             .db
             .reset_for_new_url(id, &row.url, &[st::COMPLETED], st::QUEUED)?;
         if !moved {
             return Ok(());
         }
-        let _ = self.db.set_error_code(id, None);
-        // Estado em memória zerado junto do banco (auditoria): sem
-        // isto o snapshot QUEUED exibia o total antigo como baixado
-        // e a grade antiga mesclava no chunk_map do recomeço.
-        let ctl = self.ctl_for(id, 0);
-        ctl.clear_cancel();
-        ctl.downloaded.store(0, Ordering::Relaxed);
-        *ctl.chunks.lock_recover() = None;
         self.db.log(id, "retry em concluído confirmado: baixando de novo");
         drop(_lifecycle);
         self.emit_force(id);
@@ -2177,7 +2187,7 @@ error_code: None,
                 Err(err) => ProbeOutcome {
                     probe: None,
                     error: Some(err.message().to_string()),
-                    error_code: Some("http".to_string()),
+                    error_code: Some(err.code().to_string()),
                     final_url,
                     cookies_json: serialize_jar(&jar),
                     confirmed: false,
@@ -2443,6 +2453,7 @@ error_code: None,
                             ctl,
                             &mut probe_retry,
                             &message,
+                            crate::model::ErrorKind::Http,
                             None,
                             false,
                             0,
@@ -2456,9 +2467,9 @@ error_code: None,
                 Err(AttemptError::Sentinel(message)) => return Err(CoreError::http(message)),
                 Err(AttemptError::Retryable {
                     message,
+                    kind,
                     retry_after,
                     shared_cooldown,
-                    ..
                 }) => {
                     if !self
                         .retry_after_failure(
@@ -2466,6 +2477,7 @@ error_code: None,
                             ctl,
                             &mut probe_retry,
                             &message,
+                            kind,
                             retry_after,
                             shared_cooldown,
                             0,
@@ -3470,6 +3482,7 @@ error_code: None,
                             ctl,
                             &mut retry,
                             "segmento interrompido sem progresso",
+                            crate::model::ErrorKind::Io,
                             None,
                             false,
                             0,
@@ -3483,9 +3496,9 @@ error_code: None,
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable {
                     message,
+                    kind,
                     retry_after,
                     shared_cooldown,
-                    ..
                 }) => {
                     *permit = None; // backoff/Retry-After sem socket
                     if !self
@@ -3494,6 +3507,7 @@ error_code: None,
                             ctl,
                             &mut retry,
                             &message,
+                            kind,
                             retry_after,
                             shared_cooldown,
                             gained,
@@ -3643,7 +3657,7 @@ error_code: None,
         // 206 só é aceito se a faixa declarada for exatamente a pedida:
         // faixa errada é erro recuperável, nenhum byte é escrito.
         let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))
-            .map_err(|e| AttemptError::retryable(e.msg))?;
+            .map_err(|e| AttemptError::retryable_kind(e.msg, e.kind))?;
         if range_end > requested_end {
             return Err(AttemptError::retryable(format!(
                 "Content-Range além do segmento: faixa {from}-{range_end}, \
@@ -3849,9 +3863,9 @@ error_code: None,
                     AttemptError::Sentinel(message) => return Err(CoreError::http(message)),
                     AttemptError::Retryable {
                         message,
+                        kind,
                         retry_after,
                         shared_cooldown,
-                        ..
                     } => {
                         if !self
                             .retry_after_failure(
@@ -3859,6 +3873,7 @@ error_code: None,
                                 ctl,
                                 &mut retry,
                                 &message,
+                                kind,
                                 retry_after,
                                 shared_cooldown,
                                 0,
@@ -3929,7 +3944,7 @@ error_code: None,
                          {proven_min_total})"
                     );
                     if !self
-                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, 0)
+                        .retry_after_failure(id, ctl, &mut retry, &e, crate::model::ErrorKind::Http, None, false, 0)
                         .await?
                     {
                         return Ok(());
@@ -3971,7 +3986,7 @@ error_code: None,
                         }
                         Err(e) => {
                             if !self
-                                .retry_after_failure(id, ctl, &mut retry, &e.msg, None, false, 0)
+                                .retry_after_failure(id, ctl, &mut retry, &e.msg, e.kind, None, false, 0)
                                 .await?
                             {
                                 return Ok(());
@@ -4149,7 +4164,7 @@ error_code: None,
                         offset
                     };
                     if !self
-                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, gained)
+                        .retry_after_failure(id, ctl, &mut retry, &e, crate::model::ErrorKind::Io, None, false, gained)
                         .await?
                     {
                         return Ok(());
@@ -4228,7 +4243,7 @@ error_code: None,
                         offset
                     };
                     if !self
-                        .retry_after_failure(id, ctl, &mut retry, &e, None, false, gained)
+                        .retry_after_failure(id, ctl, &mut retry, &e, crate::model::ErrorKind::Io, None, false, gained)
                         .await?
                     {
                         return Ok(());
@@ -4253,9 +4268,9 @@ error_code: None,
             match AttemptError::http(status, resp.headers()) {
                 AttemptError::Retryable {
                     message,
+                    kind,
                     retry_after,
                     shared_cooldown,
-                    ..
                 } => {
                     // Single não segura permit do orçamento de
                     // segmentos (ele é só dos workers segmentados;
@@ -4267,6 +4282,7 @@ error_code: None,
                             ctl,
                             &mut retry,
                             &message,
+                            kind,
                             retry_after,
                             shared_cooldown,
                             0,

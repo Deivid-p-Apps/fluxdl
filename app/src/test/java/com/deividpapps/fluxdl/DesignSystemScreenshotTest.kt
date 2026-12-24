@@ -49,11 +49,12 @@ import org.robolectric.annotation.GraphicsMode
  *   ./gradlew :app:recordRoborazziDebug
  * Conferir (CI):
  *   ./gradlew :app:verifyRoborazziDebug
- * Fora do testDebugUnitTest de propósito (ver app/build.gradle.kts).
+ * Roda também no testDebugUnitTest (captura sem comparar); quem
+ * reprova divergência é o verifyRoborazziDebug no CI.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "pt-rBR")
+@Config(sdk = [35], qualifiers = "pt-rBR-w400dp-h1000dp")
 class DesignSystemScreenshotTest {
 
     @get:Rule

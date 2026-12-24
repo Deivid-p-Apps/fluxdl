@@ -4,14 +4,9 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      record_screenshots:
-        description: "Gravar goldens de screenshot e commitar na branch"
-        type: boolean
-        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -217,32 +212,12 @@ jobs:
           if-no-files-found: ignore
 
       # Screenshot tests do design system (Roborazzi/Robolectric, sem
-      # emulador): verify contra os goldens versionados; gravar é ato
-      # manual via workflow_dispatch (record_screenshots) e commita os
-      # goldens na própria branch para revisão no diff.
+      # emulador): verify contra os goldens versionados; gravar é o
+      # workflow manual record-screenshots.yml (write só nele).
       - name: Screenshot tests (verify)
-        if: ${{ !inputs.record_screenshots }}
         run: |
           set -o pipefail
           ./gradlew :app:verifyRoborazziDebug --stacktrace 2>&1 | tee roborazzi.log
-
-      - name: Screenshot tests (record goldens)
-        if: ${{ inputs.record_screenshots }}
-        run: |
-          set -o pipefail
-          ./gradlew :app:recordRoborazziDebug --stacktrace 2>&1 | tee roborazzi.log
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          find app/src src -name "*.png" -path "*snapshot*" -print 2>/dev/null || true
-          [ -d app/src/test/snapshots ] && git add -A app/src/test/snapshots
-          [ -d src/test/snapshots ] && git add -A src/test/snapshots
-          git status --short
-          if git diff --cached --quiet; then
-            echo "Goldens sem mudanca."
-          else
-            git commit -m "test(screenshot): goldens do design system (Roborazzi)"
-            git push origin "HEAD:${{ github.ref_name }}"
-          fi
 
       - name: Resumir falha dos screenshot tests
         if: failure()
