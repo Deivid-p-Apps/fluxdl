@@ -488,7 +488,7 @@ async fn hash_mismatch_fails() {
     let snap = wait_for(&engine, &id, is_terminal, 30).await;
     assert_eq!(snap.status, "FAILED");
     let err = snap.error.unwrap_or_default();
-    assert!(err.contains("SHA-256"), "erro inesperado: {err}");
+    assert!(err.msg.contains("SHA-256"), "erro inesperado: {err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -994,7 +994,7 @@ async fn invalid_headers_and_url_rejected_without_db_row() {
     let mut s = spec("https://example.com/file.bin".to_string(), &out, 2, None);
     s.headers.insert("Bad Name".to_string(), "x".to_string());
     let err = engine.add_download(s, None).unwrap_err();
-    assert!(err.to_lowercase().contains("cabeçalho"), "erro inesperado: {err}");
+    assert!(err.msg.to_lowercase().contains("cabeçalho"), "erro inesperado: {err}");
     assert!(engine.list_downloads().is_empty(), "não deveria criar linha no DB");
     assert!(!out.exists(), "destino não deveria ser criado antes da validação");
 
