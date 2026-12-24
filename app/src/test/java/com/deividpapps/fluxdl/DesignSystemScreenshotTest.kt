@@ -31,7 +31,7 @@ import com.deividpapps.fluxdl.ui.InfoRow
 import com.deividpapps.fluxdl.ui.NoticeBanner
 import com.deividpapps.fluxdl.ui.NoticeKind
 import com.deividpapps.fluxdl.ui.SectionCard
-import io.github.takahirom.roborazzi.captureRoboImage
+import com.github.takahirom.roborazzi.captureRoboImage
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
