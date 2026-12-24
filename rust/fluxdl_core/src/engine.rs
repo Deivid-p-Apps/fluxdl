@@ -1738,14 +1738,13 @@ error_code: None,
         if !moved {
             // Mudou de estado entre o get e a transição, ou sumiu.
             return Err(match self.db.get(id)? {
-                Some(r) if r.status == st::COMPLETED => {
-                    "download já concluído: o link não pode ser atualizado"
-                        .to_string()
-                }
+                Some(r) if r.status == st::COMPLETED => CoreError::conflict(
+                    "download já concluído: o link não pode ser atualizado",
+                ),
                 Some(_) => {
-                    "pause o download antes de atualizar o link".to_string()
+                    CoreError::conflict("pause o download antes de atualizar o link")
                 }
-                None => "download não encontrado".to_string(),
+                None => CoreError::not_found("download não encontrado"),
             });
         }
         if let Some(ctl) = self.tasks.lock_recover().get(id).cloned() {
@@ -1863,17 +1862,13 @@ error_code: None,
         )?;
         if !moved {
             return Err(match self.db.get(id)? {
-                Some(r) if r.status == st::COMPLETED => {
-                    "download já concluído: o link não pode ser atualizado"
-                        .to_string()
-                }
-                Some(_) => {
-                    "pause o download antes de recomeçar pelo link novo"
-                        .to_string()
-                }
-                None => "download não encontrado".to_string(),
-            });
-        }
+                Some(r) if r.status == st::COMPLETED => CoreError::conflict(
+                    "download já concluído: o link não pode ser atualizado",
+                ),
+                Some(_) => CoreError::conflict(
+                    "pause o download antes de recomeçar pelo link novo",
+                ),
+                None => CoreError::not_found("download não encontrado"),
         let ctl = self.ctl_for(id, 0);
         ctl.clear_cancel();
         ctl.downloaded.store(0, Ordering::Relaxed);
