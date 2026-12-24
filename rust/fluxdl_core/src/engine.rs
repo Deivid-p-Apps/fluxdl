@@ -2825,7 +2825,7 @@ error_code: None,
                 .await
             {
                 Ok(()) => {}
-                Err(e) if e.starts_with("RANGE_IGNORED") => {
+                Err(e) if e.msg.starts_with("RANGE_IGNORED") => {
                     if ctl.cancel.load(Ordering::Relaxed) {
                         return Ok(());
                     }
@@ -3638,7 +3638,7 @@ error_code: None,
                 if writable > 0 {
                 target
                     .write_at(&bytes[..writable], offset as u64)
-                    .map_err(AttemptError::Fatal)?;
+                    .map_err(|e| AttemptError::Fatal(e.msg))?;
                     let counted = account_chunk_bytes(ctl, chunk, offset, writable as i64);
                     since_flush += counted;
                     if since_flush >= FLUSH_CHECK_BYTES {
@@ -4378,14 +4378,12 @@ fn parse_retry_after(value: &str, now_secs: i64) -> Option<Duration> {
 /// Erro de envio (send_following): rede é transitória; URL/redirect
 /// inválido e loop de redirects são permanentes — repetir a mesma
 /// requisição rende o mesmo erro.
-fn classify_send_error(message: String) -> AttemptError {
-    if message.starts_with("URL inválida")
-        || message.starts_with("redirect inválido")
-        || message.starts_with("muitos redirecionamentos")
-    {
-        AttemptError::Fatal(message)
+fn classify_send_error(err: CoreError) -> AttemptError {
+    // Categoria tipada decide: inválido não adianta repetir.
+    if err.kind == crate::model::ErrorKind::Invalid {
+        AttemptError::Fatal(err.msg)
     } else {
-        AttemptError::retryable(message)
+        AttemptError::retryable(err.msg)
     }
 }
 
@@ -5408,7 +5406,7 @@ async fn send_following_with_jar(
         }
         return Ok(resp);
     }
-    Err(CoreError::io("muitos redirecionamentos"))
+    Err(CoreError::invalid("muitos redirecionamentos"))
 }
 
 /// Variante para downloads: jar local à requisição (o cookie do host final já
@@ -6277,11 +6275,11 @@ mod cookie_tests {
         }
         // Envio: rede transitória, URL/redirect permanente.
         assert!(matches!(
-            classify_send_error("rede: conexão recusada".to_string()),
+            classify_send_error(CoreError::http("rede: conexão recusada")),
             AttemptError::Retryable { .. }
         ));
         assert!(matches!(
-            classify_send_error("muitos redirecionamentos".to_string()),
+            classify_send_error(CoreError::invalid("muitos redirecionamentos")),
             AttemptError::Fatal(_)
         ));
     }
