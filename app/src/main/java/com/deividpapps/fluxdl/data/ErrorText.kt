@@ -182,8 +182,42 @@ private fun rawMessage(t: Throwable?): String? {
     return t.cause?.let { rawMessage(it) }
 }
 
+/** Código tipado da exceção UniFFI (`getCode`), se houver. */
+fun errorCodeOf(t: Throwable?): String? {
+    if (t == null) return null
+    val code = runCatching {
+        t.javaClass.methods
+            .firstOrNull { it.name == "getCode" && it.parameterCount == 0 }
+            ?.invoke(t) as? String
+    }.getOrNull()
+    return code?.takeIf { it.isNotBlank() } ?: t.cause?.let { errorCodeOf(it) }
+}
+
 fun humanizeError(t: Throwable?, action: UserAction = UserAction.GENERIC): String =
-    humanizeEngineText(rawMessage(t), action)
+    humanizeCodedError(errorCodeOf(t), rawMessage(t), action)
+
+/**
+ * Erro com código tipado do motor: a categoria decide a frase, sem
+ * classificar por substring. A mensagem só refina casos HTTP com
+ * código numérico; texto antigo sem código cai no humanizador
+ * completo (última defesa).
+ */
+fun humanizeCodedError(
+    code: String?,
+    raw: String?,
+    action: UserAction = UserAction.GENERIC
+): String = when (code) {
+    "not_found" -> "Este download não existe mais. A lista foi atualizada."
+    "conflict" ->
+        "Este download está ocupado ou sendo excluído. Aguarde um instante e tente de novo."
+    "invalid" -> humanizeEngineText(raw, action)
+    "database" ->
+        "Não foi possível acessar os dados do app agora. Feche e abra o FluxDL; se repetir, reinicie o aparelho."
+    "http" -> humanizeEngineText(raw, action)
+    "io" -> humanizeEngineText(raw, action)
+    "failed" -> humanizeEngineText(raw, action)
+    else -> humanizeEngineText(raw, action)
+}
 
 fun humanizeEngineText(raw: String?, action: UserAction = UserAction.GENERIC): String =
     humanizeEngineText(raw, action, depth = 0)

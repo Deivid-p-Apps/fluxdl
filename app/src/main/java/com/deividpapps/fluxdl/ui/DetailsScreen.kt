@@ -85,6 +85,7 @@ import com.deividpapps.fluxdl.data.torrentItemKey
 import com.deividpapps.fluxdl.data.folderDisplayName
 import com.deividpapps.fluxdl.data.formatBytes
 import com.deividpapps.fluxdl.data.formatLogText
+import com.deividpapps.fluxdl.data.humanizeCodedError
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.isExpiredLinkError
 import com.deividpapps.fluxdl.data.formatPercent
@@ -197,6 +198,7 @@ private fun HttpDetails(
     }
 
     var showUpdate by remember { mutableStateOf(false) }
+    var showRetryCompleted by remember { mutableStateOf(false) }
     var showAutomation by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
     val itemKey = when {
@@ -215,7 +217,7 @@ private fun HttpDetails(
             else -> item.toUnified()
         }.copy(automationBlock = automationBlock),
         segments = item.segmentsTotal,
-        errorText = item.error?.let { humanizeEngineText(it) },
+        errorText = item.error?.let { humanizeCodedError(item.errorCode, it) },
         infoText = item.message?.let { humanizeEngineText(it) },
         headerExtra = {
             Spacer(Modifier.height(8.dp))
@@ -481,10 +483,20 @@ private fun HttpDetails(
                     Text(stringResource(R.string.update_link), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 FilledTonalButton(
-                    onClick = { vm.retry(item.id) },
-                    // Retry só onde faz sentido: em DOWNLOADING era no-op e
-                    // em COMPLETED rebaixava o arquivo inteiro.
-                    enabled = item.status in setOf("PAUSED", "FAILED", "CANCELLED"),
+                    onClick = {
+                        // Concluído: baixar de novo por cima do arquivo
+                        // pronto exige confirmação explícita.
+                        if (item.status == "COMPLETED") {
+                            showRetryCompleted = true
+                        } else {
+                            vm.retry(item.id)
+                        }
+                    },
+                    // Segmento (HLS/DASH) concluído não tem retry
+                    // forçado: baixar de novo é pela página.
+                    enabled = item.status in
+                        setOf("PAUSED", "FAILED", "CANCELLED") ||
+                        (item.status == "COMPLETED" && !isSegment),
                     modifier = Modifier.weight(1f).heightIn(min = 52.dp)
                 ) {
                     Icon(
@@ -542,6 +554,24 @@ private fun HttpDetails(
         dialogs = {
         // Se concluiu com o diálogo aberto, não confirma por cima do
         // arquivo pronto (o botão já desabilita em COMPLETED).
+        if (showRetryCompleted) {
+            AlertDialog(
+                onDismissRequest = { showRetryCompleted = false },
+                title = { Text(stringResource(R.string.retry_completed_title)) },
+                text = { Text(stringResource(R.string.retry_completed_text)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showRetryCompleted = false
+                        vm.retry(item.id)
+                    }) { Text(stringResource(R.string.retry)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showRetryCompleted = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                }
+            )
+        }
         if (showUpdate && !isSegment && item.status != "COMPLETED") {
             UpdateLinkDialog(
                 item = item,

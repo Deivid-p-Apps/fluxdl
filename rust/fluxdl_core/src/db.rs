@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::model::{
-    now_ms, redact_headers_json, redact_secrets, redact_url, ChunkInfo, DownloadSnapshot,
+    now_ms, redact_headers_json, redact_secrets, redact_url, ChunkInfo, CoreError,
+    DownloadSnapshot,
 };
 
 pub struct Db {
@@ -45,6 +46,7 @@ pub struct DownloadRow {
     pub jar_json: String,
     pub proxy: Option<String>,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub message: Option<String>,
     pub scheduled_at_ms: i64,
     pub created_at_ms: i64,
@@ -73,6 +75,7 @@ fn row_map(r: &Row) -> rusqlite::Result<DownloadRow> {
         jar_json: r.get("jar_json")?,
         proxy: r.get("proxy")?,
         error: r.get("error")?,
+        error_code: r.get("error_code")?,
         message: r.get("message")?,
         scheduled_at_ms: r.get("scheduled_at_ms")?,
         created_at_ms: r.get("created_at_ms")?,
@@ -82,12 +85,12 @@ fn row_map(r: &Row) -> rusqlite::Result<DownloadRow> {
 
 const COLS: &str = "id,url,file_name,output_uri,output_path,status,total_bytes,downloaded_bytes,\
 supports_ranges,etag,last_modified,connections,priority,per_item_speed_bps,expected_sha256,\
-actual_sha256,headers_json,proxy,error,message,scheduled_at_ms,created_at_ms,segments_total,\
+actual_sha256,headers_json,proxy,error,error_code,message,scheduled_at_ms,created_at_ms,segments_total,\
 jar_json";
 
 /// Versão atual do schema. Migrações futuras entram como degraus
 /// (`if version < 2 { ... }`), nunca reescrevendo o degrau anterior.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Migração por degraus a partir do `user_version` gravado:
 /// - banco novo (0) e banco antigo sem versão (0) sobem degrau a degrau;
@@ -97,10 +100,10 @@ const SCHEMA_VERSION: i64 = 1;
 ///   "coluna já existe" ignorado) e os índices só são criados DEPOIS,
 ///   também tolerantes: índice sobre coluna que um banco muito antigo
 ///   não tem não pode impedir o app de abrir.
-fn migrate(conn: &Connection) -> Result<(), String> {
+fn migrate(conn: &Connection) -> Result<(), CoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| format!("SQLite user_version: {e}"))?;
+        .map_err(|e| CoreError::database(format!("SQLite user_version: {e}")))?;
     if version < 1 {
         for alter in [
             "ALTER TABLE downloads ADD COLUMN jar_json TEXT NOT NULL DEFAULT '{}'",
@@ -112,7 +115,13 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             let _ = conn.execute(alter, []);
         }
         conn.execute_batch("PRAGMA user_version=1;")
-            .map_err(|e| format!("SQLite user_version=1: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite user_version=1: {e}")))?;
+    }
+    if version < 2 {
+        // Código tipado do erro persistido junto da mensagem.
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN error_code TEXT", []);
+        conn.execute_batch("PRAGMA user_version=2;")
+            .map_err(|e| CoreError::database(format!("SQLite user_version=2: {e}")))?;
     }
     // Índices FORA do degrau de versão, tentados a cada abertura:
     // antes, um índice que falhasse na migração (coluna ausente num
@@ -134,11 +143,11 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 }
 
 impl Db {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path).map_err(|e| format!("SQLite: {e}"))?;
+        let conn = Connection::open(path).map_err(|e| CoreError::database(format!("SQLite: {e}")))?;
         // synchronous=NORMAL de propósito (A5): a durabilidade do progresso
         // vem da ORDEM sync_data(arquivo) -> UPDATE(done), não do fsync do
         // WAL. Com NORMAL, uma queda de energia pode perder o último UPDATE
@@ -162,7 +171,7 @@ impl Db {
                expected_sha256 TEXT, actual_sha256 TEXT,
                headers_json TEXT NOT NULL DEFAULT '{}', jar_json TEXT NOT NULL DEFAULT '{}',
                proxy TEXT,
-               error TEXT, message TEXT,
+               error TEXT, error_code TEXT, message TEXT,
                scheduled_at_ms INTEGER NOT NULL DEFAULT 0,
                created_at_ms INTEGER NOT NULL,
                segments_total INTEGER NOT NULL DEFAULT 0);
@@ -175,7 +184,7 @@ impl Db {
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                download_id TEXT NOT NULL, ts INTEGER NOT NULL, message TEXT NOT NULL);",
         )
-        .map_err(|e| format!("SQLite schema: {e}"))?;
+        .map_err(|e| CoreError::database(format!("SQLite schema: {e}")))?;
         migrate(&conn)?;
         Ok(Db {
             conn: Mutex::new(conn),
@@ -217,7 +226,7 @@ impl Db {
         guard
     }
 
-    pub fn insert_download(&self, row: &DownloadRow) -> Result<(), String> {
+    pub fn insert_download(&self, row: &DownloadRow) -> Result<(), CoreError> {
         let c = self.conn();
         c.execute(
             &format!("INSERT INTO downloads({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"),
@@ -230,11 +239,11 @@ impl Db {
                 row.jar_json
             ],
         )
-        .map_err(|e| format!("SQLite insert: {e}"))?;
+        .map_err(|e| CoreError::database(format!("SQLite insert: {e}")))?;
         Ok(())
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<DownloadRow>, String> {
+    pub fn get(&self, id: &str) -> Result<Option<DownloadRow>, CoreError> {
         let c = self.conn();
         c.query_row(
             &format!("SELECT {COLS} FROM downloads WHERE id=?1"),
@@ -242,22 +251,22 @@ impl Db {
             row_map,
         )
         .optional()
-        .map_err(|e| format!("SQLite get: {e}"))
+        .map_err(|e| CoreError::database(format!("SQLite get: {e}")))
     }
 
-    pub fn list(&self) -> Result<Vec<DownloadRow>, String> {
+    pub fn list(&self) -> Result<Vec<DownloadRow>, CoreError> {
         let c = self.conn();
         let mut stmt = c
             .prepare(&format!(
                 "SELECT {COLS} FROM downloads ORDER BY priority DESC, created_at_ms DESC"
             ))
-            .map_err(|e| format!("SQLite list: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite list: {e}")))?;
         let rows = stmt
             .query_map([], row_map)
-            .map_err(|e| format!("SQLite list: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite list: {e}")))?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(r.map_err(|e| CoreError::database(e.to_string()))?);
         }
         Ok(out)
     }
@@ -274,7 +283,7 @@ impl Db {
     /// é "esperar na fila"); `scheduled_at_ms` NULL em banco legado conta
     /// como vencido na criação (COALESCE). Empate de prioridade efetiva:
     /// mais antigo primeiro, id como desempate final estável (cursor).
-    pub fn next_runnable(&self, limit: i32) -> Result<Vec<DownloadRow>, String> {
+    pub fn next_runnable(&self, limit: i32) -> Result<Vec<DownloadRow>, CoreError> {
         Ok(self
             .next_runnable_page(limit, now_ms(), None, false, &[], &[])?
             .into_iter()
@@ -305,7 +314,7 @@ impl Db {
         require_target: bool,
         pending_ids: &[String],
         deleting_ids: &[String],
-    ) -> Result<Vec<(DownloadRow, i64)>, String> {
+    ) -> Result<Vec<(DownloadRow, i64)>, CoreError> {
         let c = self.conn();
         // Prioridade efetiva discreta: +1 a cada 10 min inteiros, teto +3.
         let eff = "(priority + MIN(3, MAX(0, (?1 - CASE WHEN status='SCHEDULED' \
@@ -323,27 +332,27 @@ impl Db {
         // limpas ao fim, mesmo em erro.
         let mut temp_filled = false;
         if require_target {
-            let fill = |table: &str, ids: &[String]| -> Result<(), String> {
+            let fill = |table: &str, ids: &[String]| -> Result<(), CoreError> {
                 c.execute_batch(&format!(
                     "CREATE TEMP TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY); \
                      DELETE FROM {table};"
                 ))
-                .map_err(|e| format!("SQLite next: {e}"))?;
+                .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
                 // Milhares de INSERTs numa transação só (savepoint:
                 // funciona dentro ou fora de transação externa):
                 // fora dela cada insert era um commit implícito
                 // segurando o Mutex do DB contra os workers.
                 c.execute_batch("SAVEPOINT fluxdl_fill_ids")
-                    .map_err(|e| format!("SQLite next: {e}"))?;
-                let inserted = (|| -> Result<(), String> {
+                    .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
+                let inserted = (|| -> Result<(), CoreError> {
                     let mut stmt = c
                         .prepare(&format!(
                             "INSERT OR IGNORE INTO {table}(id) VALUES (?1)"
                         ))
-                        .map_err(|e| format!("SQLite next: {e}"))?;
+                        .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
                     for id in ids {
                         stmt.execute(params![id])
-                            .map_err(|e| format!("SQLite next: {e}"))?;
+                            .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
                     }
                     Ok(())
                 })();
@@ -360,7 +369,7 @@ impl Db {
                                 "ROLLBACK TO fluxdl_fill_ids; \
                                  RELEASE fluxdl_fill_ids;",
                             );
-                            Err(format!("SQLite next: {e}"))
+                            Err(CoreError::database(format!("SQLite next: {e}")))
                         }
                     },
                     Err(e) => {
@@ -409,7 +418,7 @@ impl Db {
         }
         let limit_param = next_param;
         values.push(Box::new(limit));
-        let result = (|| -> Result<Vec<(DownloadRow, i64)>, String> {
+        let result = (|| -> Result<Vec<(DownloadRow, i64)>, CoreError> {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {COLS}, {eff} AS eff_priority FROM downloads \
@@ -418,17 +427,17 @@ impl Db {
                      {eligibility}{cursor_sql} \
                      ORDER BY eff_priority DESC, created_at_ms ASC, id ASC LIMIT ?{limit_param}"
                 ))
-                .map_err(|e| format!("SQLite next: {e}"))?;
+                .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
             let refs: Vec<&dyn rusqlite::ToSql> =
                 values.iter().map(|b| b.as_ref()).collect();
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(refs), |r| {
                     Ok((row_map(r)?, r.get::<_, i64>("eff_priority")?))
                 })
-                .map_err(|e| format!("SQLite next: {e}"))?;
+                .map_err(|e| CoreError::database(format!("SQLite next: {e}")))?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+                out.push(r.map_err(|e| CoreError::database(e.to_string()))?);
             }
             Ok(out)
         })();
@@ -445,7 +454,7 @@ impl Db {
     /// exatamente 1 linha mudou — se pause/cancel/delete venceu a corrida
     /// entre a listagem de candidatos e aqui, o claim falha e nada é
     /// disparado (download pausado/cancelado nunca ressuscita pelo tick).
-    pub fn claim_runnable(&self, id: &str) -> Result<bool, String> {
+    pub fn claim_runnable(&self, id: &str) -> Result<bool, CoreError> {
         let c = self.conn();
         let changed = c
             .execute(
@@ -453,7 +462,7 @@ impl Db {
                  (status='QUEUED' OR (status='SCHEDULED' AND COALESCE(scheduled_at_ms, created_at_ms)<=?2))",
                 params![id, now_ms()],
             )
-            .map_err(|e| format!("SQLite claim: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite claim: {e}")))?;
         Ok(changed == 1)
     }
 
@@ -461,7 +470,7 @@ impl Db {
     /// estiver em `from`. Retorna true se exatamente 1 linha mudou. É a
     /// peça que torna pause/cancel/delete vs worker determinísticos:
     /// quem grava primeiro vence, o outro não sobrescreve.
-    pub fn transition_status(&self, id: &str, from: &[&str], to: &str) -> Result<bool, String> {
+    pub fn transition_status(&self, id: &str, from: &[&str], to: &str) -> Result<bool, CoreError> {
         if from.is_empty() {
             return Ok(false);
         }
@@ -479,7 +488,7 @@ impl Db {
         let c = self.conn();
         let changed = c
             .execute(&sql, rusqlite::params_from_iter(refs))
-            .map_err(|e| format!("SQLite transition: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite transition: {e}")))?;
         Ok(changed == 1)
     }
 
@@ -494,13 +503,13 @@ impl Db {
         from: &[&str],
         to: &str,
         url: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CoreError> {
         if from.is_empty() {
             return Ok(false);
         }
         let placeholders: Vec<String> = (0..from.len()).map(|i| format!("?{}", i + 4)).collect();
         let sql = format!(
-            "UPDATE downloads SET status=?1, error=NULL, url=COALESCE(?2, url) \
+            "UPDATE downloads SET status=?1, error=NULL, error_code=NULL, url=COALESCE(?2, url) \
              WHERE id=?3 AND status IN ({})",
             placeholders.join(",")
         );
@@ -516,7 +525,7 @@ impl Db {
         let c = self.conn();
         let changed = c
             .execute(&sql, rusqlite::params_from_iter(refs))
-            .map_err(|e| format!("SQLite requeue: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite requeue: {e}")))?;
         Ok(changed == 1)
     }
 
@@ -532,7 +541,7 @@ impl Db {
         new_url: &str,
         from: &[&str],
         to_status: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CoreError> {
         if from.is_empty() {
             return Ok(false);
         }
@@ -542,7 +551,7 @@ impl Db {
             "UPDATE downloads SET status=?3, url=?1, \
              total_bytes=-1, downloaded_bytes=0, supports_ranges=0, \
              etag=NULL, last_modified=NULL, actual_sha256=NULL, \
-             error=NULL, message=NULL, jar_json='{{}}', \
+             error=NULL, error_code=NULL, message=NULL, jar_json='{{}}', \
              scheduled_at_ms=0, segments_total=0 \
              WHERE id=?2 AND status IN ({})",
             placeholders.join(",")
@@ -558,10 +567,10 @@ impl Db {
         let refs: Vec<&dyn rusqlite::ToSql> =
             values.iter().map(|b| b.as_ref()).collect();
         let mut c = self.conn();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let tx = c.transaction().map_err(|e| CoreError::database(e.to_string()))?;
         let changed = tx
             .execute(&sql, rusqlite::params_from_iter(refs))
-            .map_err(|e| format!("SQLite reset url: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite reset url: {e}")))?;
         if changed != 1 {
             return Ok(false);
         }
@@ -569,8 +578,8 @@ impl Db {
             "DELETE FROM chunks WHERE download_id=?1",
             rusqlite::params![id],
         )
-        .map_err(|e| format!("SQLite reset chunks: {e}"))?;
-        tx.commit().map_err(|e| e.to_string())?;
+        .map_err(|e| CoreError::database(format!("SQLite reset chunks: {e}")))?;
+        tx.commit().map_err(|e| CoreError::database(e.to_string()))?;
         Ok(true)
     }
 
@@ -589,7 +598,7 @@ impl Db {
         actual_sha256: Option<Option<String>>,
         segments_total: Option<i32>,
         url: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         let mut sets: Vec<String> = Vec::new();
         let c = self.conn();
         // Monta um único UPDATE com placeholders posicionais.
@@ -634,55 +643,64 @@ impl Db {
         );
         let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|b| b.as_ref()).collect();
         c.execute(&sql, rusqlite::params_from_iter(refs))
-            .map_err(|e| format!("SQLite update: {e}"))?;
+            .map_err(|e| CoreError::database(format!("SQLite update: {e}")))?;
+        Ok(())
+    }
+
+    /// Código tipado do erro atual (None limpa). Separado de
+    /// `set_fields` pra não quebrar os chamadores posicionais.
+    pub fn set_error_code(&self, id: &str, code: Option<&str>) -> Result<(), CoreError> {
+        let c = self.conn();
+        c.execute("UPDATE downloads SET error_code=?1 WHERE id=?2", params![code, id])
+            .map_err(|e| CoreError::database(format!("SQLite error_code: {e}")))?;
         Ok(())
     }
 
     /// Persiste o jar de cookies coletado no probe/redirects.
-    pub fn set_jar_json(&self, id: &str, jar_json: &str) -> Result<(), String> {
+    pub fn set_jar_json(&self, id: &str, jar_json: &str) -> Result<(), CoreError> {
         let c = self.conn();
         c.execute(
             "UPDATE downloads SET jar_json=?1 WHERE id=?2",
             params![jar_json, id],
         )
-        .map_err(|e| format!("SQLite jar: {e}"))?;
+        .map_err(|e| CoreError::database(format!("SQLite jar: {e}")))?;
         Ok(())
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), String> {
+    pub fn delete(&self, id: &str) -> Result<(), CoreError> {
         // Transacional (C6): ou some tudo (download, chunks, logs), ou
         // nada — queda no meio não deixa órfãos apontando para um id morto.
         let mut c = self.conn();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let tx = c.transaction().map_err(|e| CoreError::database(e.to_string()))?;
         tx.execute("DELETE FROM downloads WHERE id=?1", params![id])
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         tx.execute("DELETE FROM chunks WHERE download_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         tx.execute("DELETE FROM logs WHERE download_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+            .map_err(|e| CoreError::database(e.to_string()))?;
+        tx.commit().map_err(|e| CoreError::database(e.to_string()))
     }
 
-    pub fn replace_chunks(&self, id: &str, chunks: &[ChunkInfo]) -> Result<(), String> {
+    pub fn replace_chunks(&self, id: &str, chunks: &[ChunkInfo]) -> Result<(), CoreError> {
         let mut c = self.conn();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let tx = c.transaction().map_err(|e| CoreError::database(e.to_string()))?;
         tx.execute("DELETE FROM chunks WHERE download_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         for ch in chunks {
             tx.execute(
                 "INSERT INTO chunks(download_id,idx,start_bytes,end_bytes,done_bytes) VALUES(?1,?2,?3,?4,?5)",
                 params![id, ch.idx, ch.start_bytes, ch.end_bytes, ch.done_bytes],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        tx.commit().map_err(|e| CoreError::database(e.to_string()))
     }
 
-    pub fn load_chunks(&self, id: &str) -> Result<Vec<ChunkInfo>, String> {
+    pub fn load_chunks(&self, id: &str) -> Result<Vec<ChunkInfo>, CoreError> {
         let c = self.conn();
         let mut stmt = c
             .prepare("SELECT idx,start_bytes,end_bytes,done_bytes FROM chunks WHERE download_id=?1 ORDER BY start_bytes, idx")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         let rows = stmt
             .query_map(params![id], |r| {
                 Ok(ChunkInfo {
@@ -692,10 +710,10 @@ impl Db {
                     done_bytes: r.get(3)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            out.push(r.map_err(|e| CoreError::database(e.to_string()))?);
         }
         Ok(out)
     }
@@ -711,38 +729,38 @@ impl Db {
         new_end: i64,
         new_chunk: &ChunkInfo,
         segments_total: i32,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         let mut c = self.conn();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let tx = c.transaction().map_err(|e| CoreError::database(e.to_string()))?;
         let changed = tx
             .execute(
                 "UPDATE chunks SET end_bytes=?1 WHERE download_id=?2 AND idx=?3 AND end_bytes>?1",
                 params![new_end, id, idx],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CoreError::database(e.to_string()))?;
         if changed != 1 {
-            return Err("segmento mudou durante a divisão".to_string());
+            return Err(CoreError::database("segmento mudou durante a divisão"));
         }
         tx.execute(
             "INSERT INTO chunks(download_id,idx,start_bytes,end_bytes,done_bytes) VALUES(?1,?2,?3,?4,0)",
             params![id, new_chunk.idx, new_chunk.start_bytes, new_chunk.end_bytes],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CoreError::database(e.to_string()))?;
         tx.execute(
             "UPDATE downloads SET segments_total=?1 WHERE id=?2",
             params![segments_total, id],
         )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        .map_err(|e| CoreError::database(e.to_string()))?;
+        tx.commit().map_err(|e| CoreError::database(e.to_string()))
     }
 
-    pub fn update_chunk_done(&self, id: &str, idx: i32, done: i64) -> Result<(), String> {
+    pub fn update_chunk_done(&self, id: &str, idx: i32, done: i64) -> Result<(), CoreError> {
         let c = self.conn();
         c.execute(
             "UPDATE chunks SET done_bytes=?1 WHERE download_id=?2 AND idx=?3",
             params![done, id, idx],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CoreError::database(e.to_string()))?;
         Ok(())
     }
 
@@ -993,6 +1011,7 @@ pub fn row_to_snapshot_with(
         priority: row.priority,
         per_item_speed_bps: row.per_item_speed_bps,
         error: row.error.as_deref().map(redact_secrets),
+        error_code: row.error_code.clone(),
         message: row.message.as_deref().map(redact_secrets),
         output_uri: row.output_uri.clone(),
         output_path: row.output_path.clone(),
@@ -1033,6 +1052,7 @@ mod tests {
             jar_json: "{}".to_string(),
             proxy: None,
             error: None,
+            error_code: None,
             message: None,
             scheduled_at_ms,
             created_at_ms: 0,
@@ -1300,7 +1320,7 @@ mod tests {
             let version: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 1, "degrau 0->1 deveria gravar user_version=1");
+            assert_eq!(version, 2, "degraus 0->1->2 deveriam gravar user_version=2");
             let indexes: i64 = c
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master \

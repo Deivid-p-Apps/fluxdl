@@ -62,6 +62,7 @@ data class UnifiedItem(
     /** Nome + URL (HTTP) ou nome + infohash/arquivos (torrent). */
     val searchText: String,
     val error: String?,
+    val errorCode: String? = null,
     /**
      * DASH entregue em dois arquivos: nome real do áudio ao lado
      * do vídeo. A confirmação de exclusão (individual e em lote)
@@ -320,6 +321,7 @@ fun UiDownload.toUnified(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
+    errorCode = errorCode,
     secondaryFileName = secondaryFileName
 )
 
@@ -343,6 +345,7 @@ fun UiDownload.toUnifiedHls(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
+    errorCode = errorCode,
     secondaryFileName = secondaryFileName
 )
 
@@ -366,5 +369,6 @@ fun UiDownload.toUnifiedDash(): UnifiedItem = UnifiedItem(
     category = category,
     searchText = "$fileName $url",
     error = error ?: message,
+    errorCode = errorCode,
     secondaryFileName = secondaryFileName
 )

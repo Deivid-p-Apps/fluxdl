@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::engine::{free_space_for_path_str, CoreEngine, ProgressSink};
 use crate::model::{
-    redact_secrets, ChunkInfo, DownloadSnapshot, DownloadSpec, ProbeOutcome, ProbeResult,
+    redact_secrets, ChunkInfo, CoreError, DownloadSnapshot, DownloadSpec, ErrorKind,
+    ProbeOutcome, ProbeResult,
 };
 
 /// Erros exportados (mapeados como exceção selada no Kotlin).
@@ -12,38 +13,42 @@ use crate::model::{
 /// no código Kotlin gerado pelo UniFFI.
 #[derive(uniffi::Error, Debug)]
 pub enum EngineError {
-    Io { msg: String },
-    Http { msg: String },
-    Invalid { msg: String },
-    Database { msg: String },
+    Io { code: String, msg: String },
+    Http { code: String, msg: String },
+    Invalid { code: String, msg: String },
+    Database { code: String, msg: String },
+    NotFound { code: String, msg: String },
+    Conflict { code: String, msg: String },
 }
 
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EngineError::Io { msg }
-            | EngineError::Http { msg }
-            | EngineError::Invalid { msg }
-            | EngineError::Database { msg } => write!(f, "{msg}"),
+            EngineError::Io { msg, .. }
+            | EngineError::Http { msg, .. }
+            | EngineError::Invalid { msg, .. }
+            | EngineError::Database { msg, .. }
+            | EngineError::NotFound { msg, .. }
+            | EngineError::Conflict { msg, .. } => write!(f, "{msg}"),
         }
     }
 }
 
 impl std::error::Error for EngineError {}
 
-fn map_err(msg: String) -> EngineError {
-    // Última linha de defesa (C2): nenhum erro cruza a FFI com segredo
-    // (URL com token, credencial de proxy, header sensível).
-    let msg = redact_secrets(&msg);
-    let lower = msg.to_lowercase();
-    if lower.contains("sqlite") || lower.contains("banco") {
-        EngineError::Database { msg }
-    } else if lower.starts_with("http") || lower.contains("rede") || lower.contains("proxy") {
-        EngineError::Http { msg }
-    } else if lower.contains("url") || lower.contains("inválid") || lower.contains("inval") || lower.contains("destino") {
-        EngineError::Invalid { msg }
-    } else {
-        EngineError::Io { msg }
+/// Categoria vem do tipo (`CoreError.kind`), decidida na origem —
+/// nenhuma classificação por substring da mensagem. A redação de
+/// segredos continua como última linha de defesa (C2).
+fn map_err(err: CoreError) -> EngineError {
+    let msg = redact_secrets(&err.msg);
+    let code = err.code().to_string();
+    match err.kind {
+        ErrorKind::Io => EngineError::Io { code, msg },
+        ErrorKind::Http => EngineError::Http { code, msg },
+        ErrorKind::Invalid => EngineError::Invalid { code, msg },
+        ErrorKind::Database => EngineError::Database { code, msg },
+        ErrorKind::NotFound => EngineError::NotFound { code, msg },
+        ErrorKind::Conflict => EngineError::Conflict { code, msg },
     }
 }
 
@@ -135,7 +140,7 @@ impl Engine {
 
     pub fn retry_download(&self, id: String, fd: i32) -> Result<(), EngineError> {
         let fd = if fd >= 0 { Some(fd) } else { None };
-        self.core.resume_download(&id, fd).map_err(map_err)
+        self.core.retry_download(&id, fd).map_err(map_err)
     }
 
     pub fn update_url(

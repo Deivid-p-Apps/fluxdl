@@ -60,6 +60,8 @@
     <string name="pause">Pausar</string>
     <string name="resume">Retomar</string>
     <string name="retry">Tentar de novo</string>
+    <string name="retry_completed_title">Baixar de novo?</string>
+    <string name="retry_completed_text">Este download já está concluído. Tentar de novo baixa o arquivo outra vez por cima do atual.</string>
     <string name="delete">Excluir</string>
     <string name="delete_file_too">Apagar o arquivo junto</string>
     <string name="open_file">Abrir arquivo</string>

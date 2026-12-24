@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::model::CoreError;
+
 /// Resultado de um sync com teto de frequência (ver `sync_throttled`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SyncOutcome {
@@ -35,16 +37,16 @@ pub enum Target {
 }
 
 impl Target {
-    pub fn open_path(path: &Path) -> Result<Self, String> {
+    pub fn open_path(path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("pasta: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| CoreError::io(format!("pasta: {e}")))?;
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(path)
-            .map_err(|e| format!("arquivo: {e}"))?;
+            .map_err(|e| CoreError::io(format!("arquivo: {e}")))?;
         Ok(Target::Path {
             path: path.to_path_buf(),
             file: Arc::new(file),
@@ -55,13 +57,13 @@ impl Target {
     /// Duplica um fd destacado pelo Kotlin (`detachFd()`) SEM fechar o
     /// original: a posse do fd original continua sendo do Kotlin, que o fecha
     /// sempre após a chamada (sucesso ou erro). Assim não há duplo close.
-    pub fn take_fd(fd: i32) -> Result<Self, String> {
+    pub fn take_fd(fd: i32) -> Result<Self, CoreError> {
         if fd < 0 {
-            return Err("fd inválido".to_string());
+            return Err(CoreError::invalid("fd inválido"));
         }
         let dup = unsafe { libc::dup(fd) };
         if dup < 0 {
-            return Err(format!("dup(fd): {}", io::Error::last_os_error()));
+            return Err(CoreError::io(format!("dup(fd): {}", io::Error::last_os_error())));
         }
         let file = unsafe { File::from_raw_fd(dup) };
         Ok(Target::Fd {
@@ -85,25 +87,25 @@ impl Target {
         }
     }
 
-    pub fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), String> {
+    pub fn write_at(&self, buf: &[u8], offset: u64) -> Result<(), CoreError> {
         let file =
         self.file();
         write_all_at_with(|b, o| file
             .write_at(b, o),buf, offset
 )
-            .map_err(|e| format!("escrita: {e}"))
+            .map_err(|e| CoreError::io(format!("escrita: {e}")))
     }
 
-    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, String> {
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, CoreError> {
         self.file()
             .read_at(buf, offset)
-            .map_err(|e| format!("leitura: {e}"))
+            .map_err(|e| CoreError::io(format!("leitura: {e}")))
     }
 
-    pub fn set_len(&self, len: u64) -> Result<(), String> {
+    pub fn set_len(&self, len: u64) -> Result<(), CoreError> {
         self.file()
             .set_len(len)
-            .map_err(|e| format!("truncar: {e}"))
+            .map_err(|e| CoreError::io(format!("truncar: {e}")))
     }
 
     /// Destino por caminho ficou obsoleto? Arquivo apagado ou substituído

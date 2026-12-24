@@ -3,6 +3,8 @@ package com.deividpapps.fluxdl
 import com.deividpapps.fluxdl.data.UserAction
 import com.deividpapps.fluxdl.data.batchSummary
 import com.deividpapps.fluxdl.data.humanizeEngineText
+import com.deividpapps.fluxdl.data.errorCodeOf
+import com.deividpapps.fluxdl.data.humanizeCodedError
 import com.deividpapps.fluxdl.data.humanizeError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +18,10 @@ class ErrorTextTest {
     private class FakeEngineError(val msg: String) :
         Exception("msg=$msg")
 
+    /** Simula a exceção UniFFI tipada: `code` + `msg`. */
+    private class FakeCodedError(val code: String, val msg: String) :
+        Exception("msg=$msg")
+
     private fun assertClean(text: String) {
         assertFalse(text, text.contains("msg="))
         assertFalse(text, text.contains("/storage/"))
@@ -23,6 +29,26 @@ class ErrorTextTest {
         assertFalse(text, text.contains("Exception"))
         assertFalse(text, text.contains("http://"))
         assertFalse(text, text.contains("https://"))
+    }
+
+    @Test
+    fun codedErrorClassifiesByCodeNotSubstring() {
+        // Mensagem que por substring pareceria outra coisa: o código manda.
+        val e = FakeCodedError("not_found", "sqlite http rede url inválida")
+        assertEquals("not_found", errorCodeOf(e))
+        assertEquals(
+            "Este download não existe mais. A lista foi atualizada.",
+            humanizeError(e, UserAction.RESUME)
+        )
+        assertEquals(
+            "Não foi possível acessar os dados do app agora. Feche e abra o FluxDL; se repetir, reinicie o aparelho.",
+            humanizeCodedError("database", "qualquer texto cru")
+        )
+        // Sem código (snapshot antigo): humanizador completo continua.
+        assertEquals(
+            "Este download não existe mais. A lista foi atualizada.",
+            humanizeCodedError(null, "download não encontrado")
+        )
     }
 
     @Test

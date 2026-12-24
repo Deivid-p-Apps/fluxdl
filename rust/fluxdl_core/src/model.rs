@@ -2,6 +2,41 @@
 
 use std::collections::HashMap;
 
+/// Categoria estável de erro do motor (código cruza a FFI; a UI
+/// classifica pelo código, nunca por substring da mensagem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind { Io, Http, Invalid, Database, NotFound, Conflict }
+impl ErrorKind {
+    pub fn code(self) -> &'static str {
+        match self { ErrorKind::Io=>"io", ErrorKind::Http=>"http",
+            ErrorKind::Invalid=>"invalid", ErrorKind::Database=>"database",
+            ErrorKind::NotFound=>"not_found", ErrorKind::Conflict=>"conflict" }
+    }
+}
+/// Erro tipado interno: categoria decidida na origem + mensagem humana
+/// PT-BR (já redigida na fronteira). Substitui `Result<_, String>` e a
+/// classificação por substring que existia na ponte FFI.
+#[derive(Clone, Debug)]
+pub struct CoreError { pub kind: ErrorKind, pub msg: String }
+impl CoreError {
+    pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Self { Self{kind,msg:msg.into()} }
+    pub fn io(m: impl Into<String>) -> Self { Self::new(ErrorKind::Io,m) }
+    pub fn http(m: impl Into<String>) -> Self { Self::new(ErrorKind::Http,m) }
+    pub fn invalid(m: impl Into<String>) -> Self { Self::new(ErrorKind::Invalid,m) }
+    pub fn database(m: impl Into<String>) -> Self { Self::new(ErrorKind::Database,m) }
+    pub fn not_found(m: impl Into<String>) -> Self { Self::new(ErrorKind::NotFound,m) }
+    pub fn conflict(m: impl Into<String>) -> Self { Self::new(ErrorKind::Conflict,m) }
+    pub fn code(&self) -> &'static str { self.kind.code() }
+}
+impl std::fmt::Display for CoreError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{}",self.msg)}
+}
+impl std::error::Error for CoreError {}
+/// Fallback declarado: texto sem origem tipada vira Io (nunca adivinha
+/// categoria por substring).
+impl From<String> for CoreError { fn from(msg:String)->Self{Self::io(msg)} }
+impl From<&str> for CoreError { fn from(msg:&str)->Self{Self::io(msg)} }
+
 /// Especificação de um novo download (como chega do Kotlin).
 #[derive(uniffi::Record, Clone, Debug, Default)]
 pub struct DownloadSpec {
@@ -48,6 +83,9 @@ pub struct DownloadSnapshot {
     pub priority: i32,
     pub per_item_speed_bps: i64,
     pub error: Option<String>,
+    /// Código estável da categoria do erro (io/http/invalid/database/
+    /// not_found/conflict); None em snapshots antigos/sem erro.
+    pub error_code: Option<String>,
     pub message: Option<String>,
     pub output_uri: Option<String>,
     pub output_path: Option<String>,
@@ -91,6 +129,7 @@ pub struct ProbeResult {
 pub struct ProbeOutcome {
     pub probe: Option<ProbeResult>,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub final_url: String,
     pub cookies_json: String,
     /// true só quando o GET Range de confirmação provou total/ranges.

@@ -99,6 +99,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deividpapps.fluxdl.R
+import com.deividpapps.fluxdl.data.humanizeCodedError
 import com.deividpapps.fluxdl.data.humanizeEngineText
 import com.deividpapps.fluxdl.data.humanizeTorrentErrorText
 import com.deividpapps.fluxdl.data.torrentPeersKnown
@@ -1246,7 +1247,7 @@ private fun UnifiedRowCard(
                     text = if (item.kind == ItemKind.TORRENT) {
                         humanizeTorrentErrorText(msg)
                     } else {
-                        humanizeEngineText(msg)
+                        humanizeCodedError(item.errorCode, msg)
                     },
                     kind = if (item.isFailed) NoticeKind.ERROR else NoticeKind.INFO
                 )

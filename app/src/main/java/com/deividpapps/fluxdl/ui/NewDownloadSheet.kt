@@ -694,9 +694,9 @@ fun NewDownloadSheet(
 
             // Banner único de erro da folha (probe, .torrent, busy):
             // visível nos dois modos, sem duplicar com o do probe.
-            if (localError != null) {
+            localError?.let { error ->
                 Spacer(Modifier.height(12.dp))
-                NoticeBanner(localError!!, NoticeKind.ERROR)
+                NoticeBanner(error, NoticeKind.ERROR)
             }
 
             if (isTorrentMode) {
@@ -811,7 +811,7 @@ fun NewDownloadSheet(
                             }
                         }
                         probeInfo != null -> NoticeBanner(
-                            probeInfo!!,
+                            probeInfo.orEmpty(),
                             if (probeConfirmed) NoticeKind.SUCCESS
                             else NoticeKind.INFO
                         )

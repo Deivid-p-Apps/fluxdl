@@ -43,14 +43,14 @@ const ADD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(uniffi::Error, Debug)]
 pub enum TorrentError {
-    Invalid { msg: String },
-    Failed { msg: String },
+    Invalid { code: String, msg: String },
+    Failed { code: String, msg: String },
 }
 
 impl std::fmt::Display for TorrentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TorrentError::Invalid { msg } | TorrentError::Failed { msg } => write!(f, "{msg}"),
+            TorrentError::Invalid { msg, .. } | TorrentError::Failed { msg, .. } => write!(f, "{msg}"),
         }
     }
 }
@@ -59,6 +59,7 @@ impl std::error::Error for TorrentError {}
 
 fn invalid(msg: &str) -> TorrentError {
     TorrentError::Invalid {
+        code: "invalid".to_string(),
         msg: msg.to_string(),
     }
 }
@@ -95,6 +96,7 @@ fn humanize(raw: &str) -> TorrentError {
         "Não foi possível concluir a ação no torrent. Tente de novo."
     };
     TorrentError::Failed {
+        code: "failed".to_string(),
         msg: msg.to_string(),
     }
 }
@@ -881,6 +883,7 @@ impl TorrentEngine {
                 tokio::time::timeout(PREVIEW_TIMEOUT, session.add_torrent(add, Some(opts))).await
             })
             .map_err(|_| TorrentError::Failed {
+                code: "failed".to_string(),
                 msg: "Tempo esgotado buscando os metadados: nenhum peer respondeu. \
                           Confira a conexão ou tente mais tarde."
                     .to_string(),
@@ -977,6 +980,7 @@ impl TorrentEngine {
                 tokio::time::timeout(ADD_TIMEOUT, session.add_torrent(add, Some(opts))).await
             })
             .map_err(|_| TorrentError::Failed {
+                code: "failed".to_string(),
                 msg: "Tempo esgotado adicionando o torrent. Ele pode ter                       entrado na lista mesmo assim: confira antes de tentar de novo."
                     .to_string(),
             })?
@@ -1524,7 +1528,7 @@ fn snapshot_of_files(
         error: stats.error.as_deref().map(|e| {
             // Erro da lib pode trazer caminho/URL: humaniza, sem cru.
             match humanize(&redact_secrets(e)) {
-                TorrentError::Invalid { msg } | TorrentError::Failed { msg } => msg,
+                TorrentError::Invalid { msg, .. } | TorrentError::Failed { msg, .. } => msg,
             }
         }),
         // Sem override por torrent neste ciclo: a pasta é a da

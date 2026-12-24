@@ -22,7 +22,7 @@ use crate::ffi::CookieProvider;
 use crate::model::{
     now_ms, redact_secrets, sanitize_file_name, status as st,
     url_contains_redacted_marker, ChunkInfo, DownloadSnapshot, DownloadSpec,
-    ProbeOutcome, ProbeResult,
+    CoreError, ProbeOutcome, ProbeResult,
 };
 use crate::ratelimit::{wait_cancelled, RateLimiter};
 use crate::target::{SyncOutcome, Target};
@@ -700,7 +700,7 @@ impl Drop for CoreEngine {
 }
 
 impl CoreEngine {
-    pub fn new(db_path: &str, sink: Option<Arc<dyn ProgressSink>>) -> Result<Arc<Self>, String> {
+    pub fn new(db_path: &str, sink: Option<Arc<dyn ProgressSink>>) -> Result<Arc<Self>, CoreError> {
         let db = Db::open(std::path::Path::new(db_path))?;
         // Um processo que morreu no meio: DOWNLOADING volta para a fila.
         if let Ok(rows) = db.list() {
@@ -718,7 +718,7 @@ impl CoreEngine {
             .worker_threads(4)
             .enable_all()
             .build()
-            .map_err(|e| format!("runtime tokio: {e}"))?;
+            .map_err(|e| CoreError::io(format!("runtime tokio: {e}")))?;
         let engine = Arc::new(CoreEngine {
             db,
             sink,
@@ -808,7 +808,7 @@ impl CoreEngine {
     /// (nunca vaza rota de um download para outro). O timeout total
     /// curto do probe vai por requisição, não no cliente. Erro de
     /// construção (proxy inválido) não entra no cache.
-    fn shared_client(&self, proxy: Option<&str>) -> Result<Arc<Client>, String> {
+    fn shared_client(&self, proxy: Option<&str>) -> Result<Arc<Client>, CoreError> {
         let key = proxy
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
@@ -1007,11 +1007,11 @@ impl CoreEngine {
         retry_after: Option<Duration>,
         shared_cooldown: bool,
         gained: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CoreError> {
         if !ctl.note_total_failure() {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "{message} (limite de {MAX_TOTAL_FAILURES} falhas nesta execução atingido; retome manualmente para tentar de novo)"
-            ));
+            )));
         }
         if gained >= MEANINGFUL_PROGRESS_BYTES {
             state.consecutive = 0;
@@ -1034,9 +1034,9 @@ impl CoreEngine {
             ctl.push_retry_cooldown(delay);
         }
         if state.consecutive >= MAX_CONSECUTIVE_FAILURES {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "{message} (falhou {MAX_CONSECUTIVE_FAILURES} vezes seguidas sem progresso)"
-            ));
+            )));
         }
         Ok(self.wait_retry(id, ctl, delay, message).await)
     }
@@ -1051,7 +1051,7 @@ impl CoreEngine {
         ctl: &TaskCtl,
         state: &mut RetryState,
         gained: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CoreError> {
         if gained >= MEANINGFUL_PROGRESS_BYTES {
             state.consecutive = 0;
             return Ok(self
@@ -1064,10 +1064,10 @@ impl CoreEngine {
                 .await);
         }
         if gained < UNPRODUCTIVE_PROGRESS_BYTES && !ctl.note_unproductive() {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "servidor entrega progresso mínimo repetido ({MAX_UNPRODUCTIVE_REQUESTS} respostas de menos de {} KiB nesta execução); download interrompido para não ficar em loop",
                 UNPRODUCTIVE_PROGRESS_BYTES / 1024
-            ));
+            )));
         }
         // Migalha não zera consecutivas nem conta como falha: só o
         // freio anti-flood e o orçamento acima limitam o loop.
@@ -1412,13 +1412,13 @@ impl CoreEngine {
         self.spawn_tick();
     }
 
-    pub fn add_download(&self, spec: DownloadSpec, fd: Option<i32>) -> Result<String, String> {
+    pub fn add_download(&self, spec: DownloadSpec, fd: Option<i32>) -> Result<String, CoreError> {
         // Validação antes de qualquer efeito (fd, arquivo de destino, linha no DB).
         if spec.url.len() > MAX_URL_LEN {
-            return Err("URL longa demais".to_string());
+            return Err(CoreError::invalid("URL longa demais"));
         }
         if !is_http_url(&spec.url) {
-            return Err("URL inválida: use http:// ou https://".to_string());
+            return Err(CoreError::invalid("URL inválida: use http:// ou https://"));
         }
         build_headers(&spec.headers)?;
         // SHA esperado malformado nunca conferiria: falhar na entrada
@@ -1438,9 +1438,9 @@ impl CoreEngine {
         let sorted: std::collections::BTreeMap<&String, &String> =
             spec.headers.iter().collect();
         let headers_json =
-            serde_json::to_string(&sorted).map_err(|e| format!("cabeçalhos: {e}"))?;
+            serde_json::to_string(&sorted).map_err(|e| CoreError::invalid(format!("cabeçalhos: {e}")))?;
         if fd.is_none() && spec.output_path.is_none() {
-            return Err("sem destino: informe output_path ou um fd válido".to_string());
+            return Err(CoreError::invalid("sem destino: informe output_path ou um fd válido"));
         }
         let file_name = {
             let raw = if spec.file_name.trim().is_empty() {
@@ -1454,9 +1454,9 @@ impl CoreEngine {
         let target = if let Some(fd) = fd {
             Target::take_fd(fd)?
         } else {
-            let path = spec.output_path.as_ref().ok_or("sem destino")?;
+            let path = spec.output_path.as_ref().ok_or_else(|| CoreError::invalid("sem destino"))?;
             Target::open_path(std::path::Path::new(path))
-                .map_err(|e| format!("destino: {e}"))?
+                .map_err(|e| CoreError::io(format!("destino: {e}")))?
         };
         let id = self.new_id();
         let now = now_ms();
@@ -1488,6 +1488,7 @@ impl CoreEngine {
             jar_json: "{}".to_string(),
             proxy: spec.proxy.clone(),
             error: None,
+error_code: None,
             message: None,
             scheduled_at_ms: spec.scheduled_at_ms.max(0),
             created_at_ms: now,
@@ -1506,7 +1507,7 @@ impl CoreEngine {
         Ok(id)
     }
 
-    pub fn pause_download(&self, id: &str) -> Result<(), String> {
+    pub fn pause_download(&self, id: &str) -> Result<(), CoreError> {
         // Idempotente: pausar item que já sumiu (excluído em outra tela/
         // toque duplo) é sucesso silencioso — o objetivo já foi atingido.
         let Some(row) = self.db.get(id)? else {
@@ -1548,7 +1549,7 @@ impl CoreEngine {
         Ok(())
     }
 
-    pub fn cancel_download(&self, id: &str) -> Result<(), String> {
+    pub fn cancel_download(&self, id: &str) -> Result<(), CoreError> {
         // Idempotente como o pause: cancelar item já excluído é Ok.
         if self.db.get(id)?.is_none() {
             return Ok(());
@@ -1577,14 +1578,50 @@ impl CoreEngine {
         Ok(())
     }
 
-    pub fn resume_download(&self, id: &str, fd: Option<i32>) -> Result<(), String> {
+    /// Retry explícito: em COMPLETED (só chega aqui após confirmação
+    /// na UI) zera progresso/grade e reenfileira pra baixar de novo;
+    /// nos demais estados é o resume normal. Resume comum continua
+    /// no-op em concluído (lote/notificação nunca rebaixam sozinhos).
+    pub fn retry_download(&self, id: &str, fd: Option<i32>) -> Result<(), CoreError> {
+        let row = self
+            .db
+            .get(id)?
+            .ok_or_else(|| CoreError::not_found("download não encontrado"))?;
+        if row.status != st::COMPLETED {
+            return self.resume_download(id, fd);
+        }
+        let _lifecycle = self.lifecycle_lock.lock_recover();
+        if self.deleting.lock_recover().contains(id) {
+            return Err(CoreError::conflict("download sendo excluído"));
+        }
+        if let Some(fd) = fd {
+            let target = Target::take_fd(fd)?;
+            self.pending_targets
+                .lock_recover()
+                .insert(id.to_string(), Arc::new(target));
+        }
+        let moved = self
+            .db
+            .reset_for_new_url(id, &row.url, &[st::COMPLETED], st::QUEUED)?;
+        if !moved {
+            return Ok(());
+        }
+        let _ = self.db.set_error_code(id, None);
+        self.db.log(id, "retry em concluído confirmado: baixando de novo");
+        drop(_lifecycle);
+        self.emit_force(id);
+        self.spawn_tick();
+        Ok(())
+    }
+
+    pub fn resume_download(&self, id: &str, fd: Option<i32>) -> Result<(), CoreError> {
         // Trecho crítico sob lifecycle_lock: checar tombstone e gravar a
         // transição são atômicos em relação à marcação do delete.
         let _lifecycle = self.lifecycle_lock.lock_recover();
         if self.deleting.lock_recover().contains(id) {
-            return Err("download sendo excluído".to_string());
+            return Err(CoreError::conflict("download sendo excluído"));
         }
-        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
         // Concluído: resume é no-op, NUNCA reenfileira (retomar em
         // lote/notificação/Wi-Fi com snapshot atrasado baixava de
         // novo por cima do arquivo pronto). Antes do fd: nada a
@@ -1630,7 +1667,7 @@ impl CoreEngine {
             return match self.db.get(id)? {
                 Some(r) if r.status == st::DOWNLOADING || r.status == st::VERIFYING => Ok(()),
                 Some(_) => Ok(()),
-                None => Err("download não encontrado".to_string()),
+                None => Err(CoreError::not_found("download não encontrado")),
             };
         }
         // Se o worker anterior ainda está parando (pausa recém-pedida), NÃO
@@ -1659,25 +1696,25 @@ impl CoreEngine {
         new_url: &str,
         fd: Option<i32>,
         start_paused: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         if new_url.len() > MAX_URL_LEN {
-            return Err("URL longa demais".to_string());
+            return Err(CoreError::invalid("URL longa demais"));
         }
         // O snapshot exibe a URL com segredos mascarados (C2); salvar essa
         // versão destruiria o token real. Recusar o marcador explicitamente.
         if url_contains_redacted_marker(new_url) {
-            return Err("URL contém valor mascarado (***): cole o link completo".to_string());
+            return Err(CoreError::invalid("URL contém valor mascarado (***): cole o link completo"));
         }
         if !is_http_url(new_url) {
-            return Err("URL inválida: use http:// ou https://".to_string());
+            return Err(CoreError::invalid("URL inválida: use http:// ou https://"));
         }
         // Mesmo trecho crítico do resume: tombstone + transição atômicos
         // em relação à marcação do delete.
         let _lifecycle = self.lifecycle_lock.lock_recover();
         if self.deleting.lock_recover().contains(id) {
-            return Err("download sendo excluído".to_string());
+            return Err(CoreError::conflict("download sendo excluído"));
         }
-        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
         // Concluído não troca de link: reenfileirar baixaria de novo
         // por cima do arquivo pronto (menu/diálogo já escondem; isto
         // fecha a corrida de concluir com o diálogo aberto).
@@ -1754,9 +1791,9 @@ impl CoreEngine {
         new_url: &str,
         fd: Option<i32>,
         start_paused: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         if new_url.len() > MAX_URL_LEN {
-            return Err("URL longa demais".to_string());
+            return Err(CoreError::invalid("URL longa demais"));
         }
         if url_contains_redacted_marker(new_url) {
             return Err(
@@ -1765,7 +1802,7 @@ impl CoreEngine {
             );
         }
         if !is_http_url(new_url) {
-            return Err("URL inválida: use http:// ou https://".to_string());
+            return Err(CoreError::invalid("URL inválida: use http:// ou https://"));
         }
         // Primeira seção crítica: valida o estado parado e, se o
         // worker ainda está saindo, captura o ctl para aguardar o
@@ -1779,9 +1816,9 @@ impl CoreEngine {
         let (stopped_status, stopping) = {
             let _lifecycle = self.lifecycle_lock.lock_recover();
             if self.deleting.lock_recover().contains(id) {
-                return Err("download sendo excluído".to_string());
+                return Err(CoreError::conflict("download sendo excluído"));
             }
-            let row = self.db.get(id)?.ok_or("download não encontrado")?;
+            let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
             if row.status == st::COMPLETED {
                 return Err(
                     "download já concluído: o link não pode ser atualizado"
@@ -1817,9 +1854,9 @@ impl CoreEngine {
         // mudança aborta sem tocar em progresso/URL.
         let _lifecycle = self.lifecycle_lock.lock_recover();
         if self.deleting.lock_recover().contains(id) {
-            return Err("download sendo excluído".to_string());
+            return Err(CoreError::conflict("download sendo excluído"));
         }
-        let row = self.db.get(id)?.ok_or("download não encontrado")?;
+        let row = self.db.get(id)?.ok_or_else(|| CoreError::not_found("download não encontrado"))?;
         if row.status == st::COMPLETED {
             return Err(
                 "download já concluído: o link não pode ser atualizado"
@@ -1892,7 +1929,7 @@ impl CoreEngine {
     /// apaga nada (o item fica CANCELLED e o delete pode ser repetido).
     /// Bloqueia a thread chamadora: chamar fora da UI (o Kotlin já chama
     /// em Dispatchers.IO). Sem worker (nunca rodou ou já parou), não espera.
-    pub fn delete_download(&self, id: &str, delete_file: bool) -> Result<(), String> {
+    pub fn delete_download(&self, id: &str, delete_file: bool) -> Result<(), CoreError> {
         // Marca o tombstone sob lifecycle_lock ANTES de qualquer espera:
         // a partir daqui resume/update_url retornam erro e o tick não
         // claima, então nenhum worker novo nasce durante a exclusão.
@@ -1974,7 +2011,7 @@ impl CoreEngine {
     }
 
     /// Corpo do delete com o tombstone já marcado (ver `delete_download`).
-    fn delete_marked(&self, id: &str, row: &DownloadRow, delete_file: bool) -> Result<(), String> {
+    fn delete_marked(&self, id: &str, row: &DownloadRow, delete_file: bool) -> Result<(), CoreError> {
         let ctl = self.tasks.lock_recover().get(id).cloned();
         if let Some(ctl) = &ctl {
             ctl.request_cancel();
@@ -2082,12 +2119,12 @@ impl CoreEngine {
         chunks
     }
 
-    pub fn probe_spec(&self, spec: &DownloadSpec) -> Result<ProbeResult, String> {
+    pub fn probe_spec(&self, spec: &DownloadSpec) -> Result<ProbeResult, CoreError> {
         if spec.url.len() > MAX_URL_LEN {
-            return Err("URL longa demais".to_string());
+            return Err(CoreError::invalid("URL longa demais"));
         }
         if !is_http_url(&spec.url) {
-            return Err("URL inválida: use http:// ou https://".to_string());
+            return Err(CoreError::invalid("URL inválida: use http:// ou https://"));
         }
         let proxy = spec
             .proxy
@@ -2096,12 +2133,12 @@ impl CoreEngine {
         let client = self.shared_client(proxy.as_deref())?;
         let headers = spec.headers.clone();
         let url = spec.url.clone();
-        let handle = self.runtime_handle().ok_or("motor encerrado")?;
+        let handle = self.runtime_handle().ok_or_else(|| CoreError::conflict("motor encerrado"))?;
         handle.block_on(async move {
             let mut jar: CookieJar = CookieJar::new();
             probe_remote_with_jar(&client, &url, &headers, &mut jar)
                 .await
-                .map_err(|e| e.message().to_string())
+                .map_err(|e| CoreError::http(e.message().to_string()))
         })
     }
 
@@ -2115,6 +2152,7 @@ impl CoreEngine {
         let err_outcome = |msg: String| ProbeOutcome {
             probe: None,
             error: Some(msg),
+            error_code: Some("invalid".to_string()),
             final_url: String::new(),
             cookies_json: "{}".to_string(),
             confirmed: false,
@@ -2132,7 +2170,7 @@ impl CoreEngine {
             .or_else(|| self.limits.lock_recover().proxy.clone());
         let client = match self.shared_client(proxy.as_deref()) {
             Ok(c) => c,
-            Err(e) => return err_outcome(e),
+            Err(e) => return err_outcome(e.msg),
         };
         let headers = spec.headers.clone();
         let url = spec.url.clone();
@@ -2150,12 +2188,14 @@ impl CoreEngine {
                     cookies_json: internal.probe.cookies_json.clone(),
                     probe: Some(internal.probe),
                     error: None,
+                    error_code: None,
                     confirmed: internal.confirmed,
                     unconfirmed_reason: internal.unconfirmed_reason,
                 },
                 Err(err) => ProbeOutcome {
                     probe: None,
                     error: Some(err.message().to_string()),
+                    error_code: Some("http".to_string()),
                     final_url,
                     cookies_json: serialize_jar(&jar),
                     confirmed: false,
@@ -2211,7 +2251,7 @@ impl CoreEngine {
         let result = loop {
             match self.run_inner(&id, &ctl).await {
                 Err(e)
-                    if e.starts_with(VERSION_CHANGED)
+                    if e.msg.starts_with(VERSION_CHANGED)
                         && !ctl.cancelled()
                         && restarts < 2 =>
                 {
@@ -2247,17 +2287,17 @@ impl CoreEngine {
                     );
                     self.emit_force(&id);
                 }
-                Err(e) if e.starts_with(VERSION_CHANGED) => {
-                    break Err(
+                Err(e) if e.msg.starts_with(VERSION_CHANGED) => {
+                    break Err(CoreError::http(
                         "arquivo mudou no servidor repetidamente durante o download; \
-                         tente de novo"
-                            .to_string(),
-                    );
+                         tente de novo",
+                    ));
                 }
                 other => break other,
             }
         };
-        if let Err(msg) = result {
+        if let Err(err) = result {
+            let msg = err.msg.clone();
             if !ctl.cancelled() {
                 // FAILED condicional: não sobrescreve PAUSED/CANCELLED que
                 // tenham vencido a corrida no fim da execução.
@@ -2293,6 +2333,7 @@ impl CoreEngine {
                         None,
                         None,
                     );
+                    let _ = self.db.set_error_code(&id, Some(err.code()));
                     self.db.log(&id, &format!("erro: {msg}"));
                     self.emit_force(&id);
                 }
@@ -2301,7 +2342,7 @@ impl CoreEngine {
         // mark_stopped + spawn_tick: responsabilidade do _stop_guard.
     }
 
-    async fn run_inner(self: &Arc<Self>, id: &str, ctl: &Arc<TaskCtl>) -> Result<(), String> {
+    async fn run_inner(self: &Arc<Self>, id: &str, ctl: &Arc<TaskCtl>) -> Result<(), CoreError> {
         // Claim do tick já gravou DOWNLOADING. Se pause/cancel/delete
         // entrou entre o claim e o nascimento do worker, o status não é
         // mais DOWNLOADING (ou o registro sumiu, ou o cancel ligou):
@@ -2329,7 +2370,7 @@ impl CoreEngine {
                 .lock_recover()
                 .clone()
                 .filter(|t| !t.is_stale_path())
-                .ok_or("destino indisponível (aguardando o fd do Android)")?,
+                .ok_or_else(|| CoreError::conflict("destino indisponível (aguardando o fd do Android)"))?,
         };
         *ctl.target.lock_recover() = Some(target.clone());
         let headers: HashMap<String, String> =
@@ -2398,7 +2439,7 @@ impl CoreEngine {
         let probe = loop {
             if !self.wait_retry_cooldown(id, ctl).await {
                 if ctl.fatal_stop.load(Ordering::Relaxed) && !ctl.cancelled() {
-                    return Err("parada fatal de outro worker durante o probe".to_string());
+                    return Err(CoreError::io("parada fatal de outro worker durante o probe"));
                 }
                 return Ok(());
             }
@@ -2465,7 +2506,7 @@ impl CoreEngine {
             return Ok(());
         }
         if ctl.fatal_stop.load(Ordering::Relaxed) {
-            return Err("parada fatal de outro worker durante o probe".to_string());
+            return Err(CoreError::io("parada fatal de outro worker durante o probe"));
         }
         let jar_json = serialize_jar(&jar);
         self.db.set_jar_json(id, &jar_json)?;
@@ -2676,10 +2717,10 @@ impl CoreEngine {
             let free = target.free_space();
             let need = probe.total_bytes - downloaded;
             if free >= 0 && free < need + 1_000_000 {
-                return Err(format!(
+                return Err(CoreError::io(format!(
                     "espaço livre insuficiente: faltam {} bytes",
                     (need + 1_000_000 - free).max(0)
-                ));
+                )));
             }
         }
 
@@ -2824,7 +2865,7 @@ impl CoreEngine {
             // Fatal relançado durante a fase (worker segmentado que
             // errou depois do clear do fallback): concluir aqui
             // marcaria COMPLETED sobre arquivo incompleto.
-            return Err("parada fatal de outro worker durante o download".to_string());
+            return Err(CoreError::io("parada fatal de outro worker durante o download"));
         }
         if ctl.cancel.load(Ordering::Relaxed) {
             // Pausa/cancelamento já gravaram o estado definitivo. Snapshot
@@ -2891,7 +2932,7 @@ impl CoreEngine {
                     sha256_of_target(&sha_target, sha_total, &sha_ctl.cancel)
                 })
                 .await
-                .map_err(|e| format!("verificação SHA-256 interrompida: {e}"))??;
+                .map_err(|e| CoreError::io(format!("verificação SHA-256 interrompida: {e}")))??;
                 let Some(actual) = actual else {
                     return Ok(());
                 };
@@ -2900,9 +2941,9 @@ impl CoreEngine {
                     None, None,
                 );
                 if !actual.eq_ignore_ascii_case(expected.trim()) {
-                    return Err(format!(
+                    return Err(CoreError::io(format!(
                         "SHA-256 não confere (esperado {expected}, veio {actual})"
-                    ));
+                    )));
                 }
             }
         }
@@ -2952,7 +2993,7 @@ impl CoreEngine {
         total: i64,
         final_url: &str,
         validator: &RangeValidator,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         // Fase nova: guard de conexão de fase anterior abortada
         // (drop tardio) não decrementa a contagem desta fase.
         ctl.conn_reset();
@@ -2988,7 +3029,7 @@ impl CoreEngine {
         ));
         *lock_recover(&ctl.chunks) = Some(states.clone());
         let conns = (row.connections.clamp(1, 32)) as usize;
-        let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let first_error: Arc<Mutex<Option<CoreError>>> = Arc::new(Mutex::new(None));
 
         // Handles com cancel+abort no Drop SOMENTE enquanto armado:
         // se esta task panicar/for abortada enquanto aguarda os
@@ -3071,10 +3112,9 @@ impl CoreEngine {
                     {
                         let mut slot = lock_recover(&first_error);
                         if slot.is_none() {
-                            *slot = Some(
-                                "worker de segmento interrompido inesperadamente"
-                                    .to_string(),
-                            );
+                            *slot = Some(CoreError::io(
+                                "worker de segmento interrompido inesperadamente",
+                            ));
                         }
                     }
                     ctl.request_fatal_stop();
@@ -3094,10 +3134,9 @@ impl CoreEngine {
                     // não pode panicar no unwrap aqui.
                     let mut slot = lock_recover(&first_error);
                     if slot.is_none() {
-                        *slot = Some(
-                            "worker de segmento interrompido inesperadamente"
-                                .to_string(),
-                        );
+                        *slot = Some(CoreError::io(
+                            "worker de segmento interrompido inesperadamente",
+                        ));
                     }
                     ctl.request_fatal_stop();
                 }
@@ -3116,7 +3155,7 @@ impl CoreEngine {
         // Só conclui se todos os segmentos fecharam 100%.
         let incomplete = lock_recover(&states).iter().any(|s| !s.is_done());
         if incomplete && !ctl.cancel.load(Ordering::Relaxed) {
-            return Err("segmentos incompletos ao final".to_string());
+            return Err(CoreError::io("segmentos incompletos ao final"));
         }
         Ok(())
     }
@@ -3222,7 +3261,7 @@ impl CoreEngine {
         target: &Arc<Target>,
         per_item: &Arc<RateLimiter>,
         states: &Arc<Mutex<Vec<Arc<ChunkState>>>>,
-        first_error: &Arc<Mutex<Option<String>>>,
+        first_error: &Arc<Mutex<Option<CoreError>>>,
         total: i64,
         final_url: &str,
         validator: &RangeValidator,
@@ -3381,7 +3420,7 @@ impl CoreEngine {
         final_url: &str,
         validator: &RangeValidator,
         permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         let mut retry = RetryState::default();
         loop {
             if ctl.cancelled() || ctl.fatal_stop.load(Ordering::Relaxed) {
@@ -3753,7 +3792,7 @@ impl CoreEngine {
         row: &DownloadRow,
         final_url: &str,
         validator: &RangeValidator,
-    ) -> Result<(), String> {
+    ) -> Result<(), CoreError> {
         // Retomada já completa (A5): downloaded provado == total conhecido
         // e o arquivo em disco cobre o total — nada a pedir (um Range
         // bytes=total- só renderia 416). Se o disco não cobre, rebaixa
@@ -3862,12 +3901,12 @@ impl CoreEngine {
             {
                 // If-Range ignorado e resposta de outra versão: não escrever
                 // nem aceitar o 416 como prova de EOF.
-                return Err(format!(
+                return Err(CoreError::io(format!(
                     "{VERSION_CHANGED}: ETag divergente em {} (esperado {:?}, veio {:?})",
                     status.as_u16(),
                     validator.etag,
                     resp_etag
-                ));
+                )));
             }
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_value.is_some() {
                 // 416 com `Content-Range: bytes */total`, total == offset
@@ -3921,7 +3960,7 @@ impl CoreEngine {
                 }
             }
             if is_fatal_status(status) {
-                return Err(format!("HTTP {}", status.as_u16()));
+                return Err(CoreError::http(format!("HTTP {}", status.as_u16())));
             }
             if status == reqwest::StatusCode::PARTIAL_CONTENT
                 || status == reqwest::StatusCode::OK
@@ -3976,10 +4015,10 @@ impl CoreEngine {
                     // versão nova inteira. ETag igual prova mesma versão
                     // (Range ignorado, lógica abaixo); do zero sem ETag
                     // divergente, o corpo inteiro é aceitável como está.
-                    return Err(format!(
+                    return Err(CoreError::io(format!(
                         "{VERSION_CHANGED}: 200 em resposta a If-Range \
                          (ETag da resposta: {resp_etag:?})"
-                    ));
+                    )));
                 }
                 if status == reqwest::StatusCode::OK && start > 0 {
                     // Servidor ignorou o Range: recomeça do zero neste arquivo.
@@ -4118,7 +4157,7 @@ impl CoreEngine {
                     return Ok(());
                 }
                 if ctl.fatal_stop.load(Ordering::Relaxed) {
-                    return Err("parada fatal de outro worker durante o download".to_string());
+                    return Err(CoreError::io("parada fatal de outro worker durante o download"));
                 }
                 if let Some(e) = stream_err {
                     // Queda após progresso real zera as consecutivas e
@@ -4259,7 +4298,7 @@ impl CoreEngine {
                         return Ok(());
                     }
                 }
-                other => return Err(other.message().to_string()),
+                other => return Err(CoreError::http(other.message().to_string())),
             }
         }
     }
@@ -4712,37 +4751,37 @@ fn validate_content_range(
     headers: &HeaderMap,
     expected_start: i64,
     expected_total: Option<i64>,
-) -> Result<(i64, Option<i64>), String> {
+) -> Result<(i64, Option<i64>), CoreError> {
     let raw = header_str(headers, CONTENT_RANGE.as_str())
         .ok_or_else(|| "resposta 206 sem Content-Range".to_string())?;
     let (start, end, total) =
         parse_content_range(&raw).ok_or_else(|| format!("Content-Range inválido: {raw}"))?;
     if start != expected_start {
-        return Err(format!(
+        return Err(CoreError::io(format!(
             "Content-Range inesperado: servidor mandou bytes {start}-{end}, \
              esperado a partir de {expected_start}"
-        ));
+        )));
     }
     if let (Some(expected), Some(actual)) = (expected_total, total) {
         if expected > 0 && actual != expected {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "Content-Range com total incompatível: servidor declarou {actual} \
                  bytes, esperado {expected}"
-            ));
+            )));
         }
     }
     if let Some(expected) = expected_total {
         if expected > 0 && end >= expected {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "Content-Range além do total: faixa {start}-{end} para arquivo \
                  de {expected} bytes"
-            ));
+            )));
         }
     }
     Ok((end, total))
 }
 
-fn build_client(proxy: Option<&str>) -> Result<Client, String> {
+fn build_client(proxy: Option<&str>) -> Result<Client, CoreError> {
     // Sem timeout total no cliente (download longo; probe põe o dele
     // por requisição): apenas connect + read timeout.
     // Redirects são seguidos manualmente em `send_following` para preservar
@@ -4768,12 +4807,12 @@ fn build_client(proxy: Option<&str>) -> Result<Client, String> {
         let p = p.trim();
         if !p.is_empty() {
             builder =
-                builder.proxy(Proxy::all(p).map_err(|e| redact_secrets(&format!("proxy: {e}")))?);
+                builder.proxy(Proxy::all(p).map_err(|e| CoreError::http(redact_secrets(&format!("proxy: {e}"))))?);
         }
     }
     builder
         .build()
-        .map_err(|e| redact_secrets(&format!("cliente HTTP: {e}")))
+        .map_err(|e| CoreError::http(redact_secrets(&format!("cliente HTTP: {e}"))))
 }
 
 fn parse_cookie_pairs(raw: &str) -> HashMap<String, String> {
@@ -5218,12 +5257,12 @@ async fn send_following_with_jar(
     jar: &mut CookieJar,
     provider: Option<&dyn CookieProvider>,
     chain_timeout: Option<Duration>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, CoreError> {
     // Timeout é da CADEIA inteira (todos os hops de redirect), não por
     // requisição (C3): 10 hops lentos não seguram o probe por minutos.
     let deadline = chain_timeout.map(|d| Instant::now() + d);
     let mut current = reqwest::Url::parse(url)
-        .map_err(|e| redact_secrets(&format!("URL inválida: {e}")))?;
+        .map_err(|e| CoreError::invalid(redact_secrets(&format!("URL inválida: {e}"))))?;
     let original_scheme = current.scheme().to_ascii_lowercase();
     let original_host = current
         .host_str()
@@ -5310,7 +5349,7 @@ async fn send_following_with_jar(
             // com o download, que não tem timeout total (None).
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("tempo esgotado aguardando o servidor (cadeia de redirects)".to_string());
+                return Err(CoreError::http("tempo esgotado aguardando o servidor (cadeia de redirects)"));
             }
             req = req.timeout(remaining);
         }
@@ -5329,7 +5368,7 @@ async fn send_following_with_jar(
         let resp = req
             .send()
             .await
-            .map_err(|e| redact_secrets(&format!("rede: {e}")))?;
+            .map_err(|e| CoreError::http(redact_secrets(&format!("rede: {e}"))))?;
         // Captura Set-Cookie com metadados para o jar deste host exato.
         for value in resp.headers().get_all("set-cookie") {
             if let Ok(text) = value.to_str() {
@@ -5359,7 +5398,7 @@ async fn send_following_with_jar(
             if let Some(loc) = loc {
                 let next = current
                     .join(&loc)
-                    .map_err(|e| redact_secrets(&format!("redirect inválido: {e}")))?;
+                    .map_err(|e| CoreError::http(redact_secrets(&format!("redirect inválido: {e}"))))?;
                 current = next;
                 if status == reqwest::StatusCode::SEE_OTHER {
                     method = Method::GET;
@@ -5369,7 +5408,7 @@ async fn send_following_with_jar(
         }
         return Ok(resp);
     }
-    Err("muitos redirecionamentos".to_string())
+    Err(CoreError::io("muitos redirecionamentos"))
 }
 
 /// Variante para downloads: jar local à requisição (o cookie do host final já
@@ -5381,7 +5420,7 @@ async fn send_following(
     headers: &HeaderMap,
     range: Option<&str>,
     if_range: Option<&str>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, CoreError> {
     let mut jar: CookieJar = CookieJar::new();
     send_following_with_jar(
         client, method, url, headers, range, if_range, &mut jar, None, None,
@@ -5389,22 +5428,22 @@ async fn send_following(
     .await
 }
 
-fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, String> {
+fn build_headers(map: &HashMap<String, String>) -> Result<HeaderMap, CoreError> {
     // Limites sãos (C7): header é metadado, não canal de dados.
     const MAX_HEADERS: usize = 64;
     const MAX_HEADER_VALUE_LEN: usize = 8192;
     if map.len() > MAX_HEADERS {
-        return Err(format!("headers demais (máx. {MAX_HEADERS})"));
+        return Err(CoreError::invalid(format!("headers demais (máx. {MAX_HEADERS})")));
     }
     let mut out = HeaderMap::new();
     for (k, v) in map {
         if v.len() > MAX_HEADER_VALUE_LEN {
-            return Err(format!("valor longo demais em '{k}'"));
+            return Err(CoreError::invalid(format!("valor longo demais em '{k}'")));
         }
         let name = HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|e| format!("cabeçalho inválido '{k}': {e}"))?;
+            .map_err(|e| CoreError::invalid(format!("cabeçalho inválido '{k}': {e}")))?;
         let value =
-            HeaderValue::from_str(v.trim()).map_err(|e| format!("valor inválido em '{k}': {e}"))?;
+            HeaderValue::from_str(v.trim()).map_err(|e| CoreError::invalid(format!("valor inválido em '{k}': {e}")))?;
         out.insert(name, value);
     }
     Ok(out)
@@ -5689,18 +5728,18 @@ pub async fn probe_remote(
     client: &Client,
     url: &str,
     headers: &HashMap<String, String>,
-) -> Result<ProbeResult, String> {
+) -> Result<ProbeResult, CoreError> {
     let mut jar: CookieJar = CookieJar::new();
     probe_remote_with_jar(client, url, headers, &mut jar)
         .await
-        .map_err(|e| e.message().to_string())
+        .map_err(|e| CoreError::http(e.message().to_string()))
 }
 
 fn sha256_of_target(
     target: &Target,
     total: i64,
     cancel: &AtomicBool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, CoreError> {
     let len = if total > 0 { total } else { target.len() };
     let mut hasher = Sha256::new();
     // Bloco menor que 1 MiB: em provider SAF lento, o cancelamento é
@@ -5717,9 +5756,9 @@ fn sha256_of_target(
         let want = remaining.min(buf.len());
         let n = target.read_at(&mut buf[..want], offset)?;
         if n == 0 {
-            return Err(format!(
+            return Err(CoreError::io(format!(
                 "arquivo truncado durante a verificação SHA-256 em {offset} de {len} bytes"
-            ));
+            )));
         }
         hasher.update(&buf[..n]);
         offset += n as u64;
@@ -6479,6 +6518,7 @@ mod cookie_tests {
             jar_json: "{}".to_string(),
             proxy: None,
             error: None,
+error_code: None,
             message: None,
             scheduled_at_ms: 0,
             created_at_ms: 0,
@@ -6638,6 +6678,7 @@ mod cookie_tests {
             jar_json: "{}".to_string(),
             proxy: None,
             error: None,
+error_code: None,
             message: None,
             scheduled_at_ms: 0,
             created_at_ms: 0,
@@ -6680,7 +6721,7 @@ mod cookie_tests {
 
         let result = result.expect("download_segmented travou após panic do worker 1 (B5)");
         let err = result.expect_err("panic de worker deveria virar erro honesto");
-        assert!(err.contains("worker de segmento"), "erro inesperado: {err}");
+        assert!(err.msg.contains("worker de segmento"), "erro inesperado: {err}");
         assert!(!ctl.cancel.load(Ordering::Relaxed), "cancel espúrio ligado");
         assert!(ctl.fatal_stop.load(Ordering::Relaxed));
         assert_eq!(ctl.conn_active(), 0);

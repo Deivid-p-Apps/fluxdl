@@ -956,6 +956,10 @@ fun FluxAppRoute(
                         (state.downloads.isNotEmpty() || state.torrents.isNotEmpty())
                     ) {
                         ExtendedFloatingActionButton(
+                            // Colapsa ao rolar a lista (só o ícone),
+                            // expande no topo — padrão M3.
+                            expanded = homeListState.firstVisibleItemIndex == 0 &&
+                                homeListState.firstVisibleItemScrollOffset < 24,
                             onClick = { showNew = true },
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary,
