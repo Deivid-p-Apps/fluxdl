@@ -3666,7 +3666,7 @@ error_code: None,
         // 206 só é aceito se a faixa declarada for exatamente a pedida:
         // faixa errada é erro recuperável, nenhum byte é escrito.
         let (range_end, _) = validate_content_range(resp.headers(), from, Some(total))
-            .map_err(AttemptError::retryable)?;
+            .map_err(|e| AttemptError::retryable(e.msg))?;
         if range_end > requested_end {
             return Err(AttemptError::retryable(format!(
                 "Content-Range além do segmento: faixa {from}-{range_end}, \
@@ -5498,7 +5498,7 @@ async fn probe_remote_core(
 ) -> (Result<ProbeInternal, AttemptError>, String) {
     let header_map = match build_headers(headers) {
         Ok(h) => h,
-        Err(e) => return (Err(AttemptError::Fatal(e)), url.to_string()),
+        Err(e) => return (Err(AttemptError::Fatal(e.msg)), url.to_string()),
     };
     let deadline = Instant::now() + PROBE_BUDGET;
     let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
